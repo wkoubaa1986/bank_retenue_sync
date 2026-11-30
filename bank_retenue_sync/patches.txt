@@ -41,3 +41,5 @@ bank_retenue_sync.patches.ecarts_cartes_compte_perte
 bank_retenue_sync.patches.relance_bordereaux_role
 # Alerte des remises a corriger (cheque / traite introuvable, remise carte a signaler) : le role, donne a Nejib et Wassim (27/11/2026).
 bank_retenue_sync.patches.alerte_remises_role
+# Facture JEGHAM FA-2026-0166 : ligne de retenue saisie en « Ajouter » retiree, ecritures refaites (30/11/2026).
+bank_retenue_sync.patches.retenue_ajoutee_facture_jegham
