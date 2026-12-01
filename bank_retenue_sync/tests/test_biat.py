@@ -63,6 +63,14 @@ class TestDetection(unittest.TestCase):
         self.assertEqual(biat.detecter("COM TVA REF REMISE AFF 0010010006", "Debit")["regle"], "com_tpe")
         self.assertEqual(biat.detecter("COM Remise effets Encaissement 132601", "Debit")["regle"], "com_effet")
 
+    def test_abonnement_mybiat_corporate(self):
+        for libelle in ("ABONNEMENT MYBIAT CORPORATE", " abonnement  MyBiat\nCorporate "):
+            vu = biat.detecter(libelle, "Debit")
+            self.assertEqual((vu["regle"], vu["categorie"], vu["sous_categorie"], vu["numero"]),
+                             ("abo_mybiat", "frais_bancaires", "abonnement", ""))
+        self.assertEqual(biat.detecter("ABONNEMENT MYBIAT CORPORATE", "Credit")["regle"], "")
+        self.assertEqual(biat.detecter("ABONNEMENT AUTRE SERVICE", "Debit")["regle"], "")
+
     def test_libelle_inconnu(self):
         for libelle in ("Prelevement STE EXEMPLE", "Cheque 0001234", "", None):   # (un virement recu est reconnu depuis le 16/11/2026)
             self.assertEqual(biat.detecter(libelle, "Credit")["regle"], "")
@@ -144,6 +152,23 @@ class TestClassement(unittest.TestCase):
         # Les deux comptent dans le cumul du mois.
         cumul = biat.cumul_frais([{**abo, "categorie": "frais_bancaires"}, {**tva, "categorie": "frais_bancaires"}], "2026-11")
         self.assertEqual((cumul["total"], cumul["nb"], cumul["references"]), (29.75, 2, ["CHG26330V0WAD"]))
+
+    def test_abonnement_mybiat_rejoint_les_frais_et_relie_sa_tva(self):
+        abo = ligne("ABONNEMENT MYBIAT CORPORATE", debit=10.0, reference="CHG-MYBIAT", cle="a")
+        tva = ligne("TVA sur Com REF :", debit=1.9, reference="CHG-MYBIAT", cle="t")
+        sans = biat.classer_ligne(abo, {})
+        self.assertEqual((sans["statut"], sans["regle"], sans["categorie"]),
+                         ("Orphelin", "abo_mybiat", "frais_bancaires"))
+        self.assertIn("abonnement MyBIAT Corporate : frais bancaires à comptabiliser", sans["raison"])
+        for docstatus, attendu in ((0, biat.STATUT_BROUILLON), (1, biat.STATUT_IDENTIFIE)):
+            ctx = {"frais_mensuels": {"2026-11": {"name": "JV-F", "docstatus": docstatus}},
+                   "frais_par_reference": biat.frais_par_reference([abo, tva])}
+            classes = [biat.classer_ligne(l, ctx) for l in (abo, tva)]
+            self.assertEqual((classes[0]["statut"], classes[0]["document_name"], classes[0]["montant_document"]),
+                             (attendu, "JV-F", 10.0))
+            self.assertIn("TVA de « ABONNEMENT MYBIAT CORPORATE » (10.000", classes[1]["raison"])
+            cumul = biat.cumul_frais([{**l, **c} for l, c in zip((abo, tva), classes)], "2026-11")
+            self.assertEqual((cumul["total"], cumul["tva"], cumul["nb"]), (11.9, 1.9, 2))
 
     def test_la_tva_prelevee_par_la_banque_a_sa_ligne_dans_l_ecriture(self):
         # Demande du 27/11/2026 : « les 4 dinars etaient de la TVA, il fallait la mettre dans TVA ».

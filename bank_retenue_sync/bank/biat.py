@@ -86,6 +86,9 @@ REGLES = (
     # ABONNEMENT DU TERMINAL — libelle vu le 26/11/2026 : « Frais abonnement TPE », 25 DT par mois.
     ("abo_tpe", "Debit", re.compile(r"\bFRAIS\s+ABONNEMENT\s+TPE\b"), "frais_bancaires", "abonnement",
      "Abonnement du terminal de paiement (cartes)"),
+    # ABONNEMENT A LA BANQUE EN LIGNE — libelle signale en production le 01/12/2026.
+    ("abo_mybiat", "Debit", re.compile(r"\bABONNEMENT\s+MYBIAT\s+CORPORATE\b"), "frais_bancaires", "abonnement",
+     "Abonnement MyBIAT Corporate"),
     # TVA D'UNE COMMISSION, SUR SA LIGNE A ELLE — vus les 24 et 26/11/2026 : « TVA sur Com REF : 132601 » (0,760 = 19 %
     # des 4 DT de la remise d'effets 132601) et « TVA sur Com REF : » (4,750 = 19 % de l'abonnement du terminal).
     # Elle porte la MEME reference bancaire (CHG…) que la commission qu'elle taxe : c'est le lien (`frais_par_reference`).
@@ -210,10 +213,12 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
         else:
             out.update(statut=STATUT_ORPHELIN, raison=f"{quoi} : frais bancaires à comptabiliser")
         return out
-    if vu["regle"] in ("abo_tpe", "tva_com"):
+    if vu["regle"] in ("abo_tpe", "abo_mybiat", "tva_com"):
         # FRAIS SANS PIECE A RAPPROCHER : ils rejoignent l'ecriture des frais de leur mois, comme les commissions.
         if vu["regle"] == "abo_tpe":
             quoi = "abonnement du terminal de paiement (cartes)"
+        elif vu["regle"] == "abo_mybiat":
+            quoi = "abonnement MyBIAT Corporate"
         else:
             # La TVA dit de quelle commission elle est la TVA : celle qui porte la meme reference bancaire.
             mere = (contexte.get("frais_par_reference") or {}).get((ligne.get("reference") or "").strip().upper())
