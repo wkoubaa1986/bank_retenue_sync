@@ -85,11 +85,15 @@ def enregistrer(mois=None, charges=None, valide=0) -> dict:
     # deja resolu ; on se contente de tracer d'ou il sort, pour que le mois enregistre pointe
     # sur la piece qui l'a fixe.
     piece = tableau.get("ecriture") or {}
+    base = (M_economiq.base_dette(tableau["commandes"])
+            if tableau.get("base_sur_dette") else tableau)
+    total_commandes = (sum(c["total"] for c in tableau["commandes"])
+                       if tableau.get("base_sur_dette") else tableau["total_commandes"])
     return historique.enregistrer(mois, tableau["bilan"], charges or [],
-                                  total_commandes=tableau["total_commandes"],
+                                  total_commandes=total_commandes,
                                   valide=bool(frappe.utils.cint(valide)),
                                   ajustement_impose=piece.get("ajustement"),
-                                  journal_entry=piece.get("journal_entry"))
+                                  journal_entry=piece.get("journal_entry"), base=base)
 
 
 @frappe.whitelist()
@@ -112,7 +116,10 @@ def get_consolide(mois=None) -> dict:
     tableau = M_economiq.tableau(mois) if mois else None
     enregistres, projete = historique.pour_le_consolide(tableau)
     versements = encaissements.recus(amorce.DEPUIS)
-    base = echeancier.etat(enregistres, versements)
+    try:
+        base = echeancier.etat(enregistres, versements)
+    except echeancier.BaseDetteInvalide as exc:
+        frappe.throw(str(exc))
     out = {
         "mois_enregistres": [m["mois"] for m in enregistres],
         "lignes": base["lignes"],
@@ -125,7 +132,10 @@ def get_consolide(mois=None) -> dict:
         "paye": base["paye"],
     }
     if projete:
-        apres = echeancier.etat(enregistres + [projete], versements)
+        try:
+            apres = echeancier.etat(enregistres + [projete], versements)
+        except echeancier.BaseDetteInvalide as exc:
+            frappe.throw(str(exc))
         changes = echeancier.changements(base["lignes"], apres["lignes"])
         if changes or abs(apres["excedent"] - base["excedent"]) > 0.0005:
             out["projection"] = {

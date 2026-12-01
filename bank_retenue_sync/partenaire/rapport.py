@@ -133,10 +133,10 @@ def donnees(mois: str = None) -> dict:
 
     debut, fin = tableau["periode"]["debut"], tableau["periode"]["fin"]
 
-    # ⚠️ LE BRUT EST RECALCULE, PAS RELU. C'est le point de depart du raisonnement (« total des
-    # commandes divise par trois ») et il doit apparaitre AVANT absorption ; l'echeancier stocke,
-    # lui, est deja ajuste. Les deux figurent au rapport, et c'est leur ecart qui s'explique.
-    brut = echeancier.brut(tableau["total_commandes"], annee, numero)
+    # La base precede l'ajustement du bilan. Les anciens mois conservent le total TTC,
+    # les nouveaux utilisent la dette apres avoirs et reglements deja pris en compte.
+    base_echeancier = flt(tableau.get("base_echeancier", tableau["total_commandes"]), PRECISION)
+    brut = echeancier.brut(base_echeancier, annee, numero)
 
     versements = encaissements.recus(amorce.DEPUIS)
     # ⚠️ LE MOIS DU RAPPORT EST DANS SON CONSOLIDE, MEME NON ENREGISTRE. Sinon le §3 annonce un
@@ -144,7 +144,10 @@ def donnees(mois: str = None) -> dict:
     # 2026 reportait 425,070 dus par Aqua World et le rapport gardait 6 427,660 de reste du.
     # L'ecran demande d'enregistrer le mois avant d'envoyer ; le rapport, lui, ne se contredit plus.
     enregistres, projete = historique.pour_le_consolide(tableau)
-    etat = echeancier.etat(enregistres + ([projete] if projete else []), versements)
+    try:
+        etat = echeancier.etat(enregistres + ([projete] if projete else []), versements)
+    except echeancier.BaseDetteInvalide as exc:
+        frappe.throw(str(exc))
     lignes, avance = etat["lignes"], etat["excedent"]
 
     # Les reglements du MOIS, et les echeances que ces reglements-la ont eteintes. L'imputation est
@@ -249,7 +252,11 @@ def donnees(mois: str = None) -> dict:
         "commandes_en_dette": [c for c in tableau["commandes"] if flt(c.get("non_paye"))],
         "total_commandes": tableau["total_commandes"],
         "total_commandes_reel": total_reel,
-        "tiers": flt(flt(tableau["total_commandes"]) / 3, PRECISION),
+        "base_echeancier": base_echeancier,
+        "base_sur_dette": bool(tableau.get("base_sur_dette")),
+        "reglements_deduits": tableau.get("reglements_deduits") or [],
+        "reglements_deja_deduits": etat.get("reglements_deja_deduits") or [],
+        "tiers": flt(base_echeancier / 3, PRECISION),
         "echeancier_brut": brut,
         "bilan": tableau["bilan"],
         "charges_libres": tableau["charges_libres"],
@@ -376,7 +383,8 @@ def nombres(texte) -> set:
 def valeurs_autorisees(d: dict) -> set:
     """Tous les nombres que les donnees du mois autorisent a citer. Fonction pure."""
     out = {0.0}
-    for v in (d["total_commandes"], d.get("total_commandes_reel"), d["tiers"], d["solde_net"],
+    for v in (d["total_commandes"], d.get("total_commandes_reel"), d.get("base_echeancier"),
+              d["tiers"], d["solde_net"],
               d["ajustement"], d["total_charges"], d["total_paiements"], d["total_couvert"],
               d["avance"], d.get("total_avances_futures"), d["report"]):
         out.add(round(flt(v), PRECISION))
@@ -388,10 +396,13 @@ def valeurs_autorisees(d: dict) -> set:
             out.add(round(flt(e.get("montant")), PRECISION))
             out.add(round(flt(e.get("deduit")), PRECISION))
     for c in d["commandes"] or []:
-        for cle in ("total", "encaisse", "non_paye", "restant", "diminue_bilan"):
+        for cle in ("total", "encaisse", "non_paye", "restant", "diminue_bilan", "avoir_utilise", "dette"):
             out.add(round(flt(c.get(cle)), PRECISION))
-    for cle in ("total", "encaisse", "non_paye", "restant", "nombre"):
+    for cle in ("total", "encaisse", "non_paye", "restant", "nombre", "avoir_utilise", "dette", "diminue_bilan"):
         out.add(round(flt((d.get("totaux_commandes") or {}).get(cle)), PRECISION))
+    for cle in ("reglements_deduits", "reglements_deja_deduits"):
+        for reglement in d.get(cle) or []:
+            out.add(round(flt(reglement.get("montant")), PRECISION))
     for c in d["charges_libres"] or []:
         out.add(round(flt(c.get("montant")), PRECISION))
     for p in d["paiements"] or []:
@@ -561,8 +572,9 @@ def rediger(d: dict) -> dict:
 
 def _pour_le_modele(d: dict) -> dict:
     """Ce qu'on montre au modele : les faits, sans les listes qui ne l'aident pas a ecrire."""
-    return {cle: d[cle] for cle in (
+    return {cle: d.get(cle) for cle in (
         "mois", "libelle", "mois_suivant", "total_commandes", "totaux_commandes",
+        "base_echeancier", "base_sur_dette", "reglements_deduits", "reglements_deja_deduits",
         "commandes_en_dette", "tiers", "bilan", "charges_libres",
         "total_charges", "solde_net", "ajustement", "echeancier_brut", "echeancier_corrige",
         "paiements", "total_paiements", "paiements_entre_echeances", "total_recu",
@@ -594,6 +606,18 @@ def _tableau(entetes: list, lignes: list) -> list:
 def _ou_null(v) -> str:
     """« null » quand la valeur est absente — c'est le format du rapport, pas un oubli."""
     return montant(v) if v not in (None, "") else "null"
+
+
+def _reglements_deja_deduits(d: dict) -> list:
+    """Explique les encaissements deja portes dans les bases mensuelles."""
+    reglements = d.get("reglements_deja_deduits") or []
+    if not reglements:
+        return []
+    return ["", "Règlements déjà déduits des bases mensuelles : **%s TND**. "
+            "Ils ne sont pas imputés une seconde fois aux échéances du consolidé."
+            % montant(sum(flt(r.get("montant")) for r in reglements))] + [
+        "- %s : %s TND déjà déduits." % (r.get("payment_entry") or "", montant(r.get("montant")))
+        for r in reglements]
 
 
 def rendre_court(d: dict, prose: dict = None) -> str:
@@ -653,6 +677,13 @@ def rendre_court(d: dict, prose: dict = None) -> str:
 
     # Les echeances : la seule partie sur laquelle le partenaire a quelque chose A FAIRE.
     L += ["", "## Échéances", ""]
+    if d.get("base_sur_dette"):
+        L += ["Base retenue avant ajustement du bilan : **%s TND** de dette, après prise en "
+              "compte des avoirs et des règlements déjà déduits."
+              % montant(d.get("base_echeancier", d["total_commandes"])), ""]
+    avoirs = flt((d.get("totaux_commandes") or {}).get("avoir_utilise"))
+    if avoirs:
+        L += ["Avoirs utilisés sur les commandes : **%s TND**." % montant(avoirs), ""]
     L += _tableau(["Date", "À payer (TND)", "Note"],
                   [[e["date"], montant(e["montant"]), franciser(e.get("note") or "")]
                    for e in (d["echeancier_corrige"] or [])])
@@ -706,6 +737,7 @@ def rendre_court(d: dict, prose: dict = None) -> str:
                       "cycle)" % montant(reste_ligne)]
     else:
         L += ["- Aucun règlement imputé à ce jour."]
+    L += _reglements_deja_deduits(d)
     if flt(d["avance"]):
         L += ["", "- Avance reportée : %s TND — %s" % (montant(d["avance"]), p["projection"])]
 
@@ -767,10 +799,19 @@ def rendre(d: dict, prose: dict = None) -> str:
                      montant((d.get("totaux_commandes") or {}).get("non_paye")))]
             for c in d["commandes_en_dette"]:
                 modes = ", ".join(sorted({r.get("mode") or "" for r in (c.get("reglements") or [])
-                                          if not r.get("paye")}))
+                                          if not r.get("paye") and not r.get("journal_entry")}))
                 L += ["   - %s : %s TND non encaissés sur %s TND%s"
                       % (c["sales_order"], montant(c.get("non_paye")), montant(c.get("total")),
                          " — %s" % modes if modes else "")]
+        avoirs = [c for c in d["commandes"] if flt(c.get("avoir_utilise"))]
+        if avoirs:
+            L += ["", "- *Avoirs utilisés* : %s TND ont été affectés aux commandes."
+                  % montant(sum(flt(c.get("avoir_utilise")) for c in avoirs))]
+            for c in avoirs:
+                pieces = ", ".join(c.get("pieces_avoir") or [])
+                L += ["   - %s : avoir utilisé de %s TND%s"
+                      % (c["sales_order"], montant(c.get("avoir_utilise")),
+                         " — écriture %s" % pieces if pieces else "")]
         # ⚠️ UNE COMMANDE DIMINUEE PAR LE BILAN DOIT LE DIRE ICI, SOUS LE TABLEAU QUI INTRIGUE.
         # L'ecriture de bilan credite les Debiteurs en reference a la commande : une part du
         # total n'est plus reclamee, sans qu'aucun encaissement n'existe. Sans cette phrase, le
@@ -790,10 +831,17 @@ def rendre(d: dict, prose: dict = None) -> str:
                          " — écriture %s" % pieces if pieces else "")]
     else:
         L += ["| (Aucune commande ce mois-ci) |", "|---|"]
+    base_echeancier = d.get("base_echeancier", d["total_commandes"])
     L += ["", "### Calcul Échéancier Brut", "",
-          "- Total des commandes : %s TND" % montant(d["total_commandes"]),
-          "- Division par 3 pour l’échéancier : %s ÷ 3 = %s TND" % (
-              montant(d["total_commandes"]), montant(d["tiers"])),
+          "- Total des commandes : %s TND" % montant(d["total_commandes"])]
+    if d.get("base_sur_dette"):
+        L += ["- Dette retenue avant ajustement du bilan : %s TND, après prise en compte "
+              "des avoirs et des règlements déjà déduits." % montant(base_echeancier)]
+        for r in d.get("reglements_deduits") or []:
+            L += ["   - Règlement déjà déduit de cette base : %s — %s TND."
+                  % (r.get("payment_entry") or "", montant(r.get("montant")))]
+    L += ["- Division par 3 pour l’échéancier : %s ÷ 3 = %s TND" % (
+              montant(base_echeancier), montant(d["tiers"])),
           "", "### Tableau Échéancier Brut", ""]
     L += _tableau(["Date", "Montant (TND)", "Note"],
                   [[e["date"], montant(e["montant"]), e.get("note") or ""]
@@ -861,6 +909,7 @@ def rendre(d: dict, prose: dict = None) -> str:
                        for p_ in d["paiements"]])
     else:
         L += ["| (Aucun paiement reçu ce mois-ci) |", "|---|"]
+    L += _reglements_deja_deduits(d)
 
     # Le meme argent, decoupe autrement : fenetre par fenetre entre deux echeances. Le tableau
     # ci-dessus repond a « qu'a-t-on recu ce mois-ci ? », celui-ci a « qu'a-t-on recu entre deux
@@ -901,7 +950,16 @@ def rendre(d: dict, prose: dict = None) -> str:
               "tel qu’il est calculé aujourd’hui."]
 
     # 6 — avance reportee
-    L += ["", "## 6. 🧾 Calcul de l’Avance Reportée", "",
+    L += ["", "## 6. 🧾 Calcul de l’Avance Reportée", ""]
+    if d.get("reglements_deja_deduits"):
+        L += ["- Paiements reçus ce mois-ci : %s TND." % montant(d["total_paiements"]),
+              "- Les règlements déjà déduits des bases mensuelles sont pris en compte une "
+              "seule fois. Le solde disponible est ensuite imputé aux échéances, puis les "
+              "reports du bilan sont appliqués.",
+              "- Avance reportée après ces imputations : **%s TND** — %s"
+              % (montant(d["avance"]), p["projection"])]
+    else:
+        L += [
           "1. *Total des paiements reçus* : %s TND" % montant(d["total_paiements"]),
           "2. *Échéances couvertes par ces paiements* : %s" % p["echeances_couvertes"],
           "3. *Formule finale* : Total paiements - somme des échéances couvertes = avance",

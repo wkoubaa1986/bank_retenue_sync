@@ -11,6 +11,10 @@ import calendar
 PRECISION = 3
 
 
+class BaseDetteInvalide(ValueError):
+    """Un règlement retiré de la base enregistrée a été annulé ou diminué."""
+
+
 def _arr(v) -> float:
     return round(float(v or 0), PRECISION)
 
@@ -200,13 +204,50 @@ def reporter(lignes: list, historique: list) -> tuple[list, float]:
 
 def etat(historique: list, versements: list) -> dict:
     """Le consolide et ses totaux. Fonction pure — `consolider`, `imputer`, puis `reporter`."""
-    lignes, excedent = imputer(consolider(historique), versements)
+    a_imputer, deja_deduits = hors_base(historique, versements)
+    lignes, excedent = imputer(consolider(historique), a_imputer)
     lignes, non_impute = reporter(lignes, historique)
     excedent = _arr(excedent + non_impute)
     return {"lignes": lignes, "excedent": excedent,
+            "versements_a_imputer": a_imputer, "reglements_deja_deduits": deja_deduits,
             "total": _arr(sum(_arr(l.get("montant")) for l in lignes)),
             "paye": _arr(sum(_arr(l.get("paye")) for l in lignes)),
             "reste": _arr(sum(_arr(l.get("reste")) for l in lignes))}
+
+
+def hors_base(historique: list, versements: list) -> tuple[list, list]:
+    """Ne réimpute pas l'argent déjà retiré de la dette à étaler.
+
+    Une PE peut payer plusieurs commandes et plusieurs mois : on retranche
+    seulement les allocations mémorisées, jamais la pièce entière. Les mois
+    historiques calculés sur le TTC conservent leurs imputations.
+    """
+    deduits = {}
+    for mois in historique or []:
+        if not mois.get("base_sur_dette"):
+            continue
+        for r in mois.get("reglements_deduits") or []:
+            nom = r.get("payment_entry")
+            if nom:
+                deduits[nom] = _arr(deduits.get(nom, 0) + max(0.0, _arr(r.get("montant"))))
+    restants, exclus = [], []
+    for v in versements or []:
+        nom = v.get("payment_entry")
+        montant = _arr(v.get("montant"))
+        pris = min(max(0.0, montant), deduits.get(nom, 0))
+        if pris:
+            exclus.append({**v, "montant": pris})
+            deduits[nom] = _arr(deduits[nom] - pris)
+        reste = _arr(montant - pris)
+        if reste:
+            restants.append({**v, "montant": reste})
+    manquants = {nom: montant for nom, montant in deduits.items() if montant > 0.0005}
+    if manquants:
+        detail = ", ".join("%s (%.3f DT)" % (nom, montant) for nom, montant in sorted(manquants.items()))
+        raise BaseDetteInvalide(
+            "Règlement déjà déduit de la dette, désormais absent ou diminué : %s. "
+            "Le mois enregistré doit être revu avant de calculer le solde consolidé." % detail)
+    return restants, exclus
 
 
 def changements(avant: list, apres: list) -> list:

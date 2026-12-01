@@ -7,6 +7,7 @@ millime, et le garde-fou doit rejeter toute phrase citant un montant absent des 
 Le jeu de donnees est celui de juin 2026, celui du rapport de reference.
 """
 import unittest
+from unittest.mock import patch
 
 from bank_retenue_sync.partenaire import rapport
 
@@ -736,6 +737,96 @@ class TestRapportCourt(unittest.TestCase):
         """Deux appels sur les memes donnees donnent le meme texte, au millime."""
         d = donnees_juin()
         self.assertEqual(rapport.rendre_court(d), rapport.rendre_court(d))
+
+
+class TestBaseDetteEtAvoir(unittest.TestCase):
+    """Novembre : 78 TND d'avoir et 11 TND encaisses ne sont plus a etaler."""
+
+    def donnees(self):
+        d = donnees_juin()
+        d.update({
+            "mois": "2026-11", "libelle": "Novembre 2026", "nom_du_mois": "Novembre",
+            "mois_suivant": "Décembre 2026", "enregistre": False, "valide": False,
+            "periode": {"debut": "2026-11-01", "fin": "2026-11-30"},
+            "total_commandes": 3484.083, "base_echeancier": 3395.083,
+            "base_sur_dette": True, "tiers": 1131.694,
+            "reglements_deduits": [{"payment_entry": "ACC-PAY-2026-08533", "montant": 11}],
+            "reglements_deja_deduits": [{"payment_entry": "ACC-PAY-2026-08533", "montant": 11}],
+            "charges_libres": [], "total_charges": 0, "ajustement": -10.42,
+            "solde_net": -10.42, "report": 0, "consolide": [],
+        })
+        d["commandes"] = [
+            {"sales_order": "SAL-ORD-1", "date": "2026-11-01", "statut": "Actif",
+             "total": 1010.5, "encaisse": 0, "non_paye": 1010.5, "restant": 1010.5},
+            {"sales_order": "SAL-ORD-2", "date": "2026-11-02", "statut": "Actif",
+             "total": 0, "encaisse": 0, "non_paye": 0, "restant": 0},
+            {"sales_order": "SAL-ORD-2026-04672", "date": "2026-11-03", "statut": "Actif",
+             "total": 11, "encaisse": 11, "non_paye": 0, "restant": 0},
+            {"sales_order": "SAL-ORD-2026-04839", "date": "2026-11-04", "statut": "Actif",
+             "total": 2462.583, "encaisse": 0, "non_paye": 2384.583, "restant": 2384.583,
+             "avoir_utilise": 78, "pieces_avoir": ["ACC-JV-2026-01111"], "diminue_bilan": 0,
+             "reglements": [{"mode": "Dette non payée", "paye": False},
+                            {"mode": "Avoir client", "paye": False,
+                             "journal_entry": "ACC-JV-2026-01111", "montant": 78}]},
+        ]
+        d["commandes_en_dette"] = [c for c in d["commandes"] if c["non_paye"]]
+        d["totaux_commandes"] = {"nombre": 4, "total": 3484.083, "encaisse": 11,
+                                 "non_paye": 3395.083, "restant": 3395.083,
+                                 "dette": 3395.083, "avoir_utilise": 78}
+        d["echeancier_brut"] = rapport.echeancier.brut(3395.083, 2026, 11)
+        d["echeancier_corrige"] = d["echeancier_brut"]
+        return d
+
+    def test_le_detail_divise_la_dette_et_conserve_le_total_des_commandes(self):
+        texte = rapport.rendre(self.donnees())
+        self.assertIn("Total des commandes : 3 484,083 TND", texte)
+        self.assertIn("Dette retenue avant ajustement du bilan : 3 395,083 TND", texte)
+        self.assertIn("3 395,083 ÷ 3 = 1 131,694 TND", texte)
+        self.assertIn("2027-01-31 | 1 131,695", texte)
+        self.assertNotIn("3 484,083 ÷ 3", texte)
+
+    def test_l_avoir_est_explique_avec_sa_piece_et_ne_devient_pas_un_bilan(self):
+        texte = rapport.rendre(self.donnees())
+        self.assertIn("SAL-ORD-2026-04839 : avoir utilisé de 78,000 TND — écriture ACC-JV-2026-01111", texte)
+        self.assertNotIn("Diminution par le bilan", texte)
+        self.assertIn("2 384,583 TND non encaissés sur 2 462,583 TND — Dette non payée", texte)
+
+    def test_le_court_montre_la_base_l_avoir_et_le_reglement_deja_deduit(self):
+        texte = rapport.rendre_court(self.donnees())
+        self.assertIn("Base retenue avant ajustement du bilan : **3 395,083 TND**", texte)
+        self.assertIn("Avoirs utilisés sur les commandes : **78,000 TND**", texte)
+        self.assertIn("ACC-PAY-2026-08533 : 11,000 TND déjà déduits", texte)
+        self.assertIn("ne sont pas imputés une seconde fois", texte)
+
+    def test_l_avance_ne_reintroduit_pas_le_reglement_deja_deduit(self):
+        texte = rapport.rendre(self.donnees())
+        section = texte.split("## 6.", 1)[1]
+        self.assertIn("pris en compte une seule fois", section)
+        self.assertIn("Avance reportée après ces imputations : **0,000 TND**", section)
+        self.assertNotIn("Total paiements - somme des échéances couvertes", section)
+
+    def test_les_nouveaux_montants_sont_autorises_dans_la_prose(self):
+        valeurs = rapport.valeurs_autorisees(self.donnees())
+        self.assertTrue({3395.083, 78.0, 11.0, 1131.695}.issubset(valeurs))
+
+    def test_la_lecture_du_rapport_utilise_la_base_serveur_y_compris_zero(self):
+        for base, attendu in ((3395.083, [1131.694, 1131.694, 1131.695]),
+                              (0, [0.0, 0.0, 0.0])):
+            with self.subTest(base=base):
+                t = self.donnees()
+                t.update(disponible=True, base_echeancier=base,
+                         echeancier=rapport.echeancier.brut(base, 2026, 11))
+                etat = {"lignes": [], "excedent": 0,
+                        "reglements_deja_deduits": t["reglements_deja_deduits"]}
+                with patch.object(rapport.M_economiq, "tableau", return_value=t), \
+                     patch.object(rapport.encaissements, "recus", return_value=[]), \
+                     patch.object(rapport.historique, "pour_le_consolide", return_value=([], None)), \
+                     patch.object(rapport.echeancier, "etat", return_value=etat), \
+                     patch("frappe.get_system_settings", return_value="Banker's Rounding"):
+                    d = rapport.donnees("2026-11")
+                self.assertEqual(d["total_commandes"], 3484.083)
+                self.assertEqual([e["montant"] for e in d["echeancier_brut"]], attendu)
+                self.assertEqual(d["reglements_deja_deduits"], t["reglements_deja_deduits"])
 
 
 class TestReglementsImputes(unittest.TestCase):

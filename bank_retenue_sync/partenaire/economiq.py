@@ -138,6 +138,12 @@ def commandes(mois: str) -> list:
                            filters={"sales_order": ["in", noms], "docstatus": 1},
                            fields=["parent", "sales_order", "amount"], limit_page_length=0)
     if items:
+        # Une facture peut couvrir plusieurs mois : le dénominateur doit contenir
+        # tous ses articles, même ceux d'une commande hors du mois consulté.
+        items = frappe.get_all("Sales Invoice Item",
+                               filters={"parent": ["in", list({it.parent for it in items})],
+                                        "docstatus": 1},
+                               fields=["parent", "sales_order", "amount"], limit_page_length=0)
         poids = defaultdict(lambda: defaultdict(float))     # facture -> commande -> montant
         for it in items:
             poids[it.parent][it.sales_order] = flt(
@@ -160,37 +166,57 @@ def commandes(mois: str) -> list:
             repartition = poids[r.reference_name]
             total_poids = sum(repartition.values()) or 1.0
             for so, part in repartition.items():
-                if r.parent in deja[so]:
+                if so not in noms or r.parent in deja[so]:
                     continue        # deja comptee par sa reference directe a la commande
                 montant = flt(flt(r.allocated_amount) * part / total_poids, PRECISION)
                 if montant:
                     reglements[so].append(_ligne(r.parent, piece, montant,
                                                  via=r.reference_name))
 
-    # ⚠️ UNE COMMANDE DIMINUEE PAR LE BILAN DOIT LE DIRE. L'ecriture de bilan credite les
-    # Debiteurs en reference a la commande (liberation de dette) : le total reste affiche, mais
-    # une part n'est plus reclamee au partenaire. Sans mention, le lecteur cherche un encaissement
-    # qui n'existe pas — juillet 2026 : 412,630 d'ecart muet sur SAL-ORD-2026-02304. `is_advance`
-    # est exclu : une avance en JV est de l'argent recu, pas une diminution.
-    bilan_par_commande = {}
-    for l in frappe.get_all("Journal Entry Account",
+    # Un avoir n'est pas un ajustement de bilan. Novembre 2026 : le crédit de
+    # 78 DT de JV-01111 règle une part de SO-04839 sans encaissement bancaire.
+    from bank_retenue_sync.partenaire.ecriture import COMPTE_DEBITEURS, COMPTE_PARTENAIRE
+
+    credits = frappe.get_all("Journal Entry Account",
                             filters={"reference_type": "Sales Order",
                                      "reference_name": ["in", noms], "docstatus": 1,
-                                     "is_advance": ["!=", "Yes"],
+                                     "account": COMPTE_DEBITEURS, "party": CLIENT,
                                      "credit_in_account_currency": [">", 0]},
                             fields=["parent", "reference_name", "credit_in_account_currency"],
-                            limit_page_length=0):
-        b = bilan_par_commande.setdefault(l.reference_name, {"montant": 0.0, "pieces": []})
-        b["montant"] = flt(b["montant"] + flt(l.credit_in_account_currency), PRECISION)
-        if l.parent not in b["pieces"]:
-            b["pieces"].append(l.parent)
+                            limit_page_length=0)
+    parents = list({l.parent for l in credits})
+    journaux = {j.name: j for j in frappe.get_all(
+        "Journal Entry", filters={"name": ["in", parents], "docstatus": 1},
+        fields=["name", "mode_of_payment", "posting_date"], limit_page_length=0)} if parents else {}
+    bilans = {l.parent for l in frappe.get_all(
+        "Journal Entry Account", filters={"parent": ["in", parents], "docstatus": 1,
+                                          "account": COMPTE_PARTENAIRE},
+        fields=["parent"], limit_page_length=0)} if parents else set()
+    credits_par_commande = defaultdict(list)
+    for l in credits:
+        j = journaux.get(l.parent)
+        if not j:
+            continue
+        nature = "bilan" if l.parent in bilans else (
+            "avoir" if j.mode_of_payment == "Avoir client" else "credit")
+        credits_par_commande[l.reference_name].append({
+            "journal_entry": l.parent, "montant": flt(l.credit_in_account_currency, PRECISION),
+            "mode": {"bilan": "Ajustement bilan", "avoir": "Avoir client",
+                     "credit": "Crédit comptable"}[nature], "nature": nature,
+            "date": str(j.posting_date or ""), "paye": False})
 
     out = []
     for o in ordres:
         lignes = reglements.get(o.name, [])
         encaisse = flt(sum(l["montant"] for l in lignes if l["paye"]), PRECISION)
         du = flt(sum(l["montant"] for l in lignes if not l["paye"]), PRECISION)
-        bilan = bilan_par_commande.get(o.name) or {}
+        dette = flt(sum(l["montant"] for l in lignes
+                        if l["mode"] == MODE_DETTE and l["compte"] == COMPTE_DETTES), PRECISION)
+        pertes = flt(sum(l["montant"] for l in lignes if l["mode"] == MODE_PERTE), PRECISION)
+        credits_commande = credits_par_commande[o.name]
+        credit_total = flt(sum(l["montant"] for l in credits_commande), PRECISION)
+        bilan = [l for l in credits_commande if l["nature"] == "bilan"]
+        avoirs = [l for l in credits_commande if l["nature"] == "avoir"]
         out.append({
             "sales_order": o.name,
             "date": str(o.transaction_date or ""),
@@ -198,12 +224,40 @@ def commandes(mois: str) -> list:
             "total": flt(o.grand_total, PRECISION),
             "encaisse": encaisse,
             "non_paye": du,
-            "restant": flt(flt(o.grand_total, PRECISION) - encaisse, PRECISION),
-            "reglements": lignes,
-            "diminue_bilan": flt(bilan.get("montant"), PRECISION),
-            "pieces_bilan": bilan.get("pieces") or [],
+            "dette": dette,
+            "restant": max(0.0, flt(flt(o.grand_total, PRECISION) - encaisse
+                                     - credit_total - pertes, PRECISION)),
+            "reglements": lignes + credits_commande,
+            "diminue_bilan": flt(sum(l["montant"] for l in bilan), PRECISION),
+            "pieces_bilan": list(dict.fromkeys(l["journal_entry"] for l in bilan)),
+            "avoir_utilise": flt(sum(l["montant"] for l in avoirs), PRECISION),
+            "pieces_avoir": list(dict.fromkeys(l["journal_entry"] for l in avoirs)),
         })
     return out
+
+
+def base_dette(commandes_: list) -> dict:
+    """La dette à étaler avant bilan et les règlements qu'elle a déjà déduits.
+
+    Les crédits de bilan sont réintégrés car l'ajustement vient ensuite. Les
+    avoirs commerciaux restent déduits. Les versements seront exclus une seule
+    fois du consolidé, à hauteur de leur allocation sur ces commandes.
+    """
+    from bank_retenue_sync.partenaire.amorce import DEPUIS
+
+    deduits = defaultdict(float)
+    for c in commandes_:
+        for r in c.get("reglements") or []:
+            if (r.get("paye") and r.get("payment_entry")
+                    and (not r.get("date") or r["date"] >= DEPUIS)):
+                deduits[r["payment_entry"]] += flt(r["montant"])
+    return {
+        "base_sur_dette": True,
+        "base_echeancier": flt(sum(flt(c.get("dette")) + flt(c.get("diminue_bilan"))
+                                    for c in commandes_), PRECISION),
+        "reglements_deduits": [{"payment_entry": nom, "montant": flt(montant, PRECISION)}
+                                for nom, montant in sorted(deduits.items())],
+    }
 
 
 def tableau(mois: str) -> dict:
@@ -236,6 +290,7 @@ def tableau(mois: str) -> dict:
 
     liste_commandes = commandes(mois)
     total_commandes = flt(sum(c["total"] for c in liste_commandes), PRECISION)
+    base = base_dette(liste_commandes)
     solde = echeancier.solde_net(aqua["benefice"], partenaire["benefice"])
     ajustement = echeancier.ajustement(aqua["benefice"], partenaire["benefice"], total_charges)
 
@@ -251,6 +306,9 @@ def tableau(mois: str) -> dict:
 
     if enregistre:
         total_commandes = enregistre["total_commandes"]
+        base = {"base_sur_dette": bool(enregistre.get("base_sur_dette")),
+                "base_echeancier": enregistre.get("base_echeancier", total_commandes),
+                "reglements_deduits": enregistre.get("reglements_deduits") or []}
         solde = enregistre["solde_net"]
         ajustement = enregistre["ajustement"]
     if enregistre:
@@ -260,7 +318,7 @@ def tableau(mois: str) -> dict:
         report = enregistre["report"]
     else:
         versements, report = echeancier.ajuster(
-            echeancier.brut(total_commandes, annee, numero), ajustement)
+            echeancier.brut(base["base_echeancier"], annee, numero), ajustement)
 
     return {
         "mois": mois,
@@ -272,6 +330,7 @@ def tableau(mois: str) -> dict:
         "charges_libres": charges_libres,
         "total_charges": total_charges,
         "total_commandes": total_commandes,
+        **base,
         "solde_net": solde,
         "ajustement": ajustement,
         "ajustement_calcule": ajustement_calcule,
@@ -289,6 +348,9 @@ def tableau(mois: str) -> dict:
             "total": flt(sum(c["total"] for c in liste_commandes), PRECISION),
             "encaisse": flt(sum(c["encaisse"] for c in liste_commandes), PRECISION),
             "non_paye": flt(sum(c["non_paye"] for c in liste_commandes), PRECISION),
+            "dette": flt(sum(c["dette"] for c in liste_commandes), PRECISION),
+            "avoir_utilise": flt(sum(c["avoir_utilise"] for c in liste_commandes), PRECISION),
+            "diminue_bilan": flt(sum(c["diminue_bilan"] for c in liste_commandes), PRECISION),
             "restant": flt(sum(c["restant"] for c in liste_commandes), PRECISION),
         },
     }

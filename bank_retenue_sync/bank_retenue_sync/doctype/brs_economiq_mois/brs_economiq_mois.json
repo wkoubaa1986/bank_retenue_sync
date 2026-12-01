@@ -24,6 +24,9 @@
   "total_charges",
   "section_echeancier",
   "total_commandes",
+  "base_sur_dette",
+  "base_echeancier",
+  "reglements_deduits",
   "solde_net",
   "total_ajustement",
   "column_break_ech",
@@ -134,12 +137,37 @@
    "label": "Échéancier"
   },
   {
-   "description": "Ce que le partenaire doit sur le mois. C'est la base de l'échéancier.",
+   "description": "Total TTC des commandes. Les nouveaux échéanciers étalent leur dette avant bilan.",
    "fieldname": "total_commandes",
    "fieldtype": "Currency",
    "label": "Total des commandes",
    "precision": "3",
    "read_only": 1
+  },
+  {
+   "fieldname": "base_sur_dette",
+   "fieldtype": "Check",
+   "label": "Échéancier sur la dette",
+   "read_only": 1,
+   "default": "0",
+   "description": "Les anciens mois conservent leur calcul sur le total TTC."
+  },
+  {
+   "fieldname": "base_echeancier",
+   "fieldtype": "Currency",
+   "label": "Dette à étaler avant bilan",
+   "precision": "3",
+   "read_only": 1,
+   "depends_on": "base_sur_dette"
+  },
+  {
+   "fieldname": "reglements_deduits",
+   "fieldtype": "Code",
+   "options": "JSON",
+   "label": "Règlements déjà déduits de la base",
+   "read_only": 1,
+   "hidden": 1,
+   "description": "Allocations par Payment Entry exclues du consolidé pour éviter une seconde déduction."
   },
   {
    "description": "Bénéfice Aqua − bénéfice Economiq.",

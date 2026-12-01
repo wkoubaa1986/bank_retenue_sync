@@ -154,6 +154,8 @@ class PartenaireEconomiq {
     const a = d.bilan.aqua;
     const p = d.bilan.partenaire;
     const tc = d.totaux_commandes;
+    const dette = tc.dette ?? tc.non_paye;
+    const baseEcheancier = d.base_echeancier ?? d.total_commandes;
 
     const kpis = this._kpis([
       ["Bénéfice Aqua World", this._m(a.benefice), `ventes ${this._m(a.ventes)}`, ""],
@@ -166,7 +168,7 @@ class PartenaireEconomiq {
         ? "dû par Aqua World — déduit de l’échéancier"
         : "solde net + charges, déduit de l’échéancier", d.ajustement > 0 ? "warn" : "ok"],
       ["Commandes du mois", tc.nombre, `${this._m(tc.total)} au total`, ""],
-      ["Non payé", this._m(tc.non_paye), "dettes réelles", tc.non_paye > 0 ? "bad" : "ok"],
+      ["Dette non payée", this._m(dette), "dette portée au compte des dettes", dette > 0 ? "bad" : "ok"],
     ]);
 
     const avert = `<div class="pe-note">Les charges se saisissent ici ; l’ajustement et
@@ -219,7 +221,17 @@ class PartenaireEconomiq {
 
     const ecriture = this._ecriture(d);
 
-    const ech = `<div class="pe-scroll"><table class="pe-tbl">
+    const reglementsDeduits = (d.reglements_deduits || [])
+      .reduce((total, r) => total + (r.montant || 0), 0);
+    const base = `<div class="pe-note"><b>Base de l’échéancier :</b>
+      ${d.base_sur_dette ? (d.enregistre ? "dette retenue à l’enregistrement, avant bilan"
+        : "dette restante avant ajustement du bilan") : "total des commandes selon la règle enregistrée"}
+      — <b>${this._m(baseEcheancier)}</b> ÷ 3 = <b>${this._m(baseEcheancier / 3)}</b> par versement.
+      Le dernier versement reprend l’arrondi.
+      ${d.base_sur_dette && reglementsDeduits > 0.0005
+        ? `${this._m(reglementsDeduits)} de règlements sont déjà déduits de cette base et ne
+           seront pas imputés une seconde fois au consolidé.` : ""}</div>`;
+    const ech = base + `<div class="pe-scroll"><table class="pe-tbl">
       <thead><tr><th>Échéance</th><th class="num">Brut</th><th class="num">Absorbé</th>
         <th class="num">Dû</th><th>Statut</th><th>Note</th></tr></thead>
       <tbody>${(d.echeancier || []).map((e) => {
@@ -248,7 +260,8 @@ class PartenaireEconomiq {
     const commandes = (d.commandes || []).length
       ? `<div class="pe-scroll"><table class="pe-tbl"><thead><tr>
           <th>Commande</th><th>Date</th><th>Statut</th><th class="num">Total</th>
-          <th class="num">Encaissé</th><th class="num">Non payé</th><th class="num">Restant</th>
+          <th class="num">Encaissé</th><th class="num">Avoir utilisé</th>
+          <th class="num">Non payé</th><th class="num">Restant</th>
           <th>Règlements</th></tr></thead><tbody>
           ${d.commandes.map((c) => `<tr>
             <td>${this._lien("Sales Order", c.sales_order)}</td>
@@ -256,14 +269,17 @@ class PartenaireEconomiq {
             <td><span class="pe-badge neutre">${this._esc(c.statut || "")}</span></td>
             <td class="num">${this._m(c.total)}</td>
             <td class="num">${this._m(c.encaisse)}</td>
+            <td class="num">${c.avoir_utilise ? this._m(c.avoir_utilise) : "—"}</td>
             <td class="num">${c.non_paye
               ? `<span class="pe-badge bad">${this._m(c.non_paye)}</span>` : "—"}</td>
             <td class="num">${this._m(c.restant)}</td>
-            <td class="muted">${this._esc((c.reglements || [])
-              .map((r) => `${r.mode || "?"} ${this._m(r.montant)}`).join(" · "))}</td>
+            <td class="muted">${(c.reglements || []).map((r) =>
+              `${this._esc(r.mode || "?")} ${this._m(r.montant)}${r.journal_entry
+                ? ` (${this._lien("Journal Entry", r.journal_entry)})` : ""}`).join(" · ")}</td>
           </tr>`).join("")}</tbody>
           <tfoot><tr><td colspan="3">${tc.nombre} commande(s)</td>
             <td class="num">${this._m(tc.total)}</td><td class="num">${this._m(tc.encaisse)}</td>
+            <td class="num">${this._m(tc.avoir_utilise)}</td>
             <td class="num">${this._m(tc.non_paye)}</td><td class="num">${this._m(tc.restant)}</td>
             <td></td></tr></tfoot></table></div>`
       : '<div class="pe-vide">Aucune commande du partenaire sur ce mois.</div>';
@@ -290,9 +306,11 @@ class PartenaireEconomiq {
    */
   _note_report(d) {
     if (!(d.report > 0.0005)) return "";
-    const tete = (d.total_commandes || 0) > 0.0005
+    const tete = (d.base_echeancier ?? d.total_commandes ?? 0) > 0.0005
       ? `L’ajustement (<b>${this._m(d.ajustement)}</b>) dépasse l’échéancier du mois`
-      : "Aucune commande d’Economiq ce mois-ci : l’échéancier est vide et n’absorbe rien";
+      : d.base_sur_dette
+        ? "Aucune dette à étaler ce mois-ci : l’échéancier est vide et n’absorbe rien"
+        : "Aucune commande d’Economiq ce mois-ci : l’échéancier est vide et n’absorbe rien";
     const quand = d.enregistre
       ? ""
       : ` Ils n’y comptent qu’une fois le mois <b>enregistré</b> — la projection est affichée

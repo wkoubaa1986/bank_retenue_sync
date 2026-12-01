@@ -11,6 +11,8 @@ changerait des montants deja annonces. La case « Validé » gele le mois.
 """
 from __future__ import annotations
 
+import json
+
 import frappe
 from frappe.utils import flt
 
@@ -47,6 +49,11 @@ def lire(mois: str) -> dict | None:
         "charges": [{"libelle": c.libelle, "montant": flt(c.montant, PRECISION)}
                     for c in doc.charges],
         "total_commandes": flt(doc.total_commandes, PRECISION),
+        "base_sur_dette": bool(doc.get("base_sur_dette")),
+        "base_echeancier": flt(doc.get("base_echeancier") if doc.get("base_sur_dette")
+                                else doc.total_commandes, PRECISION),
+        "reglements_deduits": (json.loads(doc.get("reglements_deduits") or "[]")
+                                if doc.get("base_sur_dette") else []),
         "solde_net": flt(doc.solde_net, PRECISION),
         "total_charges": flt(doc.total_charges, PRECISION),
         "ajustement": flt(doc.total_ajustement, PRECISION),
@@ -60,11 +67,12 @@ def lire(mois: str) -> dict | None:
 
 
 def enregistrer(mois: str, bilan: dict, charges: list, total_commandes: float = 0.0,
-                valide: bool = False, ajustement_impose=None, journal_entry=None) -> dict:
+                valide: bool = False, ajustement_impose=None, journal_entry=None,
+                base: dict | None = None) -> dict:
     """Recalcule l'echeancier du mois, puis enregistre.
 
     LA CHAINE, dans l'ordre — c'est celle du rapport que le partenaire recoit :
-        echeancier brut = total des COMMANDES du mois / 3
+        echeancier brut = dette avant bilan / 3 (total TTC pour les anciens mois)
         ajustement      = (benefice Aqua − benefice Economiq) + charges libres
         echeancier du   = brut − ajustement, absorbe des la premiere echeance
 
@@ -95,7 +103,12 @@ def enregistrer(mois: str, bilan: dict, charges: list, total_commandes: float = 
     ajustement = (flt(ajustement_impose, PRECISION) if ajustement_impose is not None
                   else echeancier.ajustement(aqua.get("benefice"), partenaire.get("benefice"),
                                              total_charges))
-    brut = echeancier.brut(total_commandes, annee, numero)
+    base = base or {}
+    sur_dette = bool(base.get("base_sur_dette"))
+    base_echeancier = flt(base.get("base_echeancier") if sur_dette else total_commandes, PRECISION)
+    if sur_dette and not frappe.get_meta(DOCTYPE).has_field("base_sur_dette"):
+        frappe.throw("Le schéma du suivi partenaire doit être mis à jour avant d’enregistrer le mois.")
+    brut = echeancier.brut(base_echeancier, annee, numero)
     ajuste, report = echeancier.ajuster(brut, ajustement)
 
     doc = frappe.get_doc(DOCTYPE, mois) if existe(mois) else frappe.new_doc(DOCTYPE)
@@ -109,6 +122,9 @@ def enregistrer(mois: str, bilan: dict, charges: list, total_commandes: float = 
     doc.achats_partenaire = flt(partenaire.get("achats"), PRECISION)
     doc.benefice_partenaire = flt(partenaire.get("benefice"), PRECISION)
     doc.total_commandes = total_commandes
+    doc.base_sur_dette = int(sur_dette)
+    doc.base_echeancier = base_echeancier
+    doc.reglements_deduits = json.dumps((base.get("reglements_deduits") or []) if sur_dette else [])
     doc.solde_net = solde
     doc.total_charges = total_charges
     doc.total_ajustement = ajustement
@@ -187,6 +203,9 @@ def projete(tableau: dict) -> dict | None:
             "montant": montant, "note": e.get("note") or "", "paye": 0.0, "reste": montant,
             "statut": "absorbé" if montant <= 0.001 and deduit > 0 else "non_payé"})
     return {"mois": tableau.get("mois"), "libelle": tableau.get("libelle"), "valide": False,
+            "base_sur_dette": bool(tableau.get("base_sur_dette")),
+            "base_echeancier": tableau.get("base_echeancier", tableau.get("total_commandes", 0)),
+            "reglements_deduits": tableau.get("reglements_deduits") or [],
             "projete": True, "ajustement": arr(tableau.get("ajustement")),
             "report": arr(tableau.get("report")), "echeances": echeances}
 

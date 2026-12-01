@@ -52,6 +52,7 @@ jobs:
             bank_retenue_sync.tests.test_bordereaux
             bank_retenue_sync.tests.test_emis
             bank_retenue_sync.tests.test_facturation
+            bank_retenue_sync.tests.test_dette_partenaire
             bank_retenue_sync.tests.test_especes
             bank_retenue_sync.tests.test_rapport
             bank_retenue_sync.tests.test_rapprochement_client
