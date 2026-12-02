@@ -11,10 +11,12 @@ CE QUI MANQUE, d'apres ce que la banque a deja dit :
   - une REMISE DE CHEQUES creditee (regle `enc_cheque`) restee orpheline (aucun paiement ne porte
     « BR:<n°> ») et dont le bordereau n'est pas collecte : la photo permet de l'encaisser tout de suite ;
   - une REMISE DE TRAITES dont la BIAT a preleve la commission (regle `com_effet`) : la remise est faite, son
-    bordereau doit l'etre aussi (le montant des traites n'arrive qu'a l'echeance, et c'est lui qui le dira) ;
-  - un TROU dans les numeros : les bordereaux BIAT se suivent (7473932, 7473933, 7473934, puis 7473936) ; un
-    numero saute (7473935) est une remise faite mais pas encore creditee, ou un bordereau annule. Au-dela de
-    `TROU_MAX` numeros d'ecart, ce n'est plus un trou mais un autre carnet (7473685 puis 7473932).
+    bordereau doit l'etre aussi (le montant des traites n'arrive qu'a l'echeance, et c'est lui qui le dira).
+
+PLUS DE RELANCE DES NUMEROS SAUTES (02/12/2026, sa demande : « on n'a pas de carnet, on remplit sur place les
+bordereaux »). Les bordereaux sont des feuilles de la banque, remplies au guichet, dont les numeros servent aussi a
+ses autres clients : un numero saute entre deux remises (7473935, 9437103) ne dit rien, et la regle des « trous »
+n'envoyait que de fausses alertes a Salma et Nejib.
 
 Rien de tout cela ne s'invente : une personne peut ECARTER une ligne (bordereau annule, perdu…), avec son
 motif ; elle ne revient plus. Zitouna n'est pas concernee : elle publie le detail de ses remises.
@@ -28,8 +30,6 @@ BANQUE = "BIAT"
 ROLE = "Relance bordereaux"
 #: Les mouvements regardes : le compte BIAT est ouvert depuis le 02/11/2026.
 DEPUIS = "2026-11-01"
-#: Ecart maximal entre deux numeros connus pour parler d'un trou (au-dela : un autre carnet).
-TROU_MAX = 3
 #: Une commission de remise d'effets est couverte par un bordereau de traites collecte dans ces jours-la, si
 #: son numero n'est pas celui de la commission (le n° du libelle n'est peut-etre pas celui imprime).
 FENETRE_TRAITES = 10
@@ -37,7 +37,7 @@ FENETRE_TRAITES = 10
 CLE_ECARTES = "brs_bordereaux_ecartes"
 MOTIFS = ("Annulé ou abîmé (pas de remise)", "Bordereau perdu", "Autre")
 
-GENRE_REMISE, GENRE_TRAITES, GENRE_TROU = "remise_cheques", "remise_traites", "trou"
+GENRE_REMISE, GENRE_TRAITES = "remise_cheques", "remise_traites"
 
 
 # ---------------------------------------------------------------------------
@@ -74,28 +74,11 @@ def _date(valeur):
         return None
 
 
-def trous(numeros, trou_max: int = TROU_MAX) -> list:
-    """Les numeros sautes entre deux numeros connus voisins (au plus `trou_max` d'affilee). Pur.
-    -> [(numero manquant, numero connu juste apres)], dans l'ordre."""
-    connus = {}
-    for n in numeros or ():
-        chiffres = _chiffres(n)
-        if chiffres:
-            connus.setdefault(int(chiffres), chiffres)
-    valeurs = sorted(connus)
-    out = []
-    for a, b in zip(valeurs, valeurs[1:]):
-        if 1 < b - a <= trou_max + 1:
-            largeur = len(connus[a])
-            out.extend((str(n).zfill(largeur), connus[b]) for n in range(a + 1, b))
-    return out
-
-
 def manquants(remises: list, commissions_effets: list, bordereaux: list, ecartes: dict) -> list:
     """Les bordereaux a photographier. Pur.
 
-    `remises` : [{numero, date, montant, statut}] — remises de cheques creditees par la BIAT (toutes, meme
-      encaissees : leurs numeros servent a reperer les trous) ;
+    `remises` : [{numero, date, montant, statut}] — remises de cheques creditees par la BIAT (seules les
+      orphelines sont relancees) ;
     `commissions_effets` : [{numero, date, montant}] — commissions de remise d'effets ;
     `bordereaux` : [{numero, nature, date_remise}] — bordereaux BIAT deja collectes ;
     `ecartes` : {cle: …} — lignes ecartees a la main.
@@ -133,18 +116,6 @@ def manquants(remises: list, commissions_effets: list, bordereaux: list, ecartes
                     "titre": "Remise de traites BIAT" + (f" n° {numero}" if numero else ""),
                     "detail": f"la BIAT a pris sa commission le {_jour(c.get('date'))} : la remise est faite, "
                               "son bordereau n’est pas enregistré."})
-
-    # Les trous : la serie des bordereaux de cheques (numeros credites + collectes + ecartes comme trous).
-    serie = [r.get("numero") for r in remises or ()] \
-        + [b.get("numero") for b in bordereaux or () if b.get("nature") == "Chèques"]
-    dates = {_chiffres(r.get("numero")): str(r.get("date") or "")[:10] for r in remises or ()}
-    for numero, suivant in trous(serie):
-        if numero in collectes:
-            continue                      # collecte sous une autre nature (lu « Traites ») : il n'est pas perdu
-        out.append({"genre": GENRE_TROU, "numero": numero, "date": dates.get(suivant, ""), "montant": None,
-                    "titre": f"Bordereau BIAT n° {numero}",
-                    "detail": f"ni photo, ni encaissement de la BIAT, alors que le n° {suivant} est connu. "
-                              "Remise faite : prenez-le en photo ; bordereau annulé ou abîmé : dites-le."})
 
     for ligne in out:
         ligne["cle"] = cle(ligne["genre"], ligne["numero"], ligne["date"])
