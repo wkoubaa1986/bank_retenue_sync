@@ -99,6 +99,14 @@ def _to_text(content) -> str:
     b = content or b""
     if b[:2] in (b"\xff\xfe", b"\xfe\xff"):                 # BOM UTF-16
         return b.decode("utf-16", errors="replace").replace("\x00", "")
+    # REMPLISSAGE NUL EN FIN DE FICHIER. L'advice du 01/12/2026 = 320 octets de texte ASCII suivis
+    # de 190 octets NUL : plus d'un quart de NUL, il passait pour de l'UTF-16 sans BOM, se decodait
+    # en ideogrammes (net 0) et le virement Aramex de 473,430 (FT26336NY92W) restait orphelin.
+    # Un texte qui n'a AUCUN NUL avant son remplissage final n'est pas de l'UTF-16 (ou chaque
+    # caractere ASCII porte son NUL).
+    corps = b.rstrip(b"\x00")
+    if corps and b"\x00" not in corps:
+        return corps.decode("utf-8", errors="replace")
     if b.count(b"\x00") > len(b) // 4:                      # UTF-16 sans BOM (beaucoup de NUL)
         for enc in ("utf-16-le", "utf-16-be"):
             try:
