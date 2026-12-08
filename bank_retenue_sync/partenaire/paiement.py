@@ -11,6 +11,11 @@ facturees, soldees hors du mecanisme des references, dont des commandes d'octobr
 Seules comptent les commandes portant une piece de dette au compte `Dettes - A&S` : six a ce
 jour, toutes posterieures a juin 2026.
 
+⚠️ ET LA DETTE BILAN, QUI N'EST PAS UNE COMMANDE. Quand le bilan d'un mois laisse le partenaire
+debiteur (ajustement negatif), l'ecriture de bilan porte cette dette au DEBIT de son compte
+client, sans commande. Elle s'eteint comme les autres, a sa date, en referencant l'ecriture —
+sans piece de dette a remplacer.
+
 ⚠️ ET CES COMMANDES SONT SATUREES : leur `advance_paid` egale leur total, la piece de dette
 occupe toute la place. ERPNext refuse alors toute avance supplementaire. Encaisser revient donc a
 REMPLACER de la dette par du reglement :
@@ -38,7 +43,7 @@ COMPTE_DEBITEURS = "Débiteurs - A&S"
 
 
 def cibles(jusqu_au: str) -> list:
-    """Les commandes portant une dette, de la plus ancienne a la plus recente."""
+    """Les dettes a eteindre, de la plus ancienne a la plus recente : commandes et dette bilan."""
     from bank_retenue_sync.partenaire.economiq import COMPTE_DETTES, MODE_DETTE
 
     lignes = frappe.db.sql("""
@@ -53,9 +58,46 @@ def cibles(jusqu_au: str) -> list:
         group by so.name
         order by so.transaction_date asc, so.name asc
     """, (CLIENT, jusqu_au, MODE_DETTE, COMPTE_DETTES), as_dict=True)
-    return [{"sales_order": l.name, "date": str(l.transaction_date or ""),
-             "total": flt(l.grand_total, PRECISION), "dette": flt(l.dette, PRECISION),
-             "pieces": (l.pieces or "").split(",") if l.pieces else []} for l in lignes]
+    commandes = [{"sales_order": l.name, "date": str(l.transaction_date or ""),
+                  "total": flt(l.grand_total, PRECISION), "dette": flt(l.dette, PRECISION),
+                  "pieces": (l.pieces or "").split(",") if l.pieces else []} for l in lignes]
+    return ordonner(commandes + dettes_bilan(jusqu_au))
+
+
+def dettes_bilan(jusqu_au: str) -> list:
+    """Les dettes bilan encore ouvertes : ce qui reste du au DEBIT des ecritures de bilan.
+
+    ⚠️ LE RESTE SE LIT DANS LE GRAND LIVRE DES TIERS, PAS DANS L'ECRITURE. Un reglement qui
+    reference l'ecriture la diminue dans `tabPayment Ledger Entry` ; relire le debit d'origine
+    reclamerait deux fois ce qui est deja paye.
+    """
+    from bank_retenue_sync.partenaire.ecriture import COMPTE_PARTENAIRE
+    from bank_retenue_sync.partenaire.echeancier import DETTE_BILAN
+
+    lignes = frappe.db.sql("""
+        select ple.against_voucher_no je, je.posting_date, round(sum(ple.amount), 3) reste
+        from `tabPayment Ledger Entry` ple
+        join `tabJournal Entry` je on je.name = ple.against_voucher_no and je.docstatus = 1
+        where ple.delinked = 0 and ple.party_type = 'Customer' and ple.party = %s
+          and ple.account = %s and ple.against_voucher_type = 'Journal Entry'
+          and je.posting_date <= %s
+          and exists (select 1 from `tabJournal Entry Account` p
+                      where p.parent = je.name and p.account = %s)
+        group by ple.against_voucher_no, je.posting_date
+        having reste > 0.001
+    """, (CLIENT, COMPTE_DEBITEURS, jusqu_au, COMPTE_PARTENAIRE), as_dict=True)
+    return [{"sales_order": None, "journal_entry": l.je, "nature": DETTE_BILAN,
+             "libelle": "Dette bilan %s-%s" % (str(l.posting_date)[5:7], str(l.posting_date)[:4]),
+             "date": str(l.posting_date or ""), "total": flt(l.reste, PRECISION),
+             "dette": flt(l.reste, PRECISION), "pieces": []} for l in lignes]
+
+
+def ordonner(cibles_: list) -> list:
+    """La plus ancienne dette d'abord ; a date egale, les commandes avant la dette bilan."""
+    return sorted(cibles_ or [], key=lambda c: (c.get("date") or "",
+                                                1 if c.get("journal_entry") else 0,
+                                                c.get("sales_order") or c.get("journal_entry")
+                                                or ""))
 
 
 def planifier(montant, cibles_) -> tuple[list, float]:
@@ -73,10 +115,14 @@ def planifier(montant, cibles_) -> tuple[list, float]:
         regle = round(min(reste, dette_), PRECISION)
         if regle <= 0.001:
             continue
-        plan.append({"sales_order": c["sales_order"], "date": c.get("date"),
-                     "dette_avant": dette_, "regle": regle,
-                     "dette_apres": round(dette_ - regle, PRECISION),
-                     "pieces": c.get("pieces") or []})
+        ligne = {"sales_order": c.get("sales_order"), "date": c.get("date"),
+                 "dette_avant": dette_, "regle": regle,
+                 "dette_apres": round(dette_ - regle, PRECISION),
+                 "pieces": c.get("pieces") or []}
+        if c.get("journal_entry"):
+            ligne.update(journal_entry=c["journal_entry"], nature=c.get("nature"),
+                         libelle=c.get("libelle") or c["journal_entry"])
+        plan.append(ligne)
         reste = round(reste - regle, PRECISION)
     return plan, max(0.0, reste)
 
@@ -100,7 +146,7 @@ def empreinte(plan: list) -> str:
     for ligne in plan or []:
         pieces = sorted((ligne.get("pieces") or []))
         parts.append("%s|%.3f|%.3f|%s" % (
-            ligne.get("sales_order") or "",
+            ligne.get("sales_order") or ligne.get("journal_entry") or "",
             round(float(ligne.get("dette_avant") or 0), PRECISION),
             round(float(ligne.get("regle") or 0), PRECISION),
             ",".join(pieces),
@@ -156,6 +202,8 @@ def proposer(montant, date=None) -> dict:
     return {
         "date": str(date), "montant": montant, "cibles": liste,
         "dette_totale": flt(sum(c["dette"] for c in liste), PRECISION),
+        # La dette bilan a part des achats : l'ecran la nomme separement.
+        "dette_bilan": flt(sum(c["dette"] for c in liste if c.get("journal_entry")), PRECISION),
         "repartition": plan, "avance": avance,
         # L'empreinte du plan EXACTEMENT tel qu'il est montre. L'ecran la renvoie a la creation,
         # qui refuse si la base a bouge entre-temps.
@@ -235,9 +283,12 @@ def creer(montant, date=None, mode=None, compte=None, reference=None, valider=No
             doc.reference_no = reference or ""
             doc.reference_date = date
             for p in plan:
-                doc.append("references", {"reference_doctype": "Sales Order",
-                                          "reference_name": p["sales_order"],
-                                          "allocated_amount": p["regle"]})
+                # La dette bilan se regle sur l'ecriture de bilan elle-meme : rien a remplacer.
+                je = p.get("journal_entry")
+                doc.append("references", {
+                    "reference_doctype": "Journal Entry" if je else "Sales Order",
+                    "reference_name": je or p["sales_order"],
+                    "allocated_amount": p["regle"]})
             doc.flags.ignore_permissions = True
             doc.insert()
             if valider:
@@ -245,7 +296,7 @@ def creer(montant, date=None, mode=None, compte=None, reference=None, valider=No
 
             recreees = M_dette.recreer(                              # 3. le solde de dette
                 [{"sales_order": p["sales_order"], "montant": p["dette_apres"], "date": date,
-                  "reference": p["sales_order"]} for p in plan],
+                  "reference": p["sales_order"]} for p in plan if not p.get("journal_entry")],
                 valider=valider, commit=False)
         except Exception:
             frappe.db.rollback(save_point=SAVEPOINT)

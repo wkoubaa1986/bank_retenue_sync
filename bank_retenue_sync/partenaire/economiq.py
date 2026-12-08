@@ -337,6 +337,9 @@ def tableau(mois: str) -> dict:
         "ecriture": piece,
         "echeancier": versements,
         "report": report,
+        # Un ajustement negatif ne reduit pas l'echeancier : il forme la DETTE BILAN, une echeance
+        # a part, due par Economiq a la fin du mois suivant (`echeancier.dette_bilan`).
+        "dette_bilan": echeancier.dette_bilan(ajustement, mois),
         "regle_bilan": _regle_bilan(bilan),
         "enregistre": bool(enregistre),
         "valide": bool((enregistre or {}).get("valide")),

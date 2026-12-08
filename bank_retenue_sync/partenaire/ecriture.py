@@ -11,6 +11,7 @@ Solution ». Sa structure, lue sur les remarques de chaque ligne :
     debit   Depenses non declarees   charges portees par Aqua (salaire, corrections)
     credit  Economiq Aqua Solution   ventes Economiq du mois
     credit  Debiteurs (tiers)        AJUSTEMENT — la ligne d equilibre, rattachee a une commande
+    debit   Debiteurs (tiers)        ... ou DETTE BILAN quand l equilibre est negatif (sans commande)
 
 ⚠️ LE LIBELLE VA DANS LE NUMERO DE REFERENCE, PAS SEULEMENT DANS LA REMARQUE. C'est `cheque_no`
 qui porte « Bilan activite MM-YYYY Economiq Aqua Solution » sur les dix ecritures relevees, et
@@ -60,13 +61,16 @@ COMPTE_CHARGES = "Dépenses non déclarées - A&S"
 
 
 def ajustement_des_lignes(lignes: list) -> float:
-    """Somme des credits portes au debiteur du partenaire. Fonction pure.
+    """Credits moins debits portes au debiteur du partenaire. Fonction pure.
 
     ⚠️ PLUSIEURS LIGNES POSSIBLES. L ecriture d avril 2026 en porte trois (376,500 + 67,925 +
     55,075) ; ne lire que la premiere sous-estimerait l ajustement de 123,000.
+
+    ⚠️ ET LE SIGNE COMPTE. Un ajustement negatif — la DETTE BILAN, novembre 2026 — se passe au
+    DEBIT du debiteur : le partenaire doit davantage. Ne lire que les credits le ramenait a 0.
     """
     return round(sum(
-        float(l.get("credit") or 0) for l in (lignes or [])
+        float(l.get("credit") or 0) - float(l.get("debit") or 0) for l in (lignes or [])
         if (l.get("account") or "") == COMPTE_DEBITEURS and (l.get("party") or "") == CLIENT
     ), PRECISION)
 
@@ -88,7 +92,8 @@ def lire(mois: str) -> dict | None:
         join `tabJournal Entry Account` d on d.parent = je.name
         join `tabJournal Entry Account` p on p.parent = je.name
         where je.docstatus = 1 and je.posting_date between %s and %s
-          and d.account = %s and d.party = %s and d.credit_in_account_currency > 0
+          and d.account = %s and d.party = %s
+          and (d.credit_in_account_currency > 0 or d.debit_in_account_currency > 0)
           and p.account = %s
         order by je.posting_date desc
     """, (debut, fin, COMPTE_DEBITEURS, CLIENT, COMPTE_PARTENAIRE), as_dict=True)
@@ -111,13 +116,15 @@ def lire(mois: str) -> dict | None:
 
     entete = frappe.db.get_value("Journal Entry", nom,
                                  ["posting_date", "user_remark"], as_dict=True)
+    ajustement = ajustement_des_lignes(lignes)
     return {
         "journal_entry": nom,
         "date": str(entete.posting_date or ""),
         "libelle": (entete.user_remark or "").strip().splitlines()[0] if entete.user_remark else "",
         "autres": [n.name for n in noms[1:]],
         "lignes": lignes,
-        "ajustement": ajustement_des_lignes(lignes),
+        "ajustement": ajustement,
+        "dette_bilan": flt(max(0.0, -ajustement), PRECISION),
         "charges": flt(sum(l["debit"] for l in lignes if l["compte"] == COMPTE_CHARGES),
                        PRECISION),
         "ventes_partenaire": flt(sum(l["credit"] for l in lignes
@@ -277,7 +284,7 @@ def proposer(mois: str) -> dict:
     Les deux montants issus des prix d'achat sont rendus tels quels avec `fiable: False` — a
     l'appelant de les corriger. Les masquer les ferait passer pour verifies.
     """
-    from bank_retenue_sync.partenaire import dette as M_dette, economiq
+    from bank_retenue_sync.partenaire import dette as M_dette, echeancier, economiq
 
     mois = periode.normaliser(mois)
     tableau = economiq.tableau(mois)
@@ -315,8 +322,9 @@ def proposer(mois: str) -> dict:
                               "remarque": "Ventes Economiq {0}/{1}".format(mm, aaaa)},
         "charges": charges,
         "total_charges": total_charges,
-        "equilibre": equilibre(aqua["benefice"], partenaire["achats"], total_charges,
-                               partenaire["ventes"]),
+        "equilibre": equilibre_du_mois,
+        # Negatif, l'equilibre n'est pas une reduction : c'est une dette bilan, a payer a part.
+        "dette_bilan": echeancier.dette_bilan(equilibre_du_mois, mois),
     }
 
 
@@ -335,11 +343,14 @@ def creer(mois: str, benefice_aqua, achats_partenaire, ventes_partenaire,
                for c in (charges or []) if flt(c.get("montant"), PRECISION)]
     total_charges = flt(sum(c["montant"] for c in charges), PRECISION)
     ajustement = equilibre(benefice_aqua, achats_partenaire, total_charges, ventes_partenaire)
-    if ajustement <= 0:
+    # ⚠️ NEGATIF N'EST PAS UNE ERREUR : C'EST LA DETTE BILAN. Le bilan laisse le partenaire
+    # debiteur ; la ligne d'equilibre passe au DEBIT de son compte client, sans commande — elle ne
+    # reduit aucun achat, elle s'y ajoute a part (novembre 2026 : 10,420). Seul un equilibre NUL
+    # reste refuse : sans ligne au debiteur, `lire` ne reconnaitrait pas la piece.
+    if abs(ajustement) <= 0.001:
         frappe.throw(
-            "L’équilibre au débiteur vaut {0} : l’écriture réclamerait au partenaire un montant "
-            "nul ou négatif. Vérifie les montants avant de créer le brouillon.".format(
-                frappe.utils.fmt_money(ajustement, currency="TND")))
+            "L’équilibre au débiteur est nul : l’écriture n’aurait pas de ligne au débiteur du "
+            "partenaire. Vérifie les montants avant de créer le brouillon.")
 
     mm, aaaa = mois[5:7], mois[:4]
     doc = frappe.new_doc("Journal Entry")
@@ -374,12 +385,18 @@ def creer(mois: str, benefice_aqua, achats_partenaire, ventes_partenaire,
     plan = [{"sales_order": p.get("sales_order"), "montant": flt(p.get("montant"), PRECISION)}
             for p in (repartition or []) if flt(p.get("montant"), PRECISION) > 0.001]
     reparti = flt(sum(p["montant"] for p in plan), PRECISION)
+    if plan and ajustement < 0:
+        frappe.throw("Un ajustement négatif (dette bilan) ne réduit aucune commande : la "
+                     "répartition doit être vide.")
     if plan and abs(reparti - ajustement) > 0.001:
         frappe.throw(
             "La répartition totalise {0} pour un ajustement de {1} : l’écriture ne serait pas "
             "équilibrée.".format(reparti, ajustement))
 
-    if plan:
+    if ajustement < 0:
+        doc.append("accounts", ligne(COMPTE_DEBITEURS, debit=-ajustement, tiers=True,
+                                     remarque="Dette bilan {0}/{1}".format(mm, aaaa)))
+    elif plan:
         for p in plan:
             doc.append("accounts", ligne(
                 COMPTE_DEBITEURS, credit=p["montant"], tiers=True, commande=p["sales_order"],
@@ -391,7 +408,8 @@ def creer(mois: str, benefice_aqua, achats_partenaire, ventes_partenaire,
     doc.flags.ignore_permissions = True
     doc.insert()          # docstatus 0 — le brouillon s arrete ici, volontairement.
     frappe.db.commit()
-    return {"journal_entry": doc.name, "ajustement": ajustement, "date": str(doc.posting_date)}
+    return {"journal_entry": doc.name, "ajustement": ajustement, "date": str(doc.posting_date),
+            "dette_bilan": flt(max(0.0, -ajustement), PRECISION)}
 
 
 def executer(mois: str, benefice_aqua, achats_partenaire, ventes_partenaire,

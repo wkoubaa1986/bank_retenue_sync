@@ -130,6 +130,8 @@ def get_consolide(mois=None) -> dict:
         "total": base["total"],
         "reste": base["reste"],
         "paye": base["paye"],
+        # Achats et dette bilan, separement : l'ecran ne les fond pas dans un seul reste du.
+        "par_nature": base["par_nature"],
     }
     if projete:
         try:

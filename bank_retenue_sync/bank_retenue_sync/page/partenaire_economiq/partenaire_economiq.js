@@ -164,9 +164,12 @@ class PartenaireEconomiq {
       // Le SENS d’abord : un ajustement positif est dû par Aqua World (bénéfice Aqua World dû à
       // Economiq − bénéfice Economiq dû à Aqua World), et c’est pour cela qu’il RÉDUIT ce que
       // le partenaire doit. Le rapport court disait l’inverse jusqu’au 04/11/2026.
-      ["Ajustement", this._m(d.ajustement), d.ajustement > 0
-        ? "dû par Aqua World — déduit de l’échéancier"
-        : "solde net + charges, déduit de l’échéancier", d.ajustement > 0 ? "warn" : "ok"],
+      // Négatif, c’est l’inverse : le partenaire doit davantage — la DETTE BILAN, à part des achats.
+      ["Ajustement", this._m(d.ajustement), d.dette_bilan
+        ? `dû par Economiq — dette bilan, à payer le ${d.dette_bilan.date}`
+        : d.ajustement > 0 ? "dû par Aqua World — déduit de l’échéancier"
+        : "solde net + charges, déduit de l’échéancier",
+        d.dette_bilan ? "bad" : d.ajustement > 0 ? "warn" : "ok"],
       ["Commandes du mois", tc.nombre, `${this._m(tc.total)} au total`, ""],
       ["Dette non payée", this._m(dette), "dette portée au compte des dettes", dette > 0 ? "bad" : "ok"],
     ]);
@@ -195,8 +198,9 @@ class PartenaireEconomiq {
         <button data-action="ajouter-charge" ${d.valide ? "disabled" : ""}>+ Charge</button>
         <label style="font-size:12px;color:var(--text-muted);">Ajustement</label>
         <b data-role="ajustement" style="font-variant-numeric:tabular-nums;">${this._m(d.ajustement)}</b>
-        <span class="muted" style="font-size:11.5px;">= solde net du bilan + charges, déduit de
-          l’échéancier à partir de la première échéance. Ne se saisit pas.</span>
+        <span class="muted" style="font-size:11.5px;">= solde net du bilan + charges. Positif, il
+          est déduit de l’échéancier à partir de la première échéance ; négatif, il devient une
+          dette bilan, à payer à part. Ne se saisit pas.</span>
         <span style="flex:1"></span>
         <button data-action="rapport">Rapport du mois…</button>
         <button data-action="enregistrer" class="fort" ${d.valide ? "disabled" : ""}>
@@ -255,7 +259,7 @@ class PartenaireEconomiq {
       }).join("")}</tbody>
       <tfoot><tr><td colspan="3">Report au consolidé</td>
         <td class="num">${this._m(d.report)}</td><td colspan="2"></td></tr></tfoot>
-      </table></div>${this._note_report(d)}`;
+      </table></div>${this._note_report(d)}${this._dette_bilan(d)}`;
 
     const commandes = (d.commandes || []).length
       ? `<div class="pe-scroll"><table class="pe-tbl"><thead><tr>
@@ -318,6 +322,22 @@ class PartenaireEconomiq {
     return `<div class="pe-note">${tete}. <b>${this._m(d.report)}</b> dus par Aqua World
       descendent au consolidé, sur les échéances encore ouvertes, de la plus ancienne à la plus
       récente.${quand}</div>`;
+  }
+
+  /** La dette bilan du mois : un ajustement négatif, dû par Economiq, à part des achats.
+   *
+   * ⚠️ ELLE NE S’AJOUTE PAS AUX ÉCHÉANCES CI-DESSUS. Celles-ci étalent les achats du partenaire ;
+   * la dette bilan a sa propre ligne, au consolidé comme dans le rapport. Novembre 2026 : −10,420
+   * d’ajustement qui, jusqu’au 08/12/2026, ne réduisait rien et n’apparaissait nulle part.
+   */
+  _dette_bilan(d) {
+    const b = d.dette_bilan;
+    if (!b) return "";
+    const quand = d.enregistre ? "" : ` Elle n’y compte qu’une fois le mois <b>enregistré</b>.`;
+    return `<div class="pe-note alerte"><b>${this._esc(b.libelle)} : ${this._m(b.montant)}</b>
+      dus par Economiq, à payer le <b>${this._esc(b.date)}</b>. L’ajustement du mois est négatif :
+      il ne réduit aucune échéance des achats, il augmente la dette. Elle apparaît à part au
+      consolidé, sur sa propre ligne « Dette bilan ».${quand}</div>`;
   }
 
   /** L’écriture de bilan du mois — celle qui fixe l’ajustement.
@@ -415,7 +435,9 @@ class PartenaireEconomiq {
     this.$root.find('[data-role="ajustement"]').text(this._m(ajust));
     this.$root.find('[data-role="apercu"]').html(
       `Aperçu : solde net <b>${this._m(solde)}</b> + charges <b>${this._m(total)}</b>
-       → ajustement <b>${this._m(ajust)}</b>, déduit de l’échéancier dès la première échéance.
+       → ajustement <b>${this._m(ajust)}</b>${ajust < -0.0005
+         ? ` : dette bilan de <b>${this._m(-ajust)}</b> due par Economiq, à payer à part des achats.`
+         : ", déduit de l’échéancier dès la première échéance."}
        <span class="muted">Enregistre pour figer le calcul et alimenter le consolidé.</span>`);
   }
 
@@ -519,7 +541,12 @@ class PartenaireEconomiq {
       // refuse la pièce. C’est voulu — recalculer ici en silence produirait une répartition que
       // personne n’a vérifiée contre le crédit restant des commandes.
       const decale = Math.abs(eq - (p.equilibre || 0)) > 0.001;
-      const plan = (p.repartition || []).length
+      // Négatif, l’ajustement ne réduit aucune commande : il passe au DÉBIT du compte client,
+      // c’est la dette bilan.
+      const plan = eq < -0.0005
+        ? `aucune — <b>dette bilan de ${this._m(-eq)}</b> portée au débit du compte client
+           d’Economiq, sans commande, à payer à part des achats`
+        : (p.repartition || []).length
         ? p.repartition.map((r) => `${r.sales_order} → ${this._m(r.montant)}`).join("<br>")
         : `<span style="color:#a93226;">aucune commande ne peut absorber l’ajustement</span>`;
       d.get_field("resume").$wrapper.html(
@@ -673,7 +700,7 @@ class PartenaireEconomiq {
                [this._esc(q.date)])
           : __("saisis un montant");
         const lignes = (q.repartition || []).length
-          ? q.repartition.map((r) => `<tr><td>${this._esc(r.sales_order)}</td>
+          ? q.repartition.map((r) => `<tr><td>${this._esc(r.libelle || r.sales_order)}</td>
               <td class="muted">${this._esc(r.date)}</td>
               <td style="text-align:right;">${this._m(r.dette_avant)}</td>
               <td style="text-align:right;"><b>${this._m(r.regle)}</b></td>
@@ -682,11 +709,12 @@ class PartenaireEconomiq {
         d.get_field("apercu").$wrapper.html(
           `<table style="width:100%;font-size:12.5px;border-collapse:collapse;">
             <thead><tr style="text-align:left;color:var(--text-muted);font-size:11px;">
-              <th>Commande</th><th>Date</th><th style="text-align:right;">Dette</th>
+              <th>Dette</th><th>Date</th><th style="text-align:right;">Dette</th>
               <th style="text-align:right;">Réglé</th><th style="text-align:right;">Reste</th>
             </tr></thead><tbody>${lignes}</tbody></table>
            <div style="color:var(--text-muted);font-size:11px;margin-top:4px;">
-             dette totale ${this._m(q.dette_totale)} sur ${q.cibles.length} commande(s)
+             dette totale ${this._m(q.dette_totale)} sur ${q.cibles.length} dette(s)${
+               q.dette_bilan > 0.0005 ? `, dont dette bilan ${this._m(q.dette_bilan)}` : ""}
              ${q.avance > 0.001
                ? ` · <span style="color:#9c6f00;">${this._m(q.avance)} irait en avance</span>`
                : ""}
@@ -709,7 +737,7 @@ class PartenaireEconomiq {
     const pieces = p.repartition.flatMap((r) => r.pieces || []);
     if (!pieces.length) return true;
     const lignes = p.repartition.map((r) => `<tr>
-      <td>${this._esc(r.sales_order)}</td>
+      <td>${this._esc(r.libelle || r.sales_order)}</td>
       <td class="muted">${this._esc((r.pieces || []).join(", "))}</td>
       <td style="text-align:right;">${this._m(r.dette_avant)}</td>
       <td style="text-align:right;">${this._m(r.regle)}</td>
@@ -889,13 +917,26 @@ class PartenaireEconomiq {
         <span class="muted" style="font-size:11.5px;">tu indiques où l’argent est arrivé et
           combien ; la pièce est créée dans ERPNext et les dettes ajustées. Le consolidé
           l’impute au prochain chargement.</span></div>`;
-      $c.html(saisie + this._note_projection(c) + excedent + dettes
+      // ⚠️ LES ACHATS ET LA DETTE BILAN SE LISENT SÉPARÉMENT. Fondre la dette bilan dans le
+      // reste dû cacherait qu’une part de ce que doit Economiq ne vient pas de ses commandes.
+      const pn = c.par_nature || {};
+      const bilan = pn.dette_bilan || {};
+      const separe = (bilan.total || 0) > 0.0005
+        ? `<div class="pe-note">Reste dû : achats <b>${this._m((pn.commandes || {}).reste)}</b>
+           · dette bilan <b>${this._m(bilan.reste)}</b>
+           <span class="muted">(dette bilan due ${this._m(bilan.total)}, payée
+           ${this._m(bilan.paye)})</span></div>` : "";
+      $c.html(saisie + this._note_projection(c) + excedent + dettes + separe
         + `<div class="pe-scroll"><table class="pe-tbl">
-        <thead><tr><th>Échéance</th><th class="num">Dû</th><th class="num">Payé</th>
+        <thead><tr><th>Échéance</th><th>Nature</th><th class="num">Dû</th><th class="num">Payé</th>
           <th class="num">Reste</th><th>Statut</th><th>Règlements</th>
           <th>D’où ça vient</th></tr></thead>
         <tbody>${c.lignes.map((l) => `<tr>
-          <td>${l.date}</td><td class="num"><b>${this._m(l.montant)}</b></td>
+          <td>${l.date}</td>
+          <td>${l.nature === "dette_bilan"
+            ? `<span class="pe-badge bad">${this._esc(l.libelle || "Dette bilan")}</span>`
+            : `<span class="pe-badge neutre">Achats</span>`}</td>
+          <td class="num"><b>${this._m(l.montant)}</b></td>
           <td class="num">${l.paye ? this._m(l.paye) : "—"}</td>
           <td class="num">${l.reste ? this._m(l.reste) : "—"}</td>
           <td><span class="pe-badge ${l.statut === "payé" ? "ok"
@@ -906,7 +947,7 @@ class PartenaireEconomiq {
             : "—"}</td>
           <td class="muted" style="font-size:11px;">${this._esc(l.detail)}</td></tr>`).join("")}
         </tbody>
-        <tfoot><tr><td>${c.mois_enregistres.length} mois</td>
+        <tfoot><tr><td colspan="2">${c.mois_enregistres.length} mois</td>
           <td class="num">${this._m(c.total)}</td><td class="num">${this._m(c.paye)}</td>
           <td class="num">${this._m(c.reste)}</td><td colspan="3"></td></tr></tfoot>
         </table></div>`);
@@ -924,9 +965,12 @@ class PartenaireEconomiq {
   _note_projection(c) {
     const p = c && c.projection;
     if (!p) return "";
+    const nom = (x) => x.libelle
+      ? `${this._esc(x.libelle)} (échéance du ${this._esc(x.date)})`
+      : `échéance du ${this._esc(x.date)}`;
     const lignes = (p.changements || []).map((x) => (x.nouvelle
-      ? `nouvelle échéance du ${this._esc(x.date)} : <b>${this._m(x.montant_apres)}</b>`
-      : `échéance du ${this._esc(x.date)} : reste ${this._m(x.reste_avant)} →
+      ? `nouvelle ${nom(x)} : <b>${this._m(x.montant_apres)}</b>`
+      : `${nom(x)} : reste ${this._m(x.reste_avant)} →
          <b>${this._m(x.reste_apres)}</b>${Math.abs(x.montant_apres - x.montant_avant) > 0.0005
           ? ` <span class="muted">(dû ${this._m(x.montant_avant)} → ${this._m(x.montant_apres)})</span>`
           : ""}`));

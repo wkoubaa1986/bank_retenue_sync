@@ -11,8 +11,22 @@ import calendar
 PRECISION = 3
 
 
+#: La nature d'une ligne du consolide. Les ACHATS d'Economiq (ses commandes chez Aqua World,
+#: etalees en trois versements) et la DETTE BILAN (un ajustement negatif : le bilan du mois laisse
+#: le partenaire debiteur) ne se melangent jamais — l'utilisateur veut les voir separement
+#: (08/12/2026).
+COMMANDES = "commandes"
+DETTE_BILAN = "dette_bilan"
+_RANG = {COMMANDES: 0, DETTE_BILAN: 1}
+
+
 class BaseDetteInvalide(ValueError):
     """Un règlement retiré de la base enregistrée a été annulé ou diminué."""
+
+
+def _ordre(ligne) -> tuple:
+    """L'ordre du consolide : la date, puis les achats avant la dette bilan du meme jour."""
+    return (ligne.get("date") or "", _RANG.get(ligne.get("nature") or COMMANDES, 0))
 
 
 def _arr(v) -> float:
@@ -96,6 +110,30 @@ def ajustement(benefice_aqua: float, benefice_partenaire: float, charges: float 
     return _arr(solde_net(benefice_aqua, benefice_partenaire) + _arr(charges))
 
 
+def dette_bilan(ajustement: float, mois: str) -> dict | None:
+    """La dette bilan d'un mois : son ajustement quand il est NEGATIF. Fonction pure.
+
+    -> {mois, date, montant, libelle}, ou None si l'ajustement n'est pas negatif.
+
+    ⚠️ UN AJUSTEMENT NEGATIF NE DISPARAIT PAS. Positif, il est du par Aqua World et reduit
+    l'echeancier des commandes. Negatif, c'est l'inverse : le bilan laisse le partenaire debiteur,
+    et `ajuster`, qui n'absorbe que du positif, le laissait tomber — novembre 2026 perdait ainsi
+    10,420 TND dus par Economiq. La dette AUGMENTE.
+
+    ⚠️ ET ELLE NE SE FOND PAS DANS LES ACHATS. Elle forme sa propre ligne au consolide, sa propre
+    echeance a payer, et le rapport la montre a part des commandes d'Economiq.
+
+    ⚠️ ECHEANCE : FIN DU MOIS SUIVANT. Le bilan d'un mois ne se connait qu'une fois le mois clos ;
+    l'exiger a la fin du mois meme la rendrait en retard des sa naissance.
+    """
+    montant = _arr(-_arr(ajustement))
+    if montant <= 0.001 or not mois:
+        return None
+    annee, numero = _suivant(int(mois[:4]), int(mois[5:7]))
+    return {"mois": mois, "date": _dernier_jour(annee, numero), "montant": montant,
+            "libelle": "Dette bilan %s-%s" % (mois[5:7], mois[:4])}
+
+
 def consolider(historique: list) -> list:
     """Le solde consolide inter-mois. Fonction pure.
 
@@ -104,6 +142,10 @@ def consolider(historique: list) -> list:
 
     ⚠️ UNE ECHEANCE ABSORBEE N'EXISTE PAS AU CONSOLIDE. L'ajustement du mois l'a deja effacee ;
     la reporter reviendrait a reclamer deux fois la meme somme.
+
+    ⚠️ UNE LIGNE PAR DATE ET PAR NATURE. Les echeances des commandes de plusieurs mois tombant le
+    meme jour se cumulent ; la dette bilan d'un mois (`dette_bilan`), elle, garde sa propre ligne
+    meme si elle tombe le jour d'une echeance d'achats.
 
     ⚠️ LE REPORT NE S'IMPUTE PAS ICI, MAIS DANS `reporter`, APRES LES REGLEMENTS. Le deduire
     ici, avant les reglements, l'inscrivait sur l'echeance la plus ancienne meme payee : le
@@ -118,6 +160,7 @@ def consolider(historique: list) -> list:
     payes = defaultdict(float)
     restes = defaultdict(float)
     statuts = defaultdict(set)
+    libelles = defaultdict(list)
 
     for mois in sorted(historique or [], key=lambda m: m.get("mois") or ""):
         cle = mois.get("mois") or ""
@@ -130,30 +173,43 @@ def consolider(historique: list) -> list:
             montant = _arr(e.get("montant"))
             if montant <= 0:
                 continue
-            date = e.get("date")
+            k = (e.get("date"), COMMANDES)
             deduit = _arr(e.get("deduit"))
-            totaux[date] = _arr(totaux[date] + montant)
+            totaux[k] = _arr(totaux[k] + montant)
             if deduit:
-                details[date].append("%s %s : %.3f − %.3f%s = +%.3f"
-                                     % (cle, e.get("note") or "", montant + deduit, deduit,
-                                        mention, montant))
+                details[k].append("%s %s : %.3f − %.3f%s = +%.3f"
+                                  % (cle, e.get("note") or "", montant + deduit, deduit,
+                                     mention, montant))
             else:
-                details[date].append("%s %s : +%.3f" % (cle, e.get("note") or "", montant))
-            payes[date] = _arr(payes[date] + _arr(e.get("paye")))
-            restes[date] = _arr(restes[date] + _arr(e.get("reste") if e.get("reste") is not None
-                                                    else montant))
-            statuts[date].add(e.get("statut") or "non_payé")
+                details[k].append("%s %s : +%.3f" % (cle, e.get("note") or "", montant))
+            payes[k] = _arr(payes[k] + _arr(e.get("paye")))
+            restes[k] = _arr(restes[k] + _arr(e.get("reste") if e.get("reste") is not None
+                                              else montant))
+            statuts[k].add(e.get("statut") or "non_payé")
 
+        dette = dette_bilan(ajustement, cle)
+        if dette:
+            k = (dette["date"], DETTE_BILAN)
+            totaux[k] = _arr(totaux[k] + dette["montant"])
+            details[k].append("%s Dette bilan (ajustement −%.3f) : +%.3f"
+                              % (cle, dette["montant"], dette["montant"]))
+            restes[k] = _arr(restes[k] + dette["montant"])
+            statuts[k].add("non_payé")
+            libelles[k].append(dette["libelle"])
 
     out = []
-    for date in sorted(totaux):
-        if totaux[date] <= 0.001:
+    for k in sorted(totaux, key=lambda k: _ordre({"date": k[0], "nature": k[1]})):
+        if totaux[k] <= 0.001:
             continue
-        paye, reste = _arr(payes[date]), _arr(restes[date])
-        out.append({"date": date, "montant": totaux[date],
-                    "paye": paye or None, "reste": reste or None,
-                    "statut": _statut(statuts[date], paye, reste),
-                    "detail": "  |  ".join(details[date])})
+        date, nature = k
+        paye, reste = _arr(payes[k]), _arr(restes[k])
+        ligne = {"date": date, "nature": nature, "montant": totaux[k],
+                 "paye": paye or None, "reste": reste or None,
+                 "statut": _statut(statuts[k], paye, reste),
+                 "detail": "  |  ".join(details[k])}
+        if nature == DETTE_BILAN:
+            ligne["libelle"] = " + ".join(libelles[k])
+        out.append(ligne)
     return out
 
 
@@ -171,7 +227,7 @@ def reporter(lignes: list, historique: list) -> tuple[list, float]:
     ⚠️ CE QUI DEPASSE TOUTES LES ECHEANCES OUVERTES N'EST PAS PERDU. Il revient a l'appelant,
     qui l'ajoute a l'excedent : c'est une avance du partenaire, pas une somme qui disparait.
     """
-    out = [dict(l) for l in sorted(lignes or [], key=lambda l: l.get("date") or "")]
+    out = [dict(l) for l in sorted(lignes or [], key=_ordre)]
     non_impute = 0.0
     for mois in sorted(historique or [], key=lambda m: m.get("mois") or ""):
         report = _arr(mois.get("report"))
@@ -212,7 +268,19 @@ def etat(historique: list, versements: list) -> dict:
             "versements_a_imputer": a_imputer, "reglements_deja_deduits": deja_deduits,
             "total": _arr(sum(_arr(l.get("montant")) for l in lignes)),
             "paye": _arr(sum(_arr(l.get("paye")) for l in lignes)),
-            "reste": _arr(sum(_arr(l.get("reste")) for l in lignes))}
+            "reste": _arr(sum(_arr(l.get("reste")) for l in lignes)),
+            "par_nature": par_nature(lignes)}
+
+
+def par_nature(lignes: list) -> dict:
+    """Du, paye et reste des ACHATS et de la DETTE BILAN, separement. Fonction pure."""
+    out = {n: {"total": 0.0, "paye": 0.0, "reste": 0.0} for n in (COMMANDES, DETTE_BILAN)}
+    for l in lignes or []:
+        t = out.setdefault(l.get("nature") or COMMANDES, {"total": 0.0, "paye": 0.0, "reste": 0.0})
+        t["total"] = _arr(t["total"] + _arr(l.get("montant")))
+        t["paye"] = _arr(t["paye"] + _arr(l.get("paye")))
+        t["reste"] = _arr(t["reste"] + _arr(l.get("reste")))
+    return out
 
 
 def hors_base(historique: list, versements: list) -> tuple[list, list]:
@@ -257,16 +325,24 @@ def changements(avant: list, apres: list) -> list:
     reponse a « ou s'impute le report de ce mois ? » — en octobre 2026, sur l'echeance du 31/10,
     la plus ancienne encore ouverte.
     """
-    a = {l.get("date"): l for l in avant or []}
-    p = {l.get("date"): l for l in apres or []}
+    def cle(l):
+        return (l.get("date"), l.get("nature") or COMMANDES)
+
+    a = {cle(l): l for l in avant or []}
+    p = {cle(l): l for l in apres or []}
     out = []
-    for date in sorted(set(a) | set(p)):
-        la, lp = a.get(date) or {}, p.get(date) or {}
+    for k in sorted(set(a) | set(p), key=lambda k: _ordre({"date": k[0], "nature": k[1]})):
+        la, lp = a.get(k) or {}, p.get(k) or {}
         ma, mp = _arr(la.get("montant")), _arr(lp.get("montant"))
         ra, rp = _arr(la.get("reste")), _arr(lp.get("reste"))
         if abs(ma - mp) > 0.0005 or abs(ra - rp) > 0.0005:
-            out.append({"date": date, "nouvelle": date not in a, "montant_avant": ma,
-                        "montant_apres": mp, "reste_avant": ra, "reste_apres": rp})
+            ligne = {"date": k[0], "nouvelle": k not in a, "montant_avant": ma,
+                     "montant_apres": mp, "reste_avant": ra, "reste_apres": rp}
+            # La dette bilan se nomme : « échéance du 31/12 » ne dirait pas que ce ne sont pas
+            # des achats.
+            if k[1] == DETTE_BILAN:
+                ligne.update(nature=DETTE_BILAN, libelle=(lp or la).get("libelle") or "")
+            out.append(ligne)
     return out
 
 
@@ -287,7 +363,7 @@ def imputer(lignes: list, versements: list) -> tuple[list, float]:
     restants = list(versements or [])
     out = []
 
-    for ligne in sorted(lignes or [], key=lambda l: l.get("date") or ""):
+    for ligne in sorted(lignes or [], key=_ordre):
         montant = _arr(ligne.get("montant"))
         deja = _arr(ligne.get("paye"))
         reste = max(0.0, _arr(montant - deja))
