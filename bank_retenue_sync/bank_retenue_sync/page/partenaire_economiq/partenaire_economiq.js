@@ -433,8 +433,7 @@ class PartenaireEconomiq {
       delete this.cache[this.mois];
       this._charger();
     } catch (e) {
-      frappe.msgprint({ title: __("Enregistrement impossible"), message: String(e),
-                        indicator: "red" });
+      if (e instanceof Error) frappe.msgprint({ title: __("Enregistrement impossible"), message: e.message, indicator: "red" });  // refus du serveur : déjà affiché par Frappe
     }
   }
 
@@ -450,8 +449,7 @@ class PartenaireEconomiq {
       p = (await frappe.call({ method: "bank_retenue_sync.api.partenaire.preparer_ecriture",
                                args: { mois: this.mois }, freeze: true })).message;
     } catch (e) {
-      frappe.msgprint({ title: __("Préparation impossible"), message: String(e),
-                        indicator: "red" });
+      if (e instanceof Error) frappe.msgprint({ title: __("Préparation impossible"), message: e.message, indicator: "red" });  // refus du serveur : déjà affiché par Frappe
       return;
     }
 
@@ -504,8 +502,10 @@ class PartenaireEconomiq {
           this.analyse = null;      // l’écriture crédite le compte du partenaire
           this._charger();
         } catch (e) {
-          frappe.msgprint({ title: __("Création impossible"), message: String(e),
-                            indicator: "red" });
+          // Refus du serveur : Frappe l'a déjà affiché. Ne montrer ici qu'une erreur du navigateur
+          // (sinon « [object Object] » s'ajoute sous le message).
+          if (e instanceof Error) frappe.msgprint({ title: __("Création impossible"), message: e.message,
+                                                    indicator: "red" });
         }
       },
     });
@@ -570,8 +570,7 @@ class PartenaireEconomiq {
       p = (await frappe.call({ method: "bank_retenue_sync.api.partenaire.preparer_paiement",
         args: { montant: 0, date: frappe.datetime.get_today() }, freeze: true })).message;
     } catch (e) {
-      frappe.msgprint({ title: __("Préparation impossible"), message: String(e),
-                        indicator: "red" });
+      if (e instanceof Error) frappe.msgprint({ title: __("Préparation impossible"), message: e.message, indicator: "red" });  // refus du serveur : déjà affiché par Frappe
       return;
     }
     if (!(p.comptes || []).length) {
@@ -620,8 +619,7 @@ class PartenaireEconomiq {
           p = await recharger(v);
         } catch (e) {
           bouton.prop("disabled", false);
-          frappe.msgprint({ title: __("Préparation impossible"), message: String(e),
-                            indicator: "red" });
+          if (e instanceof Error) frappe.msgprint({ title: __("Préparation impossible"), message: e.message, indicator: "red" });  // refus du serveur : déjà affiché par Frappe
           return;
         }
         if (!(await this._confirmer_reglement(p))) {
@@ -652,8 +650,10 @@ class PartenaireEconomiq {
                          restantes]) });
           this._charger_consolide();
         } catch (e) {
-          frappe.msgprint({ title: __("Création impossible"), message: String(e),
-                            indicator: "red" });
+          // Refus du serveur : Frappe l'a déjà affiché. Ne montrer ici qu'une erreur du navigateur
+          // (sinon « [object Object] » s'ajoute sous le message).
+          if (e instanceof Error) frappe.msgprint({ title: __("Création impossible"), message: e.message,
+                                                    indicator: "red" });
         }
       },
     });
@@ -756,7 +756,7 @@ class PartenaireEconomiq {
         method: "bank_retenue_sync.api.partenaire.get_plan_liberation",
         args: { mois: this.mois, ajustement: p.non_impute }, freeze: true })).message;
     } catch (e) {
-      frappe.msgprint({ title: __("Plan indisponible"), message: String(e), indicator: "red" });
+      if (e instanceof Error) frappe.msgprint({ title: __("Plan indisponible"), message: e.message, indicator: "red" });  // refus du serveur : déjà affiché par Frappe
       return false;
     }
     if (!plan.suffisant) {
@@ -1276,7 +1276,9 @@ class PartenaireEconomiq {
   }
 
   _erreur(e) {
-    return `<div class="pe-note alerte">Chargement impossible : ${this._esc(String(e))}</div>`;
+    // Un refus du serveur arrive en objet (son message est déjà affiché par Frappe) : pas de « [object Object] ».
+    const detail = e instanceof Error ? e.message : (typeof e === "string" ? e : "voir le message affiché");
+    return `<div class="pe-note alerte">Chargement impossible : ${this._esc(detail)}</div>`;
   }
 
   _m(v) {
