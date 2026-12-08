@@ -139,6 +139,81 @@ class TestProjection(unittest.TestCase):
         self.assertNotIn("hors_bilan", self.r["par_cause"])     # net nul
 
 
+def decembre_2026():
+    """Le meme compte, relu le 08/12/2026 : le bilan recalcule a reclasse deux commandes.
+
+    Juin ne compte plus SAL-ORD-2026-01973 (75,000) dans les ventes Economiq ; juillet range
+    SAL-ORD-2026-02501 (30,000 HT + 5,700 de TVA) cote Aqua World. Les ecritures, elles, les
+    avaient reprises : 352 et 118. L'ecran affichait −74 et −30 d'ecart.
+    """
+    ouverture, mois, mouvements = novembre_2026()
+    juin, juillet = mois[1], mois[2]
+    juin["ventes"] = 277.0
+    juin["commandes"] = [c for c in juin["commandes"] if c["sales_order"] != "SAL-ORD-2026-01973"]
+    juillet["ventes"] = 88.0
+    juillet["commandes"] = [c for c in juillet["commandes"]
+                            if c["sales_order"] != "SAL-ORD-2026-02501"]
+    juillet["aqua_world"] = ["SAL-ORD-2026-02501"]
+    hors = {"SAL-ORD-2026-01973": {"mois": "2026-06", "total_ttc": 75.0, "taxes_en_sus": [],
+                                   "customer": "Sté MYRCOM TECH"},
+            "SAL-ORD-2026-02501": {"mois": "2026-07", "total_ttc": 35.7,
+                                   "taxes_en_sus": [{"libelle": "TVA 19%", "montant": 5.7}],
+                                   "customer": "Sté Fab DETERGENT"},
+            "SAL-ORD-2026-01914": {"mois": "2026-06", "total_ttc": 211.0, "taxes_en_sus": []}}
+    return ouverture, mois, mouvements, hors
+
+
+class TestCommandesReprisesParLEcriture(unittest.TestCase):
+    """Le bilan recalcule classe ailleurs ce que l'ecriture a repris : l'ecart reste le vrai."""
+
+    def setUp(self):
+        self.r = C.rapprocher(*decembre_2026())
+
+    def test_l_ecart_par_mois_est_celui_des_taxes(self):
+        self.assertEqual({m["mois"]: m["ecart"] for m in self.r["mois"]}, {
+            "2026-05": 1.0, "2026-06": 1.0, "2026-07": 5.7, "2026-08": 2.0, "2026-09": 0.0,
+            "2026-10": 0.0, "2026-11": 0.0})
+
+    def test_l_encaisse_du_mois_compte_la_commande_reprise(self):
+        juin, juillet = self.r["mois"][1], self.r["mois"][2]
+        self.assertEqual((juin["ventes"], juin["encaisse"], juin["credite"]), (277.0, 353.0, 352.0))
+        self.assertEqual((juillet["encaisse"], juillet["credite"]), (123.7, 118.0))
+        self.assertEqual([(r["sales_order"], r["vente"], r["encaisse"]) for r in juillet["reprises"]],
+                         [("SAL-ORD-2026-02501", 30.0, 35.7)])
+
+    def test_tout_s_explique_par_les_taxes_et_rien_ne_reste_hors_bilan(self):
+        self.assertEqual(self.r["par_cause"], {C.TAXES: 9.7})
+        self.assertEqual(self.r["projete"], 9.7)
+        self.assertTrue(self.r["coherent"])
+        self.assertEqual(sorted(h["nature"] for h in self.r["hors_bilan"]), [C.LETTRE, C.LETTRE])
+
+    def test_la_tva_de_juillet_est_une_commande_expliquee(self):
+        par_so = {c["sales_order"]: c for c in self.r["commandes"]}
+        self.assertEqual(par_so["SAL-ORD-2026-02501"]["ecart"], 5.7)
+        self.assertIn("TVA 19% 5,700", par_so["SAL-ORD-2026-02501"]["cause"]["texte"])
+        self.assertIn("côté Aqua World", par_so["SAL-ORD-2026-02501"]["note"])
+        self.assertNotIn("SAL-ORD-2026-01973", par_so)          # encaissee = reprise : sans ecart
+
+    def test_la_ligne_du_mois_dit_pourquoi(self):
+        juin, juillet = self.r["mois"][1], self.r["mois"][2]
+        self.assertIn("Timbre Fiscal 1,000 — SAL-ORD-2026-01972", juin["explication"])
+        self.assertTrue(any("SAL-ORD-2026-01973" in x and "sans écart" in x
+                            for x in juin["explication"]))
+        self.assertIn("TVA 19% 5,700 — SAL-ORD-2026-02501", juillet["explication"])
+
+    def test_pas_de_rattachement_si_le_surplus_ne_correspond_pas(self):
+        ouverture, mois, mouvements, hors = decembre_2026()
+        for mv in mouvements:
+            if mv["voucher_no"] == "ACC-JV-2026-00474":
+                mv["credit"] = 340.0                      # 63 au-dela du bilan, pas 75
+        r = C.rapprocher(ouverture, mois, mouvements, hors)
+        juin = r["mois"][1]
+        self.assertEqual((juin["reprises"], juin["encaisse"]), ([], 278.0))
+        self.assertIn("SAL-ORD-2026-01973",
+                      [h["sales_order"] for h in r["hors_bilan"] if h["nature"] == C.HORS_BILAN])
+        self.assertTrue(r["coherent"])
+
+
 class TestRetourAZero(unittest.TestCase):
     def test_reprendre_les_taxes_dans_l_ecriture_ramene_a_zero(self):
         """Si l'ecriture credite ce qui a ete encaisse, le compte revient a zero."""

@@ -107,7 +107,8 @@ def cause(commande: dict, ecart: float) -> dict:
     return {"code": PARTIEL, "texte": "Encaissée en partie"}
 
 
-def rapprocher(ouverture: float, mois: list, mouvements: list) -> dict:
+def rapprocher(ouverture: float, mois: list, mouvements: list,
+               hors_commandes: dict | None = None) -> dict:
     """Le compte, mois par mois et commande par commande, et sa projection. Fonction pure.
 
     `mois` : [{mois, libelle, en_cours, ventes, ecritures: [noms des ecritures de bilan du
@@ -125,6 +126,19 @@ def rapprocher(ouverture: float, mois: list, mouvements: list) -> dict:
     ou l'ecart d'un mois vaut encaisse − credite (ecriture passee) ou encaisse − ventes (ecriture
     a passer). `coherent` dit si elle tient au millime ; si elle ne tient pas, un mouvement a
     echappe au classement et le chiffre ne doit pas etre presente comme explique.
+
+    `hors_commandes` : {commande: {mois, total_ttc, taxes_en_sus, customer}} pour les commandes
+    reglees sur ce compte mais absentes des ventes Economiq du bilan recalcule.
+
+    ⚠️ UNE COMMANDE QUE L'ECRITURE A REPRISE SE RAPPROCHE DANS SON MOIS, MEME SI LE BILAN
+    RECALCULE LA CLASSE AILLEURS. Les ecritures de juin et juillet 2026 ont credite 352 et 118 ;
+    le bilan d'aujourd'hui dit 277 et 88, parce qu'il ne compte plus SAL-ORD-2026-01973 (75,000)
+    dans les ventes Economiq et range SAL-ORD-2026-02501 (30,000 HT) cote Aqua World. Leurs
+    reglements tombaient alors « hors bilan » et l'ecran affichait −74 et −30 d'ecart, compenses
+    plus bas par +75 et +35,700 : des ecarts qui n'en etaient pas (signale par l'utilisateur le
+    08/12/2026). Quand ce que l'ecriture credite EN PLUS du bilan recalcule vaut exactement la
+    vente de ces commandes (total − taxes en sus), on les rattache a leur mois : l'ecart du mois
+    redevient le vrai — un timbre en juin, 5,700 de TVA en juillet.
     """
     ouverture = _arr(ouverture)
     mouvements = list(mouvements or [])
@@ -149,6 +163,9 @@ def rapprocher(ouverture: float, mois: list, mouvements: list) -> dict:
     pieces = defaultdict(list)
     credite = defaultdict(float)
     hors = []
+    infos = hors_commandes or {}
+    connus = {m["mois"] for m in mois or []}
+    candidats = defaultdict(list)     # mois -> lignes hors bilan qu'une ecriture a pu reprendre
 
     def hors_bilan(mv, montant_signe, nature, texte, sales_order=None):
         hors.append({"date": mv.get("date"), "voucher_type": mv.get("voucher_type"),
@@ -178,13 +195,17 @@ def rapprocher(ouverture: float, mois: list, mouvements: list) -> dict:
                 if so in du_mois:
                     encaisse[so] = _arr(encaisse[so] + m)
                     pieces[so].append({"payment_entry": nom, "date": mv.get("date"), "montant": m})
-                elif so in cote_aqua:
+                    continue
+                if so in cote_aqua:
                     hors_bilan(mv, m, HORS_BILAN, "Commande comptée côté Aqua World (%s) : "
                                "l’écriture ne reprend pas ce règlement" % cote_aqua[so], so)
                 elif so in ecartees:
                     hors_bilan(mv, m, HORS_BILAN, "Commande écartée du bilan (tâche ouverte)", so)
                 else:
                     hors_bilan(mv, m, HORS_BILAN, "Commande hors des ventes Economiq du bilan", so)
+                cle = cote_aqua.get(so) or (infos.get(so) or {}).get("mois")
+                if cle in connus:
+                    candidats[cle].append(hors[-1])
             reste = _arr(mv.get("non_affecte"))
             if reste:
                 hors_bilan(mv, reste, NON_AFFECTE, "Règlement non affecté à une commande")
@@ -197,24 +218,46 @@ def rapprocher(ouverture: float, mois: list, mouvements: list) -> dict:
         enc = _arr(sum(encaisse[c["sales_order"]] for c in m.get("commandes") or []))
         a_passer = not (m.get("ecritures") or [])
         cred = 0.0 if a_passer else _arr(credite[m["mois"]])
-        lignes_mois.append({
+        reprises = [] if a_passer else _reprises(candidats.get(m["mois"]), infos, _arr(cred - ventes))
+        for r in reprises:
+            for h in r["lignes"]:
+                hors.remove(h)
+        enc_reprises = _arr(sum(r["encaisse"] for r in reprises))
+        ligne = {
             "mois": m["mois"], "libelle": m.get("libelle") or m["mois"],
-            "en_cours": bool(m.get("en_cours")), "ventes": ventes, "encaisse": enc,
+            "en_cours": bool(m.get("en_cours")), "ventes": ventes,
+            "encaisse": _arr(enc + enc_reprises),
             "credite": None if a_passer else cred, "ecritures": m.get("ecritures") or [],
             "a_passer": a_passer and bool(ventes or enc),
-            "ecart": _arr(enc - (ventes if a_passer else cred)),
-            "ecart_ecriture": 0.0 if a_passer else _arr(ventes - cred)})
-        for c in m.get("commandes") or []:
-            e = _arr(encaisse[c["sales_order"]] - _arr(c.get("vente")))
+            "ecart": _arr(enc + enc_reprises - (ventes if a_passer else cred)),
+            "ecart_ecriture": 0.0 if a_passer else _arr(ventes - cred),
+            "reprises": [{k: r[k] for k in ("sales_order", "vente", "encaisse", "texte")}
+                         for r in reprises],
+            "explication": []}
+        lignes_mois.append(ligne)
+        a_rapprocher = [(c, encaisse[c["sales_order"]], pieces[c["sales_order"]], None)
+                        for c in m.get("commandes") or []]
+        a_rapprocher += [({"sales_order": r["sales_order"], "customer": r["customer"],
+                           "vente": r["vente"], "total_ttc": r["total_ttc"],
+                           "taxes_en_sus": r["taxes_en_sus"], "paiements": []},
+                          r["encaisse"], r["pieces"], r["texte"]) for r in reprises]
+        for c, enc_c, pieces_c, note in a_rapprocher:
+            e = _arr(enc_c - _arr(c.get("vente")))
+            if note:
+                ligne["explication"].append(
+                    "%s : %s au bilan recalculé, mais reprise par l’écriture (%s)%s"
+                    % (c["sales_order"], note, montant(c.get("vente")),
+                       "" if abs(e) > 0.001 else " et encaissée — sans écart"))
             if abs(e) <= 0.001:
                 continue
+            raison = cause({**c, "encaisse": enc_c, "en_cours": m.get("en_cours")}, e)
             commandes.append({
                 "sales_order": c["sales_order"], "customer": c.get("customer"),
                 "mois": m["mois"], "libelle": m.get("libelle") or m["mois"],
-                "vente": _arr(c.get("vente")), "encaisse": _arr(encaisse[c["sales_order"]]),
-                "ecart": e, "pieces": pieces[c["sales_order"]],
-                "cause": cause({**c, "encaisse": encaisse[c["sales_order"]],
-                                "en_cours": m.get("en_cours")}, e)})
+                "vente": _arr(c.get("vente")), "encaisse": _arr(enc_c),
+                "ecart": e, "pieces": pieces_c, "cause": raison,
+                "note": ("%s au bilan recalculé, reprise par l’écriture" % note) if note else None})
+            ligne["explication"].append("%s — %s" % (_court(c, raison), c["sales_order"]))
 
     solde = _arr(ouverture + sum(_arr(mv.get("debit")) - _arr(mv.get("credit"))
                                  for mv in mouvements))
@@ -226,7 +269,10 @@ def rapprocher(ouverture: float, mois: list, mouvements: list) -> dict:
     par_cause = defaultdict(float)
     for c in commandes:
         par_cause[c["cause"]["code"]] = _arr(par_cause[c["cause"]["code"]] + c["ecart"])
-    ecriture = _arr(sum(l["ecart_ecriture"] for l in lignes_mois))
+    # Ce que les reprises ont rattache n'est plus un ecart d'ecriture : leurs commandes
+    # l'expliquent ligne a ligne.
+    ecriture = _arr(sum(l["ecart_ecriture"] + sum(r["vente"] for r in l["reprises"])
+                        for l in lignes_mois))
     if ecriture:
         par_cause["ecriture"] = ecriture
     hors_total = _arr(sum(h["montant"] for h in hors))
@@ -249,6 +295,50 @@ def rapprocher(ouverture: float, mois: list, mouvements: list) -> dict:
         "coherent": abs(projete - explique) <= 0.001,
         "par_cause": dict(par_cause),
     }
+
+
+def _reprises(lignes: list, infos: dict, surplus: float) -> list:
+    """Les commandes hors bilan recalcule que l'ecriture du mois a reprises. Fonction pure.
+
+    -> [{sales_order, customer, vente, total_ttc, taxes_en_sus, encaisse, pieces, texte,
+    lignes}] ; vide si le surplus credite ne s'explique pas EXACTEMENT par ces commandes.
+
+    ⚠️ TOUT OU RIEN, AU MILLIME. On ne rattache que si la somme de leurs ventes (total − taxes
+    en sus) vaut ce que l'ecriture a credite au-dela du bilan recalcule. Un rattachement
+    approximatif fabriquerait un ecart « explique » qui ne l'est pas ; on laisse alors les
+    lignes hors bilan, ou elles restent visibles.
+    """
+    if not lignes or surplus <= 0.001:
+        return []
+    par_so = {}
+    for h in lignes:
+        so = h["sales_order"]
+        info = infos.get(so) or {}
+        r = par_so.setdefault(so, {
+            "sales_order": so, "customer": info.get("customer"),
+            "total_ttc": _arr(info.get("total_ttc")),
+            "taxes_en_sus": info.get("taxes_en_sus") or [],
+            "encaisse": 0.0, "pieces": [], "lignes": [],
+            "texte": ("comptée côté Aqua World" if "Aqua World" in (h.get("texte") or "")
+                      else "écartée" if "écartée" in (h.get("texte") or "")
+                      else "hors des ventes Economiq")})
+        r["encaisse"] = _arr(r["encaisse"] + _arr(h.get("montant")))
+        r["pieces"].append({"payment_entry": h.get("voucher_no"), "date": h.get("date"),
+                            "montant": _arr(h.get("montant"))})
+        r["lignes"].append(h)
+    for r in par_so.values():
+        r["vente"] = _arr(r["total_ttc"] - sum(_arr(t.get("montant")) for t in r["taxes_en_sus"]))
+    if abs(sum(r["vente"] for r in par_so.values()) - surplus) > 0.001:
+        return []
+    return list(par_so.values())
+
+
+def _court(commande: dict, raison: dict) -> str:
+    """La cause d'un ecart en quelques mots, pour la ligne du mois."""
+    if raison.get("code") == TAXES:
+        return " + ".join("%s %s" % (t.get("libelle") or "taxe", montant(t.get("montant")))
+                          for t in commande.get("taxes_en_sus") or [] if _arr(t.get("montant")))
+    return raison.get("texte") or ""
 
 
 # ------------------------------------------------------------------ lecture de la base
@@ -392,7 +482,22 @@ def analyse() -> dict:
         for c in m["commandes"]:
             c["taxes_en_sus"] = taxes.get(c["sales_order"]) or []
 
-    out = rapprocher(ouverture, mois, mouvements)
+    # Les commandes reglees sur ce compte mais absentes des ventes Economiq du bilan recalcule :
+    # leur mois et leur vente servent a reconnaitre celles qu'une ecriture a reprises.
+    du_bilan = {c["sales_order"] for m in mois for c in m["commandes"]}
+    autres = sorted({p["sales_order"] for mv in mouvements for p in mv["commandes"]} - du_bilan)
+    hors_commandes = {}
+    if autres:
+        taxes_hors = _taxes_en_sus(autres)
+        for so in frappe.get_all("Sales Order", filters={"name": ["in", autres]},
+                                 fields=["name", "transaction_date", "grand_total", "customer"],
+                                 limit_page_length=0):
+            hors_commandes[so.name] = {
+                "mois": str(so.transaction_date)[:7] if so.transaction_date else None,
+                "total_ttc": _arr(so.grand_total), "customer": so.customer,
+                "taxes_en_sus": taxes_hors.get(so.name) or []}
+
+    out = rapprocher(ouverture, mois, mouvements, hors_commandes)
     out.update({"disponible": True, "compte": COMPTE, "debut": debut,
                 "debut_libelle": periode.libelle(DEBUT), "date": nowdate()})
     return out

@@ -1092,31 +1092,45 @@ class PartenaireEconomiq {
 
     const lignes = (a.mois || []).map((l) => {
       const ecart = Math.abs(l.ecart || 0) > 0.0005;
+      // ⚠️ UNE COMMANDE REPRISE PAR L’ÉCRITURE SE LIT DANS SON MOIS. Le bilan recalculé classe
+      // ailleurs SAL-ORD-2026-01973 (juin) et SAL-ORD-2026-02501 (juillet) ; leurs écritures les
+      // avaient reprises. Sans le dire, l’écran montrait −74 et −30 qui n’étaient pas des écarts.
+      const reprises = l.reprises || [];
+      const repris = reprises.reduce((t, r) => t + (r.vente || 0), 0);
+      const petit = (t) => `<br><span class="muted" style="font-size:11px;">${t}</span>`;
       const credite = l.credite == null
         ? `<span class="muted">${l.a_passer ? `à passer : ${this._m(l.ventes)}` : "—"}</span>`
-        : this._m(l.credite) + (Math.abs(l.ecart_ecriture || 0) > 0.0005
-          ? `<br><span class="muted" style="font-size:11px;">bilan recalculé :
-             ${this._m(l.ventes)}</span>` : "");
+        : this._m(l.credite) + (reprises.length
+          ? petit(`dont ${this._m(repris)} hors bilan recalculé`)
+          : Math.abs(l.ecart_ecriture || 0) > 0.0005
+          ? petit(`bilan recalculé : ${this._m(l.ventes)}`) : "");
+      const encaisse = this._m(l.encaisse) + (reprises.length
+        ? petit(`dont ${this._m(reprises.reduce((t, r) => t + (r.encaisse || 0), 0))}
+                 ${reprises.map((r) => this._esc(r.sales_order)).join(", ")}`) : "");
+      const pourquoi = (l.explication || []).length
+        ? l.explication.map((x) => this._esc(x)).join("<br>")
+        : (ecart ? "" : "—");
       const piece = (l.ecritures || []).length
         ? l.ecritures.map((n) => this._lien("Journal Entry", n)).join("<br>")
         : (l.en_cours ? '<span class="pe-badge neutre">mois en cours</span>'
           : l.a_passer ? '<span class="pe-badge bad">à passer</span>'
             : '<span class="muted">—</span>');
       return `<tr><td>${this._esc(l.libelle)}</td><td class="num">${this._m(l.ventes)}</td>
-        <td class="num">${this._m(l.encaisse)}</td><td class="num">${credite}</td>
+        <td class="num">${encaisse}</td><td class="num">${credite}</td>
         <td class="num">${ecart ? `<span class="pe-badge bad">${this._m(l.ecart)}</span>` : "—"}</td>
+        <td class="muted" style="font-size:11.5px;">${pourquoi}</td>
         <td>${piece}</td></tr>`;
     }).join("");
     const parMois = `<div class="pe-scroll"><table class="pe-tbl">
       <thead><tr><th>Mois du bilan</th><th class="num">Ventes Economiq</th>
         <th class="num">Encaissé sur le compte</th><th class="num">Crédité par l’écriture</th>
-        <th class="num">Écart</th><th>Écriture</th></tr></thead>
+        <th class="num">Écart</th><th>Pourquoi</th><th>Écriture</th></tr></thead>
       <tbody>${lignes}</tbody>
       <tfoot><tr><td>${(a.mois || []).length} mois</td>
         <td class="num">${this._m(somme(a.mois, "ventes"))}</td>
         <td class="num">${this._m(somme(a.mois, "encaisse"))}</td>
         <td class="num">${this._m(somme(a.mois, "credite"))}</td>
-        <td class="num">${this._m(somme(a.mois, "ecart"))}</td><td></td></tr></tfoot>
+        <td class="num">${this._m(somme(a.mois, "ecart"))}</td><td colspan="2"></td></tr></tfoot>
       </table></div>`;
 
     const titre = (t) => `<div style="font-size:11px;font-weight:600;text-transform:uppercase;
@@ -1127,7 +1141,9 @@ class PartenaireEconomiq {
           <th class="num">Encaissé</th><th class="num">Écart</th><th>Cause</th></tr></thead>
         <tbody>${a.commandes.map((c) => `<tr>
           <td>${this._lien("Sales Order", c.sales_order)}</td>
-          <td>${this._esc(c.customer || "")}</td><td class="muted">${this._esc(c.libelle)}</td>
+          <td>${this._esc(c.customer || "")}${c.note
+            ? `<br><span class="muted" style="font-size:11px;">${this._esc(c.note)}</span>` : ""}</td>
+          <td class="muted">${this._esc(c.libelle)}</td>
           <td class="num">${this._m(c.vente)}</td>
           <td class="num">${this._m(c.encaisse)}${(c.pieces || []).length
             ? `<br><span style="font-size:11px;">${c.pieces.map((p) =>
