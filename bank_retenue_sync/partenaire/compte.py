@@ -44,6 +44,17 @@ COMPTE = "Economiq Aqua Solution - A&S"
 #: dans le solde d'ouverture.
 DEBUT = "2026-05"
 
+#: Le debut de la remarque de chaque ligne d'une ecriture qui SOLDE un ecart (`regulariser`) :
+#: « Écart compte Economiq — SAL-ORD-2026-01519 — Timbre Fiscal 1,000 ». C'est par elle que
+#: l'analyse reconnait la commande soldee ; ne pas la reformuler.
+MARQUE = "Écart compte Economiq"
+_MARQUE_SO = re.compile(r"^%s — (\S+)" % re.escape(MARQUE))
+
+#: Le compte de charge propose par defaut pour solder un ecart — celui des « Perte de paiement ».
+COMPTE_PERTE = "Perte de non paiement - A&S"
+SOCIETE = "Aquaworld & Servicing"
+CENTRE_DE_COUT = "Principal - A&S"
+
 #: Une piece citee dans la remarque d'une ligne d'ecriture : « … [réf: ACC-PAY-2026-03392] ».
 _REF_PIECE = re.compile(r"ACC-PAY-\d{4}-\d+")
 
@@ -108,7 +119,7 @@ def cause(commande: dict, ecart: float) -> dict:
 
 
 def rapprocher(ouverture: float, mois: list, mouvements: list,
-               hors_commandes: dict | None = None) -> dict:
+               hors_commandes: dict | None = None, regularisations: dict | None = None) -> dict:
     """Le compte, mois par mois et commande par commande, et sa projection. Fonction pure.
 
     `mois` : [{mois, libelle, en_cours, ventes, ecritures: [noms des ecritures de bilan du
@@ -129,6 +140,11 @@ def rapprocher(ouverture: float, mois: list, mouvements: list,
 
     `hors_commandes` : {commande: {mois, total_ttc, taxes_en_sus, customer}} pour les commandes
     reglees sur ce compte mais absentes des ventes Economiq du bilan recalcule.
+
+    `regularisations` : {ecriture: {date, compte, lignes: [{sales_order, montant}]}} — les
+    ecritures qui SOLDENT un ecart (`regulariser`). Leur credit s'impute sur l'ecart de chaque
+    commande citee : le mois et la commande montrent alors l'ecart, ce qui en a ete solde et ce
+    qu'il en reste. Sans elles, l'ecart solde reapparaissait en « Écriture hors bilan ».
 
     ⚠️ UNE COMMANDE QUE L'ECRITURE A REPRISE SE RAPPROCHE DANS SON MOIS, MEME SI LE BILAN
     RECALCULE LA CLASSE AILLEURS. Les ecritures de juin et juillet 2026 ont credite 352 et 118 ;
@@ -166,6 +182,8 @@ def rapprocher(ouverture: float, mois: list, mouvements: list,
     infos = hors_commandes or {}
     connus = {m["mois"] for m in mois or []}
     candidats = defaultdict(list)     # mois -> lignes hors bilan qu'une ecriture a pu reprendre
+    regul = regularisations or {}
+    regul_total = defaultdict(float)  # ecriture de regularisation -> credit net au compte
 
     def hors_bilan(mv, montant_signe, nature, texte, sales_order=None):
         hors.append({"date": mv.get("date"), "voucher_type": mv.get("voucher_type"),
@@ -181,6 +199,8 @@ def rapprocher(ouverture: float, mois: list, mouvements: list,
                 hors_bilan(mv, debit - credit, LETTRE, "Reprend %s" % ", ".join(cites))
             elif nom in bilan_de:
                 credite[bilan_de[nom]] = _arr(credite[bilan_de[nom]] + credit - debit)
+            elif nom in regul:
+                regul_total[nom] = _arr(regul_total[nom] + credit - debit)
             else:
                 hors_bilan(mv, debit - credit, AUTRE, "Écriture hors bilan du partenaire")
             continue
@@ -212,6 +232,28 @@ def rapprocher(ouverture: float, mois: list, mouvements: list,
             continue
         hors_bilan(mv, debit - credit, AUTRE, "Mouvement hors bilan du partenaire")
 
+    # Les ecarts soldes, commande par commande. Ce qui ne se rattache a aucune commande connue
+    # reste visible hors bilan, avec son montant : rien ne disparait.
+    regul_mois = defaultdict(float)
+    regul_so = defaultdict(list)
+    for nom in sorted(regul_total):
+        r = regul[nom]
+        reste = regul_total[nom]
+        for l in r.get("lignes") or []:
+            so, m = l.get("sales_order"), _arr(l.get("montant"))
+            cle = du_mois.get(so) or cote_aqua.get(so) or (infos.get(so) or {}).get("mois")
+            if cle not in connus or m <= 0.0005 or reste <= 0.0005:
+                continue
+            pris = _arr(min(m, reste))
+            regul_mois[cle] = _arr(regul_mois[cle] + pris)
+            regul_so[so].append({"journal_entry": nom, "date": r.get("date"), "montant": pris,
+                                 "compte": r.get("compte")})
+            reste = _arr(reste - pris)
+        if abs(reste) > 0.0005:
+            hors.append({"date": r.get("date"), "voucher_type": "Journal Entry",
+                         "voucher_no": nom, "montant": _arr(-reste), "nature": AUTRE,
+                         "texte": "Écart soldé sans commande reconnue", "sales_order": None})
+
     lignes_mois, commandes = [], []
     for m in mois or []:
         ventes = _arr(m.get("ventes"))
@@ -229,7 +271,9 @@ def rapprocher(ouverture: float, mois: list, mouvements: list,
             "encaisse": _arr(enc + enc_reprises),
             "credite": None if a_passer else cred, "ecritures": m.get("ecritures") or [],
             "a_passer": a_passer and bool(ventes or enc),
-            "ecart": _arr(enc + enc_reprises - (ventes if a_passer else cred)),
+            "ecart": _arr(enc + enc_reprises - (ventes if a_passer else cred)
+                         - regul_mois[m["mois"]]),
+            "regularise": regul_mois[m["mois"]],
             "ecart_ecriture": 0.0 if a_passer else _arr(ventes - cred),
             "reprises": [{k: r[k] for k in ("sales_order", "vente", "encaisse", "texte")}
                          for r in reprises],
@@ -243,21 +287,30 @@ def rapprocher(ouverture: float, mois: list, mouvements: list,
                           r["encaisse"], r["pieces"], r["texte"]) for r in reprises]
         for c, enc_c, pieces_c, note in a_rapprocher:
             e = _arr(enc_c - _arr(c.get("vente")))
+            soldes = regul_so.get(c["sales_order"]) or []
+            solde = _arr(sum(x["montant"] for x in soldes))
             if note:
                 ligne["explication"].append(
                     "%s : %s au bilan recalculé, mais reprise par l’écriture (%s)%s"
                     % (c["sales_order"], note, montant(c.get("vente")),
                        "" if abs(e) > 0.001 else " et encaissée — sans écart"))
-            if abs(e) <= 0.001:
+            if abs(e) <= 0.001 and solde <= 0.001:
                 continue
             raison = cause({**c, "encaisse": enc_c, "en_cours": m.get("en_cours")}, e)
+            court = _court(c, raison)
             commandes.append({
                 "sales_order": c["sales_order"], "customer": c.get("customer"),
                 "mois": m["mois"], "libelle": m.get("libelle") or m["mois"],
                 "vente": _arr(c.get("vente")), "encaisse": _arr(enc_c),
-                "ecart": e, "pieces": pieces_c, "cause": raison,
+                "ecart": e, "regularise": solde, "restant": _arr(e - solde),
+                "regularisations": soldes, "court": court,
+                "pieces": pieces_c, "cause": raison,
                 "note": ("%s au bilan recalculé, reprise par l’écriture" % note) if note else None})
-            ligne["explication"].append("%s — %s" % (_court(c, raison), c["sales_order"]))
+            ligne["explication"].append("%s — %s%s" % (
+                court, c["sales_order"],
+                " — soldé par %s" % ", ".join("%s (%s)" % (x["journal_entry"],
+                                                          (x.get("compte") or "").rsplit(" - ", 1)[0])
+                                              for x in soldes) if soldes else ""))
 
     solde = _arr(ouverture + sum(_arr(mv.get("debit")) - _arr(mv.get("credit"))
                                  for mv in mouvements))
@@ -268,7 +321,8 @@ def rapprocher(ouverture: float, mois: list, mouvements: list,
 
     par_cause = defaultdict(float)
     for c in commandes:
-        par_cause[c["cause"]["code"]] = _arr(par_cause[c["cause"]["code"]] + c["ecart"])
+        if abs(c["restant"]) > 0.001:           # un ecart solde n'explique plus rien du solde
+            par_cause[c["cause"]["code"]] = _arr(par_cause[c["cause"]["code"]] + c["restant"])
     # Ce que les reprises ont rattache n'est plus un ecart d'ecriture : leurs commandes
     # l'expliquent ligne a ligne.
     ecriture = _arr(sum(l["ecart_ecriture"] + sum(r["vente"] for r in l["reprises"])
@@ -401,6 +455,125 @@ def _taxes_en_sus(commandes: list) -> dict:
     return out
 
 
+def _regularisations(docstatus: int = 1, commandes: list | None = None) -> dict:
+    """Les ecritures qui soldent un ecart du compte, reconnues a la remarque de leurs lignes.
+
+    -> {ecriture: {date, compte, lignes: [{sales_order, montant}]}}. `docstatus=0` : les
+    brouillons, pour refuser d'en poser un second sur la meme commande.
+    """
+    import frappe
+
+    lignes = frappe.db.sql("""
+        select je.name, je.posting_date, a.user_remark, a.credit_in_account_currency credit,
+               a.debit_in_account_currency debit
+        from `tabJournal Entry` je
+        join `tabJournal Entry Account` a on a.parent = je.name
+        where je.docstatus = %s and a.account = %s and a.user_remark like %s
+        order by je.posting_date, je.name, a.idx
+    """, (docstatus, COMPTE, MARQUE + " — %"), as_dict=True)
+    out = {}
+    for l in lignes:
+        trouve = _MARQUE_SO.match((l.user_remark or "").strip())
+        if not trouve or (commandes is not None and trouve.group(1) not in commandes):
+            continue
+        r = out.setdefault(l.name, {"date": str(l.posting_date or ""), "compte": None,
+                                    "lignes": []})
+        r["lignes"].append({"sales_order": trouve.group(1),
+                            "montant": _arr(_arr(l.credit) - _arr(l.debit))})
+    if out:
+        for c in frappe.get_all("Journal Entry Account",
+                                filters={"parent": ["in", list(out)], "account": ["!=", COMPTE]},
+                                fields=["parent", "account"], order_by="idx asc",
+                                limit_page_length=0):
+            out[c.parent]["compte"] = out[c.parent]["compte"] or c.account
+    return out
+
+
+def regulariser(lignes: list, compte: str = None, date: str = None, valider=None) -> dict:
+    """Solde des ecarts du compte en charge : credit du compte Economiq, debit d'un compte de charge.
+
+    `lignes` : [{sales_order, montant}] — des ecarts POSITIFS (de l'argent qu'Economiq a encaisse
+    et que l'ecriture de bilan ne reprend pas : timbres, TVA), au plus ce qu'il en reste.
+
+    ⚠️ LE MONTANT EST VERIFIE CONTRE L'ANALYSE DU MOMENT, PAS CONTRE L'ECRAN. Entre l'affichage et
+    le clic, une ecriture peut etre passee ; solder un ecart deja solde, ou plus qu'il n'en reste,
+    ferait passer le compte en dessous de zero sans que rien ne le signale.
+
+    ⚠️ UNE LIGNE PAR COMMANDE, REMARQUE NORMEE (`MARQUE`). C'est elle qui permet a l'analyse de
+    dire « soldé par ACC-JV-… » sur la bonne commande ; sans elle, l'ecriture tomberait en
+    « hors bilan » et l'ecart semblerait toujours la.
+
+    ⚠️ ET AUCUNE LIGNE AU DEBITEUR DU PARTENAIRE. `ecriture.lire` reconnait l'ecriture de bilan
+    d'un mois a une ligne au debiteur plus une ligne sur ce compte : en poser une ici la ferait
+    prendre pour l'ecriture de bilan du mois.
+    """
+    import frappe
+    from frappe.utils import cint, nowdate
+    from frappe.utils.synchronization import filelock
+
+    from bank_retenue_sync.partenaire import dette as M_dette
+
+    compte = compte or COMPTE_PERTE
+    date = date or nowdate()
+    info = frappe.db.get_value("Account", compte, ["root_type", "is_group", "company", "disabled"],
+                               as_dict=True)
+    if not info or info.root_type != "Expense" or info.is_group or info.disabled \
+            or info.company != SOCIETE:
+        frappe.throw("{0} n’est pas un compte de charge utilisable de {1}.".format(compte, SOCIETE))
+
+    demandes = {}
+    for l in lignes or []:
+        so, m = (l.get("sales_order") or "").strip(), _arr(l.get("montant"))
+        if so and m > 0.0005:
+            demandes[so] = _arr(demandes.get(so, 0) + m)
+    if not demandes:
+        frappe.throw("Aucun écart choisi.")
+
+    with filelock("brs_ecarts_economiq", timeout=30):
+        a = analyse()
+        if not a.get("disponible"):
+            frappe.throw(a.get("message") or "Analyse du compte indisponible.")
+        ouverts = {c["sales_order"]: c for c in a.get("commandes") or []}
+        for so, m in demandes.items():
+            c = ouverts.get(so)
+            if not c or _arr(c.get("restant")) < m - 0.001:
+                frappe.throw("L’écart de {0} n’est plus de {1} (reste {2}) : rien n’a été écrit. "
+                             "Recharge l’analyse.".format(
+                                 so, montant(m), montant((c or {}).get("restant"))))
+        brouillons = _regularisations(docstatus=0, commandes=list(demandes))
+        if brouillons:
+            frappe.throw("Un brouillon solde déjà ces écarts : {0}. Valide-le ou supprime-le "
+                         "avant d’en créer un autre.".format(", ".join(sorted(brouillons))))
+
+        libelle = (compte or "").rsplit(" - ", 1)[0]
+        doc = frappe.new_doc("Journal Entry")
+        doc.voucher_type = "Journal Entry"
+        doc.company = SOCIETE
+        doc.posting_date = date
+        doc.user_remark = "Écarts du compte Economiq Aqua Solution soldés en « {0} » : {1}".format(
+            libelle, ", ".join(sorted(demandes)))
+        total = _arr(sum(demandes.values()))
+        for so, m in sorted(demandes.items()):
+            doc.append("accounts", {
+                "account": COMPTE, "cost_center": CENTRE_DE_COUT,
+                "debit_in_account_currency": 0.0, "credit_in_account_currency": m,
+                "user_remark": "%s — %s — %s" % (MARQUE, so, ouverts[so].get("court") or "")})
+        doc.append("accounts", {
+            "account": compte, "cost_center": CENTRE_DE_COUT,
+            "debit_in_account_currency": total, "credit_in_account_currency": 0.0,
+            "user_remark": "Écarts encaissés par Economiq, non repris — %d commande(s)"
+                           % len(demandes)})
+        doc.flags.ignore_permissions = True
+        doc.insert()
+        valider = M_dette.auto_validation() if valider is None else bool(cint(valider))
+        if valider:
+            doc.submit()
+        frappe.db.commit()
+
+    return {"journal_entry": doc.name, "montant": total, "compte": compte,
+            "validee": bool(valider), "commandes": sorted(demandes)}
+
+
 def _mois_de(debut: str, fin: str) -> list:
     from bank_retenue_sync.facturation import periode
 
@@ -497,7 +670,7 @@ def analyse() -> dict:
                 "total_ttc": _arr(so.grand_total), "customer": so.customer,
                 "taxes_en_sus": taxes_hors.get(so.name) or []}
 
-    out = rapprocher(ouverture, mois, mouvements, hors_commandes)
+    out = rapprocher(ouverture, mois, mouvements, hors_commandes, _regularisations())
     out.update({"disponible": True, "compte": COMPTE, "debut": debut,
                 "debut_libelle": periode.libelle(DEBUT), "date": nowdate()})
     return out

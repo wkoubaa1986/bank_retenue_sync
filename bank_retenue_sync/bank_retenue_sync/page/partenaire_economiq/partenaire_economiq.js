@@ -39,6 +39,7 @@ class PartenaireEconomiq {
     this.$root.on("click", '[data-action="valider"]', () => this._enregistrer(1));
     this.$root.on("click", '[data-action="creer-ecriture"]', () => this._creer_ecriture());
     this.$root.on("click", '[data-action="saisir-reglement"]', () => this._saisir_reglement());
+    this.$root.on("click", '[data-action="solder-ecarts"]', () => this._solder_ecarts());
     this.$root.on("click", '[data-action="rapport"]', () => this._rapport());
 
     this.$root.on("click", "[data-doc]", (e) => {
@@ -1089,6 +1090,15 @@ class PartenaireEconomiq {
         <b>${this._m(a.projete)}</b> — il ne revient pas à zéro.${causes.length
           ? `<br>${causes.map((x) => `• ${x}`).join("<br>")}` : ""}${reprise}</div>`;
     }
+    // La main pour solder : les écarts POSITIFS restants (argent qu’Economiq garde).
+    const aSolder = (a.commandes || []).filter((c) => (c.restant || 0) > 0.0005);
+    if (aSolder.length) {
+      verdict += `<div class="pe-act"><button data-action="solder-ecarts" class="fort">
+        Solder ces écarts…</button><span class="muted" style="font-size:11.5px;">
+        ${aSolder.length} écart(s), ${this._m(aSolder.reduce((t, c) => t + c.restant, 0))} —
+        tu choisis lesquels et le compte de charge (« Perte de non paiement » par défaut)</span>
+        </div>`;
+    }
 
     const lignes = (a.mois || []).map((l) => {
       const ecart = Math.abs(l.ecart || 0) > 0.0005;
@@ -1148,8 +1158,14 @@ class PartenaireEconomiq {
           <td class="num">${this._m(c.encaisse)}${(c.pieces || []).length
             ? `<br><span style="font-size:11px;">${c.pieces.map((p) =>
                 this._lien("Payment Entry", p.payment_entry)).join(", ")}</span>` : ""}</td>
-          <td class="num"><b>${this._m(c.ecart)}</b></td>
-          <td class="muted" style="font-size:11.5px;">${this._esc((c.cause || {}).texte || "")}</td>
+          <td class="num"><b>${this._m(c.ecart)}</b>${(c.regularise || 0) > 0.0005
+            ? `<br><span class="pe-badge ${Math.abs(c.restant || 0) <= 0.0005 ? "ok" : "neutre"}"
+                 title="${this._esc((c.regularisations || []).map((x) => x.journal_entry).join(", "))}">
+                 soldé ${this._m(c.regularise)}</span>` : ""}</td>
+          <td class="muted" style="font-size:11.5px;">${this._esc((c.cause || {}).texte || "")}${
+            (c.regularisations || []).length ? `<br>Soldé par ${c.regularisations.map((x) =>
+              `${this._lien("Journal Entry", x.journal_entry)} (${this._esc(
+                (x.compte || "").replace(/ - A&S$/, ""))})`).join(", ")}` : ""}</td>
         </tr>`).join("")}</tbody>
         <tfoot><tr><td colspan="5">${a.commandes.length} commande(s)</td>
           <td class="num">${this._m(somme(a.commandes, "ecart"))}</td><td></td></tr></tfoot>
@@ -1170,6 +1186,92 @@ class PartenaireEconomiq {
         </tr></tfoot></table></div>`
       : "";
     return intro + kpis + verdict + parMois + commandes + hors;
+  }
+
+  /** Solder des écarts du compte Economiq en charge — « Perte de non paiement » par défaut.
+   *
+   * ⚠️ ON CHOISIT CE QU’ON SOLDE. Chaque écart est une commande (un timbre, une TVA) ; la boîte
+   * les coche tous, on décoche ce qu’on veut réclamer autrement. Le serveur revérifie chaque
+   * montant contre l’analyse du moment et refuse s’il a bougé : rien n’est écrit à moitié.
+   */
+  _solder_ecarts() {
+    const a = this.analyse || {};
+    const ouverts = (a.commandes || []).filter((c) => (c.restant || 0) > 0.0005);
+    if (!ouverts.length) return;
+    const lignes = ouverts.map((c, i) => `<tr>
+      <td><input type="checkbox" data-ecart="${i}" checked></td>
+      <td>${this._esc(c.sales_order)}<br><span class="muted" style="font-size:11px;">
+        ${this._esc(c.customer || "")}</span></td>
+      <td class="muted">${this._esc(c.libelle)}</td>
+      <td class="muted" style="font-size:11.5px;">${this._esc(c.court || "")}</td>
+      <td style="text-align:right;"><b>${this._m(c.restant)}</b></td></tr>`).join("");
+    const d = new frappe.ui.Dialog({
+      title: __("Solder les écarts du compte Economiq"),
+      fields: [
+        { fieldtype: "HTML", fieldname: "liste", options:
+          `<div style="font-size:12.5px;">
+            <p>Argent encaissé par Economiq chez nos clients que l’écriture de bilan ne reprend
+            pas. Le solder le passe en charge : le compte Economiq est crédité, le compte choisi
+            débité. Une ligne par commande, pour que l’analyse la retrouve.</p>
+            <table style="width:100%;border-collapse:collapse;font-size:12px;">
+              <thead><tr style="text-align:left;color:var(--text-muted);font-size:11px;">
+                <th></th><th>Commande</th><th>Bilan</th><th>Cause</th>
+                <th style="text-align:right;">Écart</th></tr></thead>
+              <tbody>${lignes}</tbody></table></div>` },
+        { fieldtype: "Link", fieldname: "compte", options: "Account", reqd: 1,
+          label: __("Compte de charge"), default: a.compte_perte || "Perte de non paiement - A&S",
+          get_query: () => ({ filters: { root_type: "Expense", is_group: 0, disabled: 0,
+                                          company: "Aquaworld & Servicing" } }) },
+        { fieldtype: "Date", fieldname: "date", label: __("Date de l’écriture"), reqd: 1,
+          default: frappe.datetime.get_today() },
+        { fieldtype: "Check", fieldname: "valider", label: __("Valider l’écriture tout de suite"),
+          default: a.auto_validation ? 1 : 0,
+          description: __("Décoché : brouillon, tu relis et tu soumets dans ERPNext. L’analyse "
+                          + "ne compte que les écritures validées.") },
+        { fieldtype: "HTML", fieldname: "total" },
+      ],
+      primary_action_label: __("Solder"),
+      primary_action: async (v) => {
+        const choisis = ouverts.filter((_, i) =>
+          d.$wrapper.find(`[data-ecart="${i}"]`).prop("checked"));
+        if (!choisis.length) {
+          frappe.msgprint({ title: __("Rien de choisi"), indicator: "orange",
+                            message: __("Coche au moins un écart.") });
+          return;
+        }
+        d.hide();
+        try {
+          const r = (await frappe.call({
+            method: "bank_retenue_sync.api.partenaire.regulariser_ecarts",
+            args: { lignes: choisis.map((c) => ({ sales_order: c.sales_order, montant: c.restant })),
+                    compte: v.compte, date: v.date, valider: v.valider ? 1 : 0 },
+            freeze: true, freeze_message: __("Écriture en cours…") })).message;
+          frappe.msgprint({
+            title: r.validee ? __("Écarts soldés") : __("Brouillon créé"), indicator: "green",
+            message: __("{0} — {1} en « {2} », {3} commande(s).{4}",
+                        [frappe.utils.get_form_link("Journal Entry", r.journal_entry, true),
+                         this._m(r.montant), this._esc(r.compte.replace(/ - A&S$/, "")),
+                         r.commandes.length, r.validee ? ""
+                           : __("<br>L’analyse en tiendra compte une fois l’écriture validée.")]) });
+          this.analyse = null;
+          this._charger_analyse();
+        } catch (e) {
+          // Refus du serveur : Frappe l'a déjà affiché.
+          if (e instanceof Error) frappe.msgprint({ title: __("Écriture impossible"),
+                                                    message: e.message, indicator: "red" });
+        }
+      },
+    });
+    const total = () => {
+      const t = ouverts.reduce((s, c, i) => s + (d.$wrapper.find(`[data-ecart="${i}"]`)
+        .prop("checked") ? c.restant : 0), 0);
+      d.get_field("total").$wrapper.html(`<div style="font-size:12.5px;">À solder :
+        <b>${this._m(t)}</b> · le compte projeté passerait de ${this._m(a.projete)} à
+        <b>${this._m((a.projete || 0) - t)}</b></div>`);
+    };
+    d.$wrapper.on("change", "[data-ecart]", total);
+    d.show();
+    total();
   }
 
   /** Dans la boîte de l’écriture : où en sera le compte du partenaire une fois celle-ci passée.

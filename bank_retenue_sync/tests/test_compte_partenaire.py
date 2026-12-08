@@ -214,6 +214,59 @@ class TestCommandesReprisesParLEcriture(unittest.TestCase):
         self.assertTrue(r["coherent"])
 
 
+class TestEcartsSoldes(unittest.TestCase):
+    """Une ecriture « Écart compte Economiq — <commande> — … » solde l'ecart de sa commande."""
+
+    def _solder(self, lignes, credit=None, nom="ACC-JV-2026-01200"):
+        ouverture, mois, mouvements, hors = decembre_2026()
+        total = sum(m for _, m in lignes) if credit is None else credit
+        mouvements.append(_je(nom, "2026-12-08", total, "Écarts du compte Economiq soldés"))
+        regul = {nom: {"date": "2026-12-08", "compte": "Perte de non paiement - A&S",
+                       "lignes": [{"sales_order": so, "montant": m} for so, m in lignes]}}
+        return C.rapprocher(ouverture, mois, mouvements, hors, regul)
+
+    TOUT = [("SAL-ORD-2026-01519", 1.0), ("SAL-ORD-2026-01972", 1.0),
+            ("SAL-ORD-2026-02501", 5.7), ("SAL-ORD-2026-02849", 1.0), ("WEB1-007987", 1.0)]
+
+    def test_tout_solder_ramene_le_compte_a_zero(self):
+        r = self._solder(self.TOUT)
+        self.assertEqual(r["projete"], 0.0)
+        self.assertTrue(r["coherent"])
+        self.assertEqual(r["par_cause"], {})
+        self.assertEqual({m["mois"]: m["ecart"] for m in r["mois"] if m["ecart"]}, {})
+        self.assertEqual([h["nature"] for h in r["hors_bilan"]], [C.LETTRE, C.LETTRE])
+
+    def test_la_commande_garde_son_ecart_et_dit_qui_l_a_solde(self):
+        r = self._solder(self.TOUT)
+        c = {x["sales_order"]: x for x in r["commandes"]}["SAL-ORD-2026-02501"]
+        self.assertEqual((c["ecart"], c["regularise"], c["restant"]), (5.7, 5.7, 0.0))
+        self.assertEqual(c["regularisations"][0]["journal_entry"], "ACC-JV-2026-01200")
+        juillet = r["mois"][2]
+        self.assertEqual(juillet["regularise"], 5.7)
+        self.assertTrue(any("soldé par ACC-JV-2026-01200 (Perte de non paiement)" in x
+                            for x in juillet["explication"]))
+
+    def test_solder_une_partie_laisse_le_reste(self):
+        r = self._solder([("SAL-ORD-2026-02501", 5.7)])
+        self.assertEqual(r["projete"], 4.0)
+        self.assertEqual(r["par_cause"], {C.TAXES: 4.0})
+        self.assertEqual({m["mois"]: m["ecart"] for m in r["mois"] if m["ecart"]},
+                         {"2026-05": 1.0, "2026-06": 1.0, "2026-08": 2.0})
+        self.assertTrue(r["coherent"])
+
+    def test_un_solde_sans_commande_connue_reste_visible(self):
+        r = self._solder([("SAL-ORD-INCONNUE", 3.0)])
+        (h,) = [h for h in r["hors_bilan"] if h["nature"] == C.AUTRE]
+        self.assertEqual((h["voucher_no"], h["montant"]), ("ACC-JV-2026-01200", -3.0))
+        self.assertEqual(r["projete"], 6.7)
+        self.assertTrue(r["coherent"])
+
+    def test_la_marque_reconnait_la_commande(self):
+        trouve = C._MARQUE_SO.match("Écart compte Economiq — WEB1-007987 — Timbre Fiscal 1,000")
+        self.assertEqual(trouve.group(1), "WEB1-007987")
+        self.assertIsNone(C._MARQUE_SO.match("Écarts encaissés par Economiq, non repris"))
+
+
 class TestRetourAZero(unittest.TestCase):
     def test_reprendre_les_taxes_dans_l_ecriture_ramene_a_zero(self):
         """Si l'ecriture credite ce qui a ete encaisse, le compte revient a zero."""

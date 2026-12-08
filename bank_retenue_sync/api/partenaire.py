@@ -53,12 +53,30 @@ def get_analyse_compte() -> dict:
     et sinon, commande par commande, pourquoi. Lecture seule.
     """
     _guard()
-    from bank_retenue_sync.partenaire import compte
+    from bank_retenue_sync.partenaire import compte, dette
 
-    return compte.analyse()
+    out = compte.analyse()
+    # Pour la boite « Solder ces écarts » : le compte proposé et le réglage de validation.
+    out.update({"compte_perte": compte.COMPTE_PERTE, "auto_validation": dette.auto_validation()})
+    return out
 
 
 ROLES_ECRITURE = ["System Manager", "Accounts Manager"]
+
+
+@frappe.whitelist()
+def regulariser_ecarts(lignes=None, compte=None, date=None, valider=None) -> dict:
+    """Solde des écarts du compte Economiq en charge (« Perte de non paiement » par défaut).
+
+    `lignes` : [{sales_order, montant}], choisies à l'écran parmi les écarts restants. Le
+    montant est revérifié contre l'analyse du moment avant d'écrire.
+    """
+    _guard_ecriture()
+    from bank_retenue_sync.partenaire import compte as M_compte
+
+    if isinstance(lignes, str):
+        lignes = frappe.parse_json(lignes)
+    return M_compte.regulariser(lignes or [], compte=compte, date=date, valider=valider)
 
 
 def _guard_ecriture():
