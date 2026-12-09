@@ -39,7 +39,7 @@ def details_par_piece(pieces: list) -> dict:
     return out
 
 
-def details_par_mouvement(mouvements: list) -> dict:
+def details_par_mouvement(mouvements: list, banque: str | None = None) -> dict:
     """La description de chaque mouvement du releve. -> {cle du mouvement: detail}
 
     Trois familles, trois chemins — le registre ne les traite pas de la meme facon :
@@ -48,6 +48,9 @@ def details_par_mouvement(mouvements: list) -> dict:
         on refait le lien par la cle bancaire ;
       · une echeance de PRET ou de LEASING : la piece ne dit pas de quel contrat il s agit,
         c est le contrat qu'il faut nommer.
+
+    `banque` : la banque du releve (Zitouna par defaut). Les mouvements passes sont ceux d'UNE
+    banque, et c'est sur SON compte qu'on cherche les reglements d'une remise.
     """
     par_piece = details_par_piece(
         [(m.get("document_type"), m.get("document_name")) for m in mouvements or []])
@@ -58,7 +61,7 @@ def details_par_mouvement(mouvements: list) -> dict:
     # descend donc au bordereau pour TOUT mouvement rattache a un encaissement, nomme ou pas.
     sans_nom = _encaissements([m for m in mouvements or []
                                if (not m.get("document_name") and m.get("document_type"))
-                               or m.get("document_type") == "Encaissement Paiement"])
+                               or m.get("document_type") == "Encaissement Paiement"], banque)
     contrats = _contrats_du_releve(mouvements)
 
     out = {}
@@ -219,7 +222,25 @@ FLUX_PAR_REGLE = {
 }
 
 
-def _encaissements(mouvements: list) -> dict:
+def compte_de_la_banque(banque: str | None) -> str:
+    """Le compte comptable d'une banque du registre (Zitouna par defaut).
+
+    ⚠️ LA BIAT N'EST PAS ZITOUNA (09/12/2026). Les cheques remis a la BIAT sont regles par des
+    paiements « … / BR:7473685 » poses sur le compte BIAT : chercher sur Zitouna ne les trouvait
+    pas, et la colonne Règlement d'une remise BIAT ne nommait ni les clients ni les factures.
+    """
+    from bank_retenue_sync.bank import registry
+    from bank_retenue_sync.encaissement import pending
+
+    banque = registry.filtre_banque(banque)["banque"]
+    if banque == registry.BANQUE_DEFAUT:
+        return pending.BANK_ACCOUNT
+    from bank_retenue_sync.bank import biat
+
+    return biat.compte()
+
+
+def _encaissements(mouvements: list, banque: str | None = None) -> dict:
     """Les factures derriere un credit bancaire. -> {cle du mouvement: detail}
 
     ⚠️ UN CREDIT N'EST PAS UN PAIEMENT, C'EST UN BORDEREAU. Une remise de cheques porte quatre
@@ -241,7 +262,7 @@ def _encaissements(mouvements: list) -> dict:
     try:
         from bank_retenue_sync.encaissement import pending
         par_flux = pending.documents_par_cle_bancaire()
-        pe_par_cle = pending.paiements_par_cle_bancaire()
+        pe_par_cle = pending.paiements_par_cle_bancaire(compte_de_la_banque(banque))
     except Exception:
         frappe.log_error(title="Encaissements : cles bancaires illisibles",
                          message=frappe.get_traceback())

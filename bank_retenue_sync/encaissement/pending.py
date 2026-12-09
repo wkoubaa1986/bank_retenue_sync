@@ -268,7 +268,7 @@ def montants_impayes_par_cle_bancaire() -> dict:
     return {cle: e["total"] for cle, e in impayes_par_cle_bancaire().items()}
 
 
-def paiements_par_cle_bancaire() -> dict:
+def paiements_par_cle_bancaire(compte: str | None = None) -> dict:
     """{cle bancaire -> [noms de Payment Entry]}. Le pendant nomme de `montants_par_cle_bancaire`.
 
     ⚠️ CE SONT LES PAYMENT ENTRY DE REMPLACEMENT, PAS CELLES DU BORDEREAU. Le `ref_paiement` des
@@ -277,13 +277,17 @@ def paiements_par_cle_bancaire() -> dict:
     disparue. Les pieces vivantes sont les nouvelles, reconnaissables a la cle bancaire citee dans
     leur `reference_no` (« … / BR:90027975 »). C'est par la qu'un credit retrouve les factures
     qu'il solde.
+
+    `compte` : le compte de la banque dont on lit le releve (Zitouna par defaut). UN compte a la
+    fois (09/12/2026) : les cheques remis a la BIAT portent aussi « BR:<n°> », mais sur le compte
+    BIAT — les lire avec Zitouna melangerait les bordereaux des deux banques.
     """
     rows = frappe.db.sql("""
         select name, reference_no
         from `tabPayment Entry`
         where docstatus = 1 and ifnull(reference_no, '') != ''
           and (paid_to = %(c)s or paid_from = %(c)s)
-    """, {"c": BANK_ACCOUNT}, as_dict=True)
+    """, {"c": compte or BANK_ACCOUNT}, as_dict=True)
 
     par_cle: dict = {}
     for r in rows:

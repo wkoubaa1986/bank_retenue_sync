@@ -27,6 +27,18 @@
   .fm-panneau { display: none; }
   .fm-panneau.actif { display: block; }
 
+  /* --- choix de la banque (onglet Mouvements bancaires) ------------------ */
+  .fm-banques { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+  .fm-banque { display: flex; align-items: center; gap: 8px; padding: 7px 14px; font-size: 13px;
+               cursor: pointer; border: 1px solid var(--border-color); border-radius: 8px;
+               background: none; color: var(--text-muted); }
+  .fm-banque:hover { color: var(--text-color); }
+  .fm-banque.actif { color: var(--text-color); border-color: var(--primary, #2490ef);
+                     box-shadow: inset 0 0 0 1px var(--primary, #2490ef); }
+  .fm-banque .nb { font-size: 11.5px; color: var(--text-muted); }
+  .fm-banque .pastille { padding: 0 7px; border-radius: 9px; font-size: 10.5px; }
+  .fm-banque .pastille.alerte { background: rgba(192,57,43,.14); color: #a93226; }
+
   /* --- KPI -------------------------------------------------------------- */
   .fm-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
              gap: 10px; margin-bottom: 16px; }
@@ -197,7 +209,7 @@
     <span class="periode" data-role="periode"></span>
     <span class="spacer"></span>
     <button class="btn btn-default btn-sm" data-action="facturation-auto"
-            title="Générer les factures du mois précédent (paiements Zitouna, PASSAGER)">Facturation Auto ↗</button>
+            title="Générer les factures du mois précédent (paiements Zitouna, BIAT et cartes, PASSAGER)">Facturation Auto ↗</button>
   </div>
 
   <div class="fm-tabs" data-role="onglets">

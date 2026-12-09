@@ -56,9 +56,36 @@ def get_caisse(mois=None) -> dict:
     return M_caisse.situation(mois)
 
 
+def banques_du_mois(debut, fin) -> list:
+    """Les banques a proposer, avec ce que chacune porte sur le mois. -> [{banque, total, a_traiter}]
+
+    Zitouna toujours ; une autre banque des que le registre en porte un mouvement, quel que soit
+    le mois (meme regle que la page Identification bancaire) : un mois sans mouvement BIAT doit
+    le DIRE — « BIAT · 0 » — plutot que faire disparaitre la banque.
+    « A traiter » = orphelins + lignes a verifier : ce qui reste a faire avant de remettre le mois.
+    """
+    from bank_retenue_sync.bank import registry
+
+    presentes = set(frappe.db.get_all(registry.DOCTYPE, fields=["distinct banque as b"],
+                                      limit_page_length=0, pluck="b"))
+    chiffres = {r.banque: r for r in frappe.db.sql(
+        "select banque, count(*) as total, "
+        "sum(case when statut in ('Orphelin', 'A verifier') then 1 else 0 end) as a_traiter "
+        "from `tab%s` where `date` between %%s and %%s group by banque" % registry.DOCTYPE,
+        (debut, fin), as_dict=True)}
+    out = []
+    for b in registry.BANQUES:
+        if b != registry.BANQUE_DEFAUT and b not in presentes:
+            continue
+        c = chiffres.get(b) or {}
+        out.append({"banque": b, "total": frappe.utils.cint(c.get("total")),
+                    "a_traiter": frappe.utils.cint(c.get("a_traiter"))})
+    return out
+
+
 @frappe.whitelist()
-def get_banque(mois=None) -> dict:
-    """TOUT le releve du mois, plus la couverture et les ecarts.
+def get_banque(mois=None, banque=None) -> dict:
+    """TOUT le releve du mois d'UNE banque (Zitouna par defaut), plus la couverture et les ecarts.
 
     ⚠️ PAS D'APERCU TRONQUE ICI. Une premiere version ne servait que quinze lignes, en reprenant
     la pagination de la page « Identification bancaire » — qui, elle, feuillette un registre sans
@@ -68,6 +95,9 @@ def get_banque(mois=None) -> dict:
     Le registre est lu une seule fois ; couverture, orphelins et ecarts se deduisent des memes
     lignes. Aucun rapprochement n'est refait : `BRS Bank Movement` porte deja statut, raison,
     piece liee et ecart, tenus a jour cinq fois par jour.
+
+    ⚠️ UNE BANQUE A LA FOIS, JAMAIS LES DEUX MELANGEES (09/12/2026). Deux releves additionnes ne
+    retombent sur aucun solde : l'ecran choisit la banque, `banques` dit ce que porte chacune.
     """
     _guard()
     from bank_retenue_sync.api import mouvements as M
@@ -75,9 +105,11 @@ def get_banque(mois=None) -> dict:
 
     mois = periode.normaliser(mois)
     debut, fin = periode.bornes(mois)
+    filtre = registry.filtre_banque(banque)
+    banque = filtre["banque"]
 
     lignes = frappe.db.get_all(registry.DOCTYPE,
-                               filters={"date": ["between", [debut, fin]], **registry.filtre_banque()},
+                               filters={"date": ["between", [debut, fin]], **filtre},
                                fields=M._FIELDS, order_by="`date` asc, creation asc",
                                limit_page_length=0)
 
@@ -93,7 +125,7 @@ def get_banque(mois=None) -> dict:
     # externe, en un lot au lieu d'un appel HTTP par ligne.
     from bank_retenue_sync.facturation import reglement
 
-    details = reglement.details_par_mouvement(lignes)
+    details = reglement.details_par_mouvement(lignes, banque)
     for l in lignes:
         l["reglement"] = details.get(l.get("cle"))
 
@@ -105,11 +137,15 @@ def get_banque(mois=None) -> dict:
         "mois": mois,
         "libelle": periode.libelle(mois),
         "periode": {"debut": debut, "fin": fin},
+        "banque": banque,
+        "banques": banques_du_mois(debut, fin),
         "kpi": kpi,
         "total": len(lignes),
-        # Date du dernier mouvement CONNU du registre, tous mois confondus : c'est elle qui dit
-        # si le releve du mois affiche est complet ou si l'export bancaire a pris du retard.
-        "asof": frappe.db.sql("select max(`date`) from `tab%s` where %s" % (registry.DOCTYPE, registry.SQL_BANQUE_DEFAUT))[0][0],
+        # Date du dernier mouvement CONNU du registre pour CETTE banque, tous mois confondus :
+        # c'est elle qui dit si le releve du mois affiche est complet ou si l'export bancaire a
+        # pris du retard (chaque banque a son robot, donc son propre retard).
+        "asof": frappe.db.sql("select max(`date`) from `tab%s` where `banque` = %%s"
+                              % registry.DOCTYPE, (banque,))[0][0],
         "ecarts": {"nb": len(hors_seuil),
                    "montant": frappe.utils.flt(
                        sum(abs(frappe.utils.flt(l.get("ecart"), 3)) for l in hors_seuil), 3)},

@@ -359,12 +359,33 @@ def _feuilles_caisse(mois: str) -> list:
     ]
 
 
+def titre_feuille_banque(banque: str) -> str:
+    """« Banque Zitouna », « Banque BIAT » : la feuille dit de quel compte est le releve."""
+    return "Banque %s" % banque
+
+
 def _feuilles_banque(mois: str) -> list:
-    """Le releve du mois, tel que l'ecran le montre.
+    """Le releve du mois, tel que l'ecran le montre — UNE FEUILLE PAR BANQUE.
 
     Rien n'est recalcule : `BRS Bank Movement` porte deja statut, raison, ecart et piece liee,
     et le registre est tenu a jour cinq fois par jour. C'est une lecture, pas un rapprochement.
+
+    ⚠️ LA BIAT AUSSI (09/12/2026). Le classeur ne portait que Zitouna (« Banque Movement ») :
+    remises de cheques, cartes, versements et frais BIAT ne partaient pas chez le comptable.
+    Zitouna a toujours sa feuille, meme vide ; une autre banque des qu'elle a un mouvement dans
+    le mois — un mois d'avant son ouverture n'a pas a porter un onglet vide de plus.
     """
+    debut, fin = periode.bornes(mois)
+    presentes = set(frappe.get_all(registry.DOCTYPE,
+                                   filters={"date": ["between", [debut, fin]]},
+                                   fields=["distinct banque as b"], limit_page_length=0,
+                                   pluck="b"))
+    return [(titre_feuille_banque(b), _releve_d_une_banque(mois, b))
+            for b in registry.BANQUES if b == registry.BANQUE_DEFAUT or b in presentes]
+
+
+def _releve_d_une_banque(mois: str, banque: str) -> list:
+    """Les lignes d'une feuille de banque : en-tete, puis un mouvement par ligne."""
     from bank_retenue_sync.facturation import reglement
 
     debut, fin = periode.bornes(mois)
@@ -378,25 +399,23 @@ def _feuilles_banque(mois: str) -> list:
     entete = ["Date", "Libellé", "Référence", "Débit", "Crédit", "Règlement"]
 
     lignes = frappe.get_all(registry.DOCTYPE,
-                            filters={"date": ["between", [debut, fin]], **registry.filtre_banque()},
+                            filters={"date": ["between", [debut, fin]],
+                                     **registry.filtre_banque(banque)},
                             fields=champs, order_by="`date` asc, name asc",
                             limit_page_length=0)
 
     # Le detail de ce que chaque mouvement a paye, colonne en plus plutot qu'observation
     # ecrasee : le fichier remis au comptable doit porter les deux, la raison d'identification
     # ET ce qui a ete solde.
-    details = reglement.details_par_mouvement(lignes)
+    details = reglement.details_par_mouvement(lignes, banque)
 
-    def en_tableau(rows):
-        return [entete] + [[str(r.get("date") or ""), r.get("operation"), r.get("reference"),
-                            r.get("debit"), r.get("credit"),
-                            reglement.texte(details.get(r.get("cle")))]
-                           for r in rows]
-
-    # ⚠️ UNE SEULE FEUILLE. Les orphelins, les non-rapproches ERP et le resume sont des vues de
-    # TRAVAIL : elles vivent a l ecran, ou on les traite. Dans le classeur remis, elles font
-    # quatre onglets que personne n ouvre — et qui laissent croire a quatre listes a verifier.
-    return [("Banque Movement", en_tableau(lignes))]
+    # ⚠️ UNE SEULE FEUILLE PAR BANQUE. Les orphelins, les non-rapproches ERP et le resume sont des
+    # vues de TRAVAIL : elles vivent a l ecran, ou on les traite. Dans le classeur remis, elles
+    # font des onglets que personne n ouvre — et qui laissent croire a autant de listes a verifier.
+    return [entete] + [[str(r.get("date") or ""), r.get("operation"), r.get("reference"),
+                        r.get("debit"), r.get("credit"),
+                        reglement.texte(details.get(r.get("cle")))]
+                       for r in lignes]
 
 
 # ------------------------------------------------------------------ PDF
@@ -466,6 +485,9 @@ def _releve_bancaire(mois: str) -> list:
     peut demander au service de piloter le portail de la banque, ce qui prend plusieurs minutes
     et peut echouer pour des raisons qui ne nous regardent pas. L'echec est donc rendu, jamais
     fatal : un dossier sans releve reste un dossier, un dossier interrompu n'est rien.
+
+    ⚠️ ZITOUNA SEULEMENT (09/12/2026). Le robot BIAT lit les mouvements, pas encore le releve
+    PDF : la BIAT part dans le classeur (sa feuille), pas en PDF.
     """
     from bank_retenue_sync.bank import movements
 

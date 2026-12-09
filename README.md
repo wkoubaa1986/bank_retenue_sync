@@ -9,7 +9,8 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   et son numéro de bordereau, commission de la remise, versement d'espèces ; un libellé inconnu sort
   « à vérifier ». Page « Identification bancaire » : choix de la banque en tête des filtres. Rien
   n'est créé pour la BIAT (ni écriture ni encaissement) : l'Encaissement Paiement vise encore le
-  compte Zitouna. Tout le reste de l'app ne lit que Zitouna (`registry.BANQUE_DEFAUT`) ;
+  compte Zitouna. Tout le reste de l'app ne lit que Zitouna (`registry.BANQUE_DEFAUT`), sauf la
+  Facturation mensuelle (voir plus bas) ;
   ses frais vont dans une écriture mensuelle À PART (« BIAT frais bancaires MM-AAAA », tout en
   « Frais bancaire », même interrupteur et mêmes règles de remplacement que les frais Zitouna). Cette
   écriture absorbe aussi les petits écarts des encaissements identifiés (≤ 5 DT, dans les deux sens :
@@ -99,7 +100,13 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
 - **Achats locaux** — contrôle des factures sur scan (OpenAI), retenue 1 %, matricule fournisseur ;
 - **Dépenses automatiques** — Total, Aramex, honoraires, CNSS, carte technologique, en brouillon ;
 - **Partenaire Economiq** — échéancier, consolidé, règlements, rapport mensuel sur la fiche client ;
-- **Facturation mensuelle** — dossier de clôture pour le comptable.
+- **Facturation mensuelle** — dossier de clôture pour le comptable. Les DEUX banques (09/12/2026) :
+  l'onglet « Mouvements bancaires » choisit la banque (`cloture.get_banque(banque=)`, un bouton par
+  banque avec ses mouvements du mois et ce qui reste à traiter), et le classeur « Identification
+  Bancaire » du dossier porte une feuille par banque (« Banque Zitouna » toujours, « Banque BIAT »
+  dès qu'elle a un mouvement dans le mois). La colonne Règlement d'une remise BIAT nomme ses chèques :
+  les paiements « BR:<n°> » sont cherchés sur le compte de la banque du relevé
+  (`reglement.compte_de_la_banque`). Le relevé PDF reste Zitouna seul (pas encore de relevé PDF BIAT).
 
 Tout passe par le microservice **tej-bank-service** (FastAPI + Playwright, dépôt
 `wkoubaa1986/gestion-bank-retenue`), joint via `service_url` / `service_token` des réglages

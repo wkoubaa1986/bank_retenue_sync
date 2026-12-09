@@ -38,6 +38,8 @@ class FacturationMensuelle {
     this.page = page;
     this.mois = null;
     this.onglet = "caisse";
+    // La banque dont l'onglet « Mouvements bancaires » montre le relevé (Zitouna, BIAT).
+    this.banque = "Zitouna";
     this.cache = {};
     this.peut_generer = false;
     this._bind();
@@ -143,6 +145,13 @@ class FacturationMensuelle {
     this.$root.on("click", '[data-action="annuler-envoi"]', () => this._annuler_envoi());
     this.$root.on("change", 'input[data-action="rattacher"]', (e) => this._rattacher(e));
     this.$root.on("click", '[data-action="facturation-auto"]', () => frappe.set_route("facturation-auto"));
+    // Onglet « Mouvements bancaires » : la banque dont on lit le relevé.
+    this.$root.on("click", '[data-action="choisir-banque"]', (e) => {
+      const banque = $(e.currentTarget).attr("data-banque");
+      if (!banque || banque === this.banque) return;
+      this.banque = banque;
+      this._charger("banque");
+    });
     // --- déclaration (estimation) : corriger une hypothèse et recalculer --------
     this.$root.on("click", '[data-action="recalculer-declaration"]', () => this._recalculer_declaration());
     this.$root.on("click", '[data-action="hypotheses-defaut"]', () => this._recalculer_declaration(true));
@@ -260,7 +269,7 @@ class FacturationMensuelle {
       this._charger_mensuel();
       return;
     }
-    const cle = `${this.mois}|${nom}`;
+    const cle = this._cle(nom);
     if (this.cache[cle]) {
       $p.html(this[conf.rendu](this.cache[cle]));
       this._apres_rendu(nom);
@@ -270,16 +279,24 @@ class FacturationMensuelle {
     try {
       const r = await frappe.call({
         method: "bank_retenue_sync.api.cloture." + conf.methode,
-        args: { mois: this.mois },
+        args: nom === "banque" ? { mois: this.mois, banque: this.banque } : { mois: this.mois },
       });
       const d = r.message || {};
       this.cache[cle] = d;
+      // Le mois ou la banque a changé pendant la lecture : la réponse arrivée en retard ne doit
+      // pas recouvrir celle qu'on regarde (deux clics rapides Zitouna → BIAT → Zitouna).
+      if (cle !== this._cle(nom)) return;
       this._periode(d);
       $p.html(this[conf.rendu](d));
       this._apres_rendu(nom);
     } catch (e) {
       $p.html(this._erreur(e));
     }
+  }
+
+  /** La clé de cache d'un onglet : le mois, et pour la banque, la banque choisie. */
+  _cle(nom) {
+    return nom === "banque" ? `${this.mois}|banque|${this.banque}` : `${this.mois}|${nom}`;
   }
 
   /** Le panneau vient d’être réécrit : ce qui n’est pas dans sa donnée doit être remis. */
@@ -514,18 +531,27 @@ class FacturationMensuelle {
     const montant = (sens, statut) => ((kpi[sens] || {})[statut] || {}).montant || 0;
     const orph = compte("Debit", "Orphelin") + compte("Credit", "Orphelin");
     const ident = compte("Debit", "Identifie") + compte("Credit", "Identifie");
+    const averif = compte("Debit", "A verifier") + compte("Credit", "A verifier");
     const ecarts = d.ecarts || {};
+    const banque = d.banque || this.banque;
 
-    const kpis = this._kpis([
-      ["Mouvements du mois", d.total, `registre au ${d.asof || "—"}`, ""],
+    const tuiles = [
+      ["Mouvements du mois", d.total, `registre ${banque} au ${d.asof || "—"}`, ""],
       ["Identifiés", ident, this._m(montant("Debit", "Identifie") + montant("Credit", "Identifie")),
         "ok"],
       ["Orphelins", orph, this._m(montant("Debit", "Orphelin") + montant("Credit", "Orphelin")),
         orph ? "bad" : "ok"],
-      ["Écarts de paiement", ecarts.nb || 0,
-        `au-delà de ${this._m(d.seuil_ecart)} — ${this._m(ecarts.montant)}`,
-        (ecarts.nb || 0) ? "warn" : "ok"],
-    ]);
+    ];
+    // Une ligne « à vérifier » (libellé que la banque n'avait jamais employé) reste à traiter
+    // comme un orphelin : elle a sa tuile dès qu'il y en a une.
+    if (averif) {
+      tuiles.push(["À vérifier", averif,
+        this._m(montant("Debit", "A verifier") + montant("Credit", "A verifier")), "warn"]);
+    }
+    tuiles.push(["Écarts de paiement", ecarts.nb || 0,
+      `au-delà de ${this._m(d.seuil_ecart)} — ${this._m(ecarts.montant)}`,
+      (ecarts.nb || 0) ? "warn" : "ok"]);
+    const kpis = this._kpis(tuiles);
 
     const lien = `<div class="fm-note">Ce volet est une synthèse du tableau de bord
       <a href="/app/identification-bancaire">Identification bancaire</a>, borné au mois.
@@ -536,16 +562,32 @@ class FacturationMensuelle {
         + this._mouvements(d.orphelins)
       : "";
 
-    return kpis + lien + orphelins
-      + this._sous(`Relevé du mois — ${d.total} mouvement(s)`)
-      + this._mouvements(d.mouvements, "Aucun mouvement bancaire sur ce mois.");
+    return this._choix_banque(d) + kpis + lien + orphelins
+      + this._sous(`Relevé ${banque} du mois — ${d.total} mouvement(s)`)
+      + this._mouvements(d.mouvements, `Aucun mouvement ${banque} sur ce mois.`);
+  }
+
+  /** Une banque à la fois : un bouton par banque, avec ce qu'elle porte sur le mois. */
+  _choix_banque(d) {
+    const banques = d.banques || [];
+    if (banques.length < 2) return "";
+    const choisie = d.banque || this.banque;
+    return `<div class="fm-banques">${banques.map((b) => `
+      <button class="fm-banque ${b.banque === choisie ? "actif" : ""}" data-action="choisir-banque"
+              data-banque="${this._esc(b.banque)}">
+        <b>${this._esc(b.banque)}</b>
+        <span class="nb">${b.total} mouvement(s)</span>
+        ${b.a_traiter
+          ? `<span class="pastille alerte" title="orphelins ou à vérifier">${b.a_traiter} à traiter</span>`
+          : ""}
+      </button>`).join("")}</div>`;
   }
 
   _mouvements(rows, vide) {
     if (!rows || !rows.length) {
       return `<div class="fm-vide">${this._esc(vide || "Aucune ligne.")}</div>`;
     }
-    const seuil = parseFloat(this.cache[`${this.mois}|banque`]?.seuil_ecart) || 0;
+    const seuil = parseFloat(this.cache[this._cle("banque")]?.seuil_ecart) || 0;
     const corps = rows.map((r) => {
       const ecart = parseFloat(r.ecart) || 0;
       return `<tr>
@@ -878,9 +920,9 @@ class FacturationMensuelle {
 
     return `<div class="tete"><b>Dossier du mois</b>${bouton}</div>${corps}${archives}
       <div class="muted" style="font-size:11.5px;">Caisse espèces, récapitulatif des ventes,
-      liste des charges, identification bancaire, un PDF par facture, les justificatifs des
-      charges, un manifeste des pièces embarquées — et le relevé de la banque si tu le
-      demandes. Chaque constitution crée une
+      liste des charges, identification bancaire (une feuille par banque : Zitouna, BIAT), un
+      PDF par facture, les justificatifs des charges, un manifeste des pièces embarquées — et
+      le relevé PDF Zitouna si tu le demandes. Chaque constitution crée une
       archive datée : elle n\u2019écrase pas la précédente.</div>`;
   }
 
@@ -1068,12 +1110,14 @@ class FacturationMensuelle {
           { fieldtype: "Check", fieldname: "avec_pdf", default: 1,
             label: __("Les PDF de toutes les factures du mois (quelques minutes)") },
           { fieldtype: "Check", fieldname: "avec_releve", default: 1,
-            label: __("Le relevé mensuel de la banque, en PDF") },
+            label: __("Le relevé mensuel Zitouna, en PDF") },
           { fieldtype: "HTML",
             options: `<div class="text-muted" style="font-size:12px;">Le relevé est la seule
               pièce qui sort du bench. Le service le sert aussitôt s'il l'a déjà archivé ; sinon
               il pilote le portail de la banque, ce qui prend quelques minutes. En cas d'échec,
-              le dossier est constitué sans lui.</div>` },
+              le dossier est constitué sans lui. La BIAT n'a pas encore de relevé PDF : ses
+              mouvements partent dans le classeur « Identification Bancaire », feuille
+              « Banque BIAT ».</div>` },
         ],
         primary_action_label: __("Constituer"),
         // ⚠️ RÉPONDRE AVANT DE FERMER. `d.hide()` déclenche `onhide` sur-le-champ : résoudre
