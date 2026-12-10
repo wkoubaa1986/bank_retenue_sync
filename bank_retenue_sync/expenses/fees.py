@@ -59,6 +59,8 @@ class FeeGroup:
     # reference de virement saisie a un dinar pres). Meme traitement que les deltas : un cumul
     # mensuel, pas une ecriture par ligne. Cf. expenses/residus.py.
     total_residus: float = 0.0
+    # Dont les millimes de mois anterieurs, rattrapes une fois (cf. residus.MILLIMES_DEPUIS).
+    total_rattrapage: float = 0.0
 
 
 def _cle_jour(jour) -> str:
@@ -200,6 +202,7 @@ def cumul_mensuel(movements: list, periode: str, rules=None,
         lignes = (residus_calcules if residus_calcules is not None
                   else _residus.residus_du_releve(movements, rules=rules))
         cumul.total_residus = _residus.cumul_mensuel(lignes, periode)
+        cumul.total_rattrapage = _residus.rattrapage(lignes, periode)
         if cumul.total_residus:
             cumul.total = flt(cumul.total + cumul.total_residus, 3)
             if not cumul.jour:
@@ -291,6 +294,8 @@ def build_fee_journal_entry(group: FeeGroup, insert: bool = True):
             detail += " | delta des paiements %s" % group.total_pertes
         if group.total_residus:
             detail += " | ecarts de rapprochement %s" % group.total_residus
+            if group.total_rattrapage:
+                detail += f" (dont millimes des mois precedents {group.total_rattrapage})"
     remark = "%s\n%s\nRéf. banque %s" % (
         group.cle, detail, ", ".join(sorted(set(group.references))[:20]))
     jour = date_ecriture(group.jour)

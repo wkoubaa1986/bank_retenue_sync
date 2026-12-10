@@ -56,6 +56,9 @@ class Residu:
     #   credit — la banque a verse `banque`, la piece a debite `document` : le compte est trop
     #            haut de (document − banque).
     effet: float = 0.0
+    # Le mois dont l'ecriture cumulative porte ce residu : vide = celui du mouvement. Seuls les
+    # millimes des mois anterieurs a MILLIMES_DEPUIS en portent un autre (cf. `_mois_du_cumul`).
+    periode_cumul: str = ""
 
 
 def _jour_du_groupe(jour: str):
@@ -66,14 +69,46 @@ def _jour_du_groupe(jour: str):
         return getdate(jour)
 
 
+#: Jusqu'a novembre 2026, un ecart de 1 a 4 millimes n'etait pas un residu (plancher 0,005) : huit
+#: d'entre eux, d'aout a novembre, laissaient 0,002 de trou au solde Zitouna (signale par
+#: l'utilisateur le 10/12/2026). Depuis MILLIMES_DEPUIS, tout millime compte. Ceux des mois
+#: precedents sont RATTRAPES par le cumul de ce mois-la : rouvrir les ecritures d'octobre et de
+#: novembre (soumises, refaites a chaque passage si leur total bouge) pour quelques millimes
+#: aurait ete pire que le mal.
+PLANCHER_HISTORIQUE = 0.005
+MILLIMES_DEPUIS = "2026-12"
+
+
 def _tolere(ecart: float, montant: float, regle: str | None = None) -> bool:
     """Un residu se comptabilise ; une erreur se corrige. La tolerance separe les deux — sauf
     les frais fixes d'Aramex, toujours un residu (cf. `ecarts.frais_aramex`)."""
-    return 0.005 <= abs(flt(ecart, 3)) <= E.tolerance(montant) or E.frais_aramex(ecart, regle)
+    return 0.0005 <= abs(flt(ecart, 3)) <= E.tolerance(montant) or E.frais_aramex(ecart, regle)
+
+
+def _mois_du_cumul(jour, ecart: float, debut: str) -> str | None:
+    """Le mois dont l'ecriture cumulative porte ce residu ; None si aucune ne le porte (millime
+    d'un mois saisi a la main, avant la prise en charge `debut`)."""
+    from bank_retenue_sync.expenses.fees import periode_de
+
+    if not jour:
+        return None
+    mois = periode_de(jour)
+    if abs(flt(ecart, 3)) >= PLANCHER_HISTORIQUE or mois >= MILLIMES_DEPUIS:
+        return mois
+    if debut and mois < debut:
+        return None
+    return MILLIMES_DEPUIS
+
+
+def porte_par(r: Residu) -> str | None:
+    """Le mois dont le cumul porte ce residu."""
+    from bank_retenue_sync.expenses.fees import periode_de
+
+    return r.periode_cumul or (periode_de(r.date) if r.date else None)
 
 
 def residus_du_releve(movements: list, context=None, rules=None,
-                      classifications: list = None) -> list:
+                      classifications: list = None, debut: str | None = None) -> list:
     """Ecarts residuels des DEBITS rapproches. -> [Residu]
 
     `classifications` / `context` sont injectables : les tests tournent sans base, et un appelant
@@ -85,18 +120,26 @@ def residus_du_releve(movements: list, context=None, rules=None,
         context = context if context is not None else C.build_context(movements)
         classifications = C.classify(movements, context, rules)
 
+    if debut is None:
+        from bank_retenue_sync.expenses.fees import periode_debut_gestion
+        debut = periode_debut_gestion()
+
     out = []
     # 1. les groupes d'echeance : UN residu par groupe (reference, jour), pas par ligne.
     for cle, ap in (context.echeances or {}).items():
         if not ap.get("voucher") or not _tolere(ap.get("ecart"), ap.get("total")):
             continue
         ecart = flt(ap.get("ecart"), 3)
+        jour = _jour_du_groupe(cle[1])
+        mois = _mois_du_cumul(jour, ecart, debut)
+        if not mois:
+            continue
         out.append(Residu(
-            date=_jour_du_groupe(cle[1]),
+            date=jour,
             cle="echeance-%s-%s" % cle, reference=cle[0], libelle="echeance %s" % cle[0],
             banque=flt(ap.get("total"), 3), document=flt(ap.get("montant"), 3),
             ecart=ecart, document_name=ap.get("voucher"), groupe="echeance-%s-%s" % cle,
-            sens="Debit", effet=ecart))
+            sens="Debit", effet=ecart, periode_cumul=mois))
 
     # 2. les lignes hors groupe, DANS LES DEUX SENS.
     # ⚠️ Les credits ont longtemps ete exclus ici, au motif que `pertes.ecarts_du_releve` les
@@ -120,11 +163,14 @@ def residus_du_releve(movements: list, context=None, rules=None,
             continue
         sens = "Debit" if c.debit else "Credit"
         ecart = flt(c.ecart, 3)
+        mois = _mois_du_cumul(c.date, ecart, debut)
+        if not mois:
+            continue
         out.append(Residu(
             date=c.date, cle=c.cle, reference=c.reference, libelle=c.operation,
             banque=montant, document=flt(c.montant_document, 3), ecart=ecart,
             document_name=c.document_name, sens=sens,
-            effet=ecart if sens == "Debit" else round(-ecart, 3)))
+            effet=ecart if sens == "Debit" else round(-ecart, 3), periode_cumul=mois))
     return out
 
 
@@ -150,9 +196,15 @@ def cumul_mensuel(residus: list, periode: str) -> float:
 
     Le signe compte : les residus se compensent (juillet porte +0,500 de recharge Total et
     −1,000 de virement JEGHAM). Les additionner en valeur absolue creerait une charge fictive.
-    On somme `effet` et non `ecart` : sur un credit, les deux sont opposes.
+    On somme `effet` et non `ecart` : sur un credit, les deux sont opposes. Le mois est celui
+    qui PORTE le residu (`porte_par`) : les millimes rattrapes comptent dans MILLIMES_DEPUIS.
     """
+    return flt(sum(flt(r.effet, 3) for r in (residus or []) if porte_par(r) == periode), 3)
+
+
+def rattrapage(residus: list, periode: str) -> float:
+    """La part du cumul de `periode` qui vient de mois anterieurs (millimes rattrapes)."""
     from bank_retenue_sync.expenses.fees import periode_de
 
     return flt(sum(flt(r.effet, 3) for r in (residus or [])
-                   if r.date and periode_de(r.date) == periode), 3)
+                   if porte_par(r) == periode and r.date and periode_de(r.date) != periode), 3)

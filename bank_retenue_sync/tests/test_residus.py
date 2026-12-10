@@ -84,10 +84,53 @@ class TestResidusDuReleve(unittest.TestCase):
                                    classifications=[cls("m1", 703.5, ecart=100.0)])
         self.assertEqual(out, [])
 
-    def test_ecart_infime_ignore(self):
-        out = RS.residus_du_releve([], context=C.LinkContext(),
-                                   classifications=[cls("m1", 703.5, ecart=0.001)])
+    def test_moins_d_un_millime_ignore(self):
+        out = RS.residus_du_releve([], context=C.LinkContext(), debut="2026-07",
+                                   classifications=[cls("m1", 703.5, ecart=0.0004)])
         self.assertEqual(out, [])
+
+
+class TestMillimes(unittest.TestCase):
+    """Huit ecarts de 1 a 4 millimes (aout-novembre 2026), sous l'ancien plancher de 0,005,
+    laissaient 0,002 de trou au solde Zitouna. Depuis decembre tout millime compte ; ceux des mois
+    precedents sont rattrapes par le cumul de decembre, sans rouvrir octobre ni novembre."""
+
+    def _un(self, jour_mois, ecart, debut="2026-07", **kw):
+        c = cls("m1", 575.253, ecart=ecart, **kw)
+        c.date = date(2026, jour_mois[1], jour_mois[0])
+        return RS.residus_du_releve([], context=C.LinkContext(), classifications=[c], debut=debut)
+
+    def test_un_millime_d_avant_decembre_est_porte_par_decembre(self):
+        out = self._un((11, 11), -0.004)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].periode_cumul, "2026-12")
+        self.assertEqual(RS.cumul_mensuel(out, "2026-11"), 0.0)      # novembre n'est pas rouvert
+        self.assertEqual(RS.cumul_mensuel(out, "2026-12"), -0.004)
+        self.assertEqual(RS.rattrapage(out, "2026-12"), -0.004)
+
+    def test_un_millime_de_decembre_ou_apres_reste_dans_son_mois(self):
+        out = self._un((3, 12), 0.003)
+        self.assertEqual(out[0].periode_cumul, "2026-12")
+        self.assertEqual(RS.rattrapage(out, "2026-12"), 0.0)
+
+    def test_un_ecart_ordinaire_reste_dans_son_mois(self):
+        out = self._un((11, 11), 0.5)
+        self.assertEqual(out[0].periode_cumul, "2026-11")
+        self.assertEqual(RS.cumul_mensuel(out, "2026-12"), 0.0)
+
+    def test_un_millime_d_un_mois_saisi_a_la_main_n_est_porte_par_personne(self):
+        self.assertEqual(self._un((20, 6), 0.002), [])
+
+    def test_les_huit_millimes_reels_font_le_rattrapage_de_0_002(self):
+        """Effet au credit de la banque : −0,002, soit ERPNext remonte de 0,002 — le trou."""
+        reels = [((4, 8), -0.002, False), ((5, 8), -0.002, False), ((6, 8), -0.004, True),
+                 ((6, 10), 0.001, False), ((14, 10), 0.004, False), ((27, 10), -0.001, False),
+                 ((6, 11), -0.002, False), ((11, 11), -0.004, False)]
+        out = []
+        for jm, ecart, credit in reels:
+            out += self._un(jm, ecart, credit=credit)
+        self.assertEqual(len(out), 8)
+        self.assertEqual(RS.cumul_mensuel(out, "2026-12"), -0.002)
 
 
 
