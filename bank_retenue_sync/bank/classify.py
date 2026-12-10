@@ -816,7 +816,8 @@ def _absorber_ecart(c: Classification, m: dict, context: LinkContext, ecart: flo
 
     ecart = c.ecart if ecart is None else ecart
     montant = (c.debit or c.credit) if montant is None else montant
-    if not ecart or abs(flt(ecart, 3)) > E.tolerance(montant):
+    if not ecart or (abs(flt(ecart, 3)) > E.tolerance(montant)
+                     and not E.frais_aramex(ecart, getattr(c, "regle", None))):
         return False
     je = _frais_du_mois(m, context)
     if not je:

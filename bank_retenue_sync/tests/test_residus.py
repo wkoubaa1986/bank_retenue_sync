@@ -90,6 +90,46 @@ class TestResidusDuReleve(unittest.TestCase):
         self.assertEqual(out, [])
 
 
+
+def aramex(montant, ecart, regle="vir_aramex"):
+    c = cls("a1", montant, ecart=ecart, credit=True)
+    c.regle = regle
+    return c
+
+
+class TestFraisAramex(unittest.TestCase):
+    """Cas reel du 02/12/2026 : Aramex reverse 473,430 pour 477,000 encaisses — ses frais fixes de
+    3,570 (3 DT + TVA) depassent la tolerance de 0,5 % (2,367). La ligne restait « Identifie » et
+    l'ecart sortait du cumul mensuel : 3,568 de trou au solde Zitouna."""
+
+    def test_le_frais_fixe_d_un_petit_reversement_est_un_residu(self):
+        out = RS.residus_du_releve([], context=C.LinkContext(), classifications=[aramex(473.43, -3.57)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0].ecart, out[0].effet, out[0].sens), (-3.57, 3.57, "Credit"))
+
+    def test_l_ancien_frais_aussi(self):
+        out = RS.residus_du_releve([], context=C.LinkContext(), classifications=[aramex(300.0, -2.38)])
+        self.assertEqual(len(out), 1)
+
+    def test_seul_aramex_en_profite(self):
+        """Le meme manque sur un autre virement reste une erreur a corriger."""
+        out = RS.residus_du_releve([], context=C.LinkContext(),
+                                   classifications=[aramex(473.43, -3.57, regle="vir_client")])
+        self.assertEqual(out, [])
+
+    def test_ni_un_excedent_ni_un_gros_manque(self):
+        for ecart in (3.57, -12.0):
+            out = RS.residus_du_releve([], context=C.LinkContext(), classifications=[aramex(473.43, ecart)])
+            self.assertEqual(out, [], ecart)
+
+    def test_la_ligne_dit_que_son_ecart_est_repris(self):
+        c = aramex(473.43, -3.57)
+        c.statut = C.STATUT_A_VERIFIER
+        ctx = C.LinkContext(cheque_no_index={"Frais bancaire 08-2026": "ACC-JV-562"})
+        self.assertTrue(C._absorber_ecart(c, {"date": date(2026, 8, 4)}, ctx))
+        self.assertEqual(c.statut, C.STATUT_IDENTIFIE)
+        self.assertIn("ACC-JV-562", c.raison)
+
 class TestCumulMensuel(unittest.TestCase):
     def _r(self, jour, ecart, effet, mois=7):
         return RS.Residu(date=date(2026, mois, jour), cle="x", reference="", libelle="",

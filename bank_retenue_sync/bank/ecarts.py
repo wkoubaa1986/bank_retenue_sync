@@ -189,6 +189,20 @@ def tolerance(montant: float) -> float:
     return min(max(1.0, 0.005 * abs(flt(montant, 3))), 10.0)
 
 
+#: Aramex retient ses frais sur chacun de ses reversements : 2 DT + TVA (2,380) jusqu'a mi-octobre
+#: 2026, 3 DT + TVA (3,570) depuis. Montant FIXE : sur un petit reversement il depasse la
+#: tolerance proportionnelle — 473,430 le 02/12/2026, tolerance 2,367. La ligne restait
+#: « Identifie », mais ses 3,570 sortaient du cumul mensuel : ecart muet de 3,568 au solde Zitouna
+#: (signale par l'utilisateur le 10/12/2026). Jusqu'a ce plafond, un MANQUE sur un virement Aramex
+#: est donc toujours un frais, quel que soit le montant reverse.
+FRAIS_ARAMEX_MAX = 5.0
+
+
+def frais_aramex(ecart: float, regle: str | None = None) -> bool:
+    """Le manque d'un reversement Aramex est-il ses frais de virement ? (banque - piece, negatif)"""
+    return regle == "vir_aramex" and -FRAIS_ARAMEX_MAX <= flt(ecart, 3) <= -0.005
+
+
 def _candidats_montant(montant: float, jour, sens: str, autres: list, cle_date: str,
                        fenetre: int = FENETRE_JOURS, marge: float = 0.005) -> list:
     """Elements de `autres` du meme sens et du meme montant (a `marge` pres), a `fenetre` jours.

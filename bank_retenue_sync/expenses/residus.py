@@ -66,9 +66,10 @@ def _jour_du_groupe(jour: str):
         return getdate(jour)
 
 
-def _tolere(ecart: float, montant: float) -> bool:
-    """Un residu se comptabilise ; une erreur se corrige. La tolerance separe les deux."""
-    return 0.005 <= abs(flt(ecart, 3)) <= E.tolerance(montant)
+def _tolere(ecart: float, montant: float, regle: str | None = None) -> bool:
+    """Un residu se comptabilise ; une erreur se corrige. La tolerance separe les deux — sauf
+    les frais fixes d'Aramex, toujours un residu (cf. `ecarts.frais_aramex`)."""
+    return 0.005 <= abs(flt(ecart, 3)) <= E.tolerance(montant) or E.frais_aramex(ecart, regle)
 
 
 def residus_du_releve(movements: list, context=None, rules=None,
@@ -113,7 +114,7 @@ def residus_du_releve(movements: list, context=None, rules=None,
         # exactement les pertes de non paiement que ce module doit reprendre.
         if c.groupe or not (c.document_name or c.document_type) or not montant:
             continue
-        if not _tolere(c.ecart, montant):
+        if not _tolere(c.ecart, montant, getattr(c, "regle", None)):
             continue
         if (c.reference or "").strip().upper() in deja:
             continue
