@@ -457,6 +457,130 @@ def creer_ecriture(cle: str) -> dict:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════
+# L'ECRITURE D'UN MOUVEMENT RECU QUE RIEN N'IDENTIFIE (demande utilisateur 10/12/2026)
+# ═══════════════════════════════════════════════════════════════════════════════════════════
+#
+# Cas reel : les deblocages de provision Zitouna du 09/12 (70 000) et du 10/12 (30 000) restaient
+# « A verifier » — aucune automatisation n'est prevue pour eux, et la seule issue etait de saisir a
+# la main une ecriture citant la reference FT… L'operateur choisit la contrepartie ; l'ecriture
+# Dr banque / Cr contrepartie est creee, validee, et cite la reference : la classification la
+# retrouve par la, comme une saisie manuelle.
+
+#: Les credits qui ont leur propre circuit : une ecriture « a la main » les doublerait ou les
+#: court-circuiterait (encaissement des remises, Aramex, cartes).
+REGLES_CIRCUIT_DEDIE = {
+    "enc_cheque": "une remise de chèques s'encaisse par son bordereau (encaissement)",
+    "enc_cheque_preavise": "une remise de chèques s'encaisse par son bordereau (encaissement)",
+    "enc_effet": "une traite s'encaisse par son encaissement",
+    "vir_aramex": "un virement Aramex se traite par l'encaissement Aramex",
+    "remise_tpe": "une remise carte se traite par les cartes (TPE)",
+}
+STATUTS_SANS_PIECE = (C.STATUT_ORPHELIN, C.STATUT_A_VERIFIER)
+
+
+def _recu_sans_piece(doc) -> None:
+    """Refuse, en le disant, un mouvement qui n'est pas un credit Zitouna sans piece."""
+    if registry.filtre_banque(doc.banque)["banque"] != registry.BANQUE_DEFAUT:
+        frappe.throw(_("Pour l'instant, seule la Zitouna : la BIAT a son propre classement."))
+    if flt(doc.credit, 3) <= 0:
+        frappe.throw(_("Seul un mouvement reçu (crédit) se comptabilise ici."))
+    if doc.ignore_manuel:
+        frappe.throw(_("Ce mouvement est mis à l'écart : réactivez-le d'abord."))
+    if doc.lien_manuel or doc.statut not in STATUTS_SANS_PIECE:
+        frappe.throw(_("Ce mouvement a déjà sa pièce ({0}).").format(doc.document_name or doc.statut))
+    if doc.regle in REGLES_CIRCUIT_DEDIE:
+        frappe.throw(_("Pas d'écriture à la main ici : {0}.").format(REGLES_CIRCUIT_DEDIE[doc.regle]))
+
+
+def contreparties_habituelles(regles: list, compte_banque: str, limite: int = 5) -> list:
+    """Les comptes deja passes en contrepartie des mouvements identifies de ces regles, du plus
+    frequent au moins frequent. -> [{compte, nb}]"""
+    if not regles:
+        return []
+    ecritures = frappe.get_all(DOCTYPE, filters={"regle": ["in", regles], "statut": C.STATUT_IDENTIFIE,
+                                                 "document_type": "Journal Entry"},
+                               pluck="document_name", limit_page_length=0)
+    ecritures = [e for e in ecritures if e]
+    if not ecritures:
+        return []
+    lignes = frappe.db.sql(
+        """select account, count(distinct parent) as nb from `tabJournal Entry Account`
+           where parent in %(je)s and account != %(banque)s group by account order by nb desc, account
+           limit %(limite)s""",
+        {"je": tuple(ecritures), "banque": compte_banque, "limite": int(limite)}, as_dict=True)
+    return [{"compte": l.account, "nb": int(l.nb)} for l in lignes]
+
+
+#: Un deblocage rend ce qu'un blocage avait pris : sa contrepartie est celle du blocage.
+REGLES_SOEURS = {"provision_deblocage": ["provision_blocage"]}
+
+
+@frappe.whitelist()
+def preparer_ecriture_recu(cle: str) -> dict:
+    """Ce que la fenetre « Créer l'écriture » d'un mouvement recu affiche : le mouvement, le compte
+    de la banque et les contreparties habituelles de ce genre de mouvement."""
+    _guard()
+    from bank_retenue_sync.facturation.reglement import compte_de_la_banque
+
+    doc = frappe.get_doc(DOCTYPE, cle)
+    _recu_sans_piece(doc)
+    banque = compte_de_la_banque(doc.banque)
+    regles = ([doc.regle] if doc.regle else []) + REGLES_SOEURS.get(doc.regle or "", [])
+    return {"mouvement": {"cle": doc.name, "date": doc.date, "operation": doc.operation,
+                          "reference": doc.reference, "montant": flt(doc.credit, 3), "statut": doc.statut,
+                          "raison": doc.raison},
+            "compte_banque": banque, "comptes": contreparties_habituelles(regles, banque)}
+
+
+@frappe.whitelist()
+def creer_ecriture_recu(cle: str, compte: str, motif: str = "", party: str | None = None) -> dict:
+    """Ecriture d'un mouvement recu que rien n'identifie : Dr banque / Cr `compte`, validee, citant la
+    reference bancaire (c'est par elle que la classification la retrouve). Reclasse ensuite."""
+    _guard(write=True)
+    frappe.only_for("Accounts Manager")
+    from bank_retenue_sync.encaissement.pending import COMPANY
+    from bank_retenue_sync.expenses import journal as J
+    from bank_retenue_sync.facturation.reglement import compte_de_la_banque
+
+    doc = frappe.get_doc(DOCTYPE, cle)
+    _recu_sans_piece(doc)
+    banque = compte_de_la_banque(doc.banque)
+    acc = frappe.db.get_value("Account", compte, ["is_group", "company", "account_type", "disabled",
+                                                  "root_type"], as_dict=True) if compte else None
+    if not acc or acc.is_group or acc.disabled or acc.company != COMPANY:
+        frappe.throw(_("Choisissez un compte de {0} (pas un groupe).").format(COMPANY))
+    if compte == banque:
+        frappe.throw(_("La contrepartie ne peut pas être le compte de la banque lui-même."))
+    party_type = {"Receivable": "Customer", "Payable": "Supplier"}.get(acc.account_type)
+    if party_type and not (party and frappe.db.exists(party_type, party)):
+        frappe.throw(_("Le compte {0} suit des tiers : choisissez le {1}.").format(
+            compte, _("client") if party_type == "Customer" else _("fournisseur")))
+    motif = " ".join(str(motif or "").split())
+    if len(motif) < 3:
+        frappe.throw(_("Dites en quelques mots ce qu'est ce mouvement."))
+    montant = flt(doc.credit, 3)
+    contrepartie = {"account": compte, "credit": montant}
+    if party_type:
+        contrepartie.update(party_type=party_type, party=party)
+    if acc.root_type in ("Income", "Expense"):
+        contrepartie["cost_center"] = frappe.get_cached_value("Company", COMPANY, "cost_center")
+    remarque = _("Mouvement reçu — Réf. banque {0} du {1} — {2} — {3} — écriture créée depuis "
+                 "l'identification bancaire par {4}.").format(
+        doc.reference, frappe.utils.formatdate(doc.date), " ".join(str(doc.operation or "").split()),
+        motif, frappe.session.user)
+    je = J.build_journal_entry(COMPANY, doc.date, [{"account": banque, "debit": montant}, contrepartie],
+                               remark=remarque, cheque_no=doc.reference, cheque_date=doc.date)
+    je.flags.ignore_permissions = True
+    je.insert()
+    je.submit()
+    frappe.db.commit()
+    C.run(persist=True)
+    row = frappe.db.get_value(DOCTYPE, cle, ["statut", "raison", "document_name"], as_dict=True)
+    return {"ecriture": je.name, "compte": compte, "montant": montant, "statut": row.statut,
+            "raison": row.raison, "document": row.document_name}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════
 # DEUX ARBITRAGES A LA MAIN, DEPUIS LA LIGNE (demande utilisateur 30/10/2026)
 # ═══════════════════════════════════════════════════════════════════════════════════════════
 

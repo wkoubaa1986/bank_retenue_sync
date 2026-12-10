@@ -19,6 +19,8 @@ frappe.pages["identification-bancaire"].on_page_load = function (wrapper) {
 // bank_retenue_sync.api.mouvements.get_data. Le JS ne calcule aucun montant.
 
 const IB_STATUTS = ["Identifie", "Identifie non comptabilise", "Orphelin", "A verifier", "Ignore"];
+// Crédits qui ont leur propre circuit : pas d'écriture « à la main » (miroir de mouvements.REGLES_CIRCUIT_DEDIE).
+const IB_REGLES_CIRCUIT_DEDIE = ["enc_cheque", "enc_cheque_preavise", "enc_effet", "vir_aramex", "remise_tpe"];
 
 const IB_STATUT_LABEL = {
   Identifie: "Identifié",
@@ -244,6 +246,8 @@ class IdentificationBancaire {
     this.$root.on("click", "[data-detacher]", (e) =>
       this._detacher($(e.currentTarget).attr("data-detacher"))
     );
+    this.$root.on("click", "[data-recu]", (e) =>
+      this._ecriture_recu($(e.currentTarget).attr("data-recu")));
     this.$root.on("click", "[data-creer]", (e) =>
       this._creer($(e.currentTarget).attr("data-creer"))
     );
@@ -2038,8 +2042,18 @@ class IdentificationBancaire {
             __("Choisir le fournisseur : écriture Frais de LC + TVA déductible pour toute l'opération ({0} lignes)", [this._taille_groupe(r)])
           )}">🏭 Affecter à un fournisseur (LC)</button>`);
         }
-      } else if (r.statut === "Orphelin" && r.categorie !== "frais_bancaires") {
+      } else if (r.statut === "Orphelin" && r.categorie !== "frais_bancaires" && r.sens !== "Credit") {
+        // Dépense récurrente paramétrée : uniquement des débits (le moteur refuse tout crédit).
         b.push(`<button data-creer="${esc(r.cle)}">Créer l'écriture</button>`);
+      }
+      // Mouvement REÇU que rien n'identifie (10/12/2026 — déblocages de provision restés « À vérifier ») :
+      // l'opérateur choisit la contrepartie, l'écriture Dr banque / Cr compte est créée, validée, et cite la
+      // référence bancaire. Pas pour les crédits qui ont leur circuit (remises, traites, Aramex, cartes).
+      if (r.sens === "Credit" && ["Orphelin", "A verifier"].includes(r.statut)
+          && !IB_REGLES_CIRCUIT_DEDIE.includes(r.regle)) {
+        b.push(`<button data-recu="${esc(r.cle)}" title="${esc(
+          __("Choisir le compte en face : l'écriture banque / compte est créée, validée, et rattachée à ce mouvement")
+        )}">✍️ Créer l'écriture</button>`);
       }
       // Virement client reçu que le libellé ne permet pas d'identifier : l'opérateur désigne la
       // dette qu'il solde, l'encaissement est construit et soumis (30/10/2026).
@@ -2341,6 +2355,83 @@ class IdentificationBancaire {
       rendre_total();
     });
     rendre_total();
+    d.show();
+  }
+
+  /** ✍️ Mouvement reçu que rien n'identifie (10/12/2026) : l'opérateur choisit la contrepartie (les comptes
+      déjà utilisés pour ce genre de mouvement sont proposés) ; le serveur crée et valide l'écriture
+      Dr banque / Cr compte, qui cite la référence bancaire, puis reclasse. */
+  async _ecriture_recu(cle) {
+    const esc = frappe.utils.escape_html;
+    const money = (v) => format_number(flt(v || 0, 3), null, 3);
+    const r = await frappe.call({ method: this._m("preparer_ecriture_recu"), args: { cle }, freeze: true });
+    const x = r.message || {};
+    const mv = x.mouvement || {};
+    const d = new frappe.ui.Dialog({
+      title: __("Créer l'écriture de ce mouvement reçu"),
+      fields: [
+        { fieldtype: "HTML", fieldname: "entete" },
+        { fieldtype: "Link", fieldname: "compte", options: "Account", reqd: 1,
+          label: __("Compte en face (crédité)"),
+          get_query: () => ({ filters: { is_group: 0, disabled: 0, name: ["!=", x.compte_banque] } }),
+          onchange: () => maj() },
+        { fieldtype: "Data", fieldname: "party_type", hidden: 1 },
+        { fieldtype: "Dynamic Link", fieldname: "party", options: "party_type", label: __("Tiers"),
+          depends_on: "eval:doc.party_type" },
+        { fieldtype: "Small Text", fieldname: "motif", reqd: 1, label: __("Ce que c'est"),
+          description: __("Ex. : déblocage de la provision BLOCAVANCE. Écrit dans la remarque de l'écriture.") },
+        { fieldtype: "HTML", fieldname: "apercu" },
+      ],
+      primary_action_label: __("Créer et valider l'écriture"),
+      primary_action: async (v) => {
+        const res = await frappe.call({
+          method: this._m("creer_ecriture_recu"), freeze: true, freeze_message: __("Écriture et reclassement…"),
+          args: { cle, compte: v.compte, motif: v.motif || "", party: v.party || null },
+        });
+        const y = res.message || {};
+        d.hide();
+        frappe.show_alert({
+          message: __("Écriture {0} créée et validée ({1} au crédit de {2}) — mouvement {3}.",
+            [`<a href="/app/journal-entry/${encodeURIComponent(y.ecriture)}" target="_blank">${esc(y.ecriture)}</a>`,
+             money(y.montant), esc(y.compte), IB_STATUT_LABEL[y.statut] || y.statut]),
+          indicator: y.statut === "Identifie" ? "green" : "orange",
+        }, 12);
+        this.load();
+        this._load_solde();
+      },
+    });
+    const maj = async () => {
+      const compte = d.get_value("compte");
+      let type = "";
+      if (compte) {
+        const a = await frappe.db.get_value("Account", compte, "account_type");
+        type = ({ Receivable: "Customer", Payable: "Supplier" })[(a.message || {}).account_type] || "";
+      }
+      if (type !== (d.get_value("party_type") || "")) {
+        await d.set_value("party_type", type);
+        await d.set_value("party", "");
+      }
+      d.fields_dict.apercu.$wrapper.html(compte ? `
+        <table class="ib-rat" style="margin-top:4px"><tbody>
+          <tr><td>${__("Débit")} — ${esc(x.compte_banque || "")}</td><td class="num">${money(mv.montant)}</td></tr>
+          <tr><td>${__("Crédit")} — ${esc(compte)}${type ? ` <span class="text-muted">(${type === "Customer" ? __("client") : __("fournisseur")} à choisir)</span>` : ""}</td>
+              <td class="num">${money(mv.montant)}</td></tr>
+        </tbody></table>
+        <div class="text-muted" style="font-size:12px;margin-top:4px">${__(
+          "Datée du {0}, elle cite la référence {1} : c'est par elle que le mouvement passera « Identifié ».",
+          [esc(frappe.datetime.str_to_user(mv.date)), esc(mv.reference || "")])}</div>` : "");
+    };
+    const proposes = (x.comptes || []).map((c) => `<button class="btn btn-xs btn-default" data-propose="${esc(c.compte)}"
+        style="margin:2px 4px 0 0">${esc(c.compte)} <span class="text-muted">(${c.nb})</span></button>`).join("");
+    d.fields_dict.entete.$wrapper.html(`
+      <div class="ib-rat-mvt"><b>${esc(frappe.datetime.str_to_user(mv.date))}</b> · ${esc(mv.operation || "")}
+        · <span class="text-muted">${esc(mv.reference || "")}</span> · <b>${money(mv.montant)}</b></div>
+      ${mv.raison ? `<div class="text-muted" style="font-size:12px;margin:4px 0">${esc(mv.raison)}</div>` : ""}
+      ${proposes ? `<div style="margin:6px 0 4px;font-size:12.5px">${__("Déjà utilisés pour ce genre de mouvement :")}<br>${proposes}</div>` : ""}`);
+    d.fields_dict.entete.$wrapper.find("[data-propose]").on("click", async (e) => {
+      await d.set_value("compte", $(e.currentTarget).attr("data-propose"));
+      maj();
+    });
     d.show();
   }
 
