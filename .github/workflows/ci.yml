@@ -58,6 +58,7 @@ jobs:
             bank_retenue_sync.tests.test_rapprochement_client
             bank_retenue_sync.tests.test_onglet_banque
             bank_retenue_sync.tests.test_dossier_banques
+            bank_retenue_sync.tests.test_releves_du_dossier
         run: python -m unittest -v $MODULES
 
   lint:

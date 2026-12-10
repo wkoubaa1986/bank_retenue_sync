@@ -922,7 +922,7 @@ class FacturationMensuelle {
       <div class="muted" style="font-size:11.5px;">Caisse espèces, récapitulatif des ventes,
       liste des charges, identification bancaire (une feuille par banque : Zitouna, BIAT), un
       PDF par facture, les justificatifs des charges, un manifeste des pièces embarquées — et
-      le relevé PDF Zitouna si tu le demandes. Chaque constitution crée une
+      les relevés PDF (Zitouna, BIAT) si tu les demandes. Chaque constitution crée une
       archive datée : elle n\u2019écrase pas la précédente.</div>`;
   }
 
@@ -1110,14 +1110,13 @@ class FacturationMensuelle {
           { fieldtype: "Check", fieldname: "avec_pdf", default: 1,
             label: __("Les PDF de toutes les factures du mois (quelques minutes)") },
           { fieldtype: "Check", fieldname: "avec_releve", default: 1,
-            label: __("Le relevé mensuel Zitouna, en PDF") },
+            label: __("Les relevés mensuels en PDF (Zitouna, et BIAT si elle a bougé dans le mois)") },
           { fieldtype: "HTML",
-            options: `<div class="text-muted" style="font-size:12px;">Le relevé est la seule
-              pièce qui sort du bench. Le service le sert aussitôt s'il l'a déjà archivé ; sinon
-              il pilote le portail de la banque, ce qui prend quelques minutes. En cas d'échec,
-              le dossier est constitué sans lui. La BIAT n'a pas encore de relevé PDF : ses
-              mouvements partent dans le classeur « Identification Bancaire », feuille
-              « Banque BIAT ».</div>` },
+            options: `<div class="text-muted" style="font-size:12px;">Les relevés sont les seules
+              pièces qui sortent du bench. Le service sert aussitôt un relevé déjà archivé ; sinon
+              il pilote le portail de la banque, ce qui prend quelques minutes. Si une banque
+              échoue, le dossier part avec l'autre et l'échec est dit. Le relevé BIAT n'est pas
+              demandé tant que le robot attend une validation par SMS.</div>` },
         ],
         primary_action_label: __("Constituer"),
         // ⚠️ RÉPONDRE AVANT DE FERMER. `d.hide()` déclenche `onhide` sur-le-champ : résoudre

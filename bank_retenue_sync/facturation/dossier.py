@@ -478,20 +478,36 @@ def _justificatifs_du_mois(donnees_charges: dict, retardataires: list | None = N
     return out
 
 
-def _releve_bancaire(mois: str) -> list:
-    """Le releve MENSUEL de la banque, en PDF, via le service TEJ.
+def _releves_bancaires(mois: str) -> tuple[list, list]:
+    """Les releves MENSUELS des banques, en PDF, via le service TEJ. -> (pieces, erreurs).
 
-    ⚠️ C'EST LA SEULE PIECE QUI SORT DU BENCH. Tout le reste du dossier se lit en base ; celle-ci
-    peut demander au service de piloter le portail de la banque, ce qui prend plusieurs minutes
-    et peut echouer pour des raisons qui ne nous regardent pas. L'echec est donc rendu, jamais
-    fatal : un dossier sans releve reste un dossier, un dossier interrompu n'est rien.
+    ⚠️ CE SONT LES SEULES PIECES QUI SORTENT DU BENCH. Tout le reste du dossier se lit en base ;
+    celles-ci peuvent demander au service de piloter le portail de la banque, ce qui prend
+    plusieurs minutes et peut echouer pour des raisons qui ne nous regardent pas. L'echec est donc
+    rendu, jamais fatal : un dossier sans releve reste un dossier, un dossier interrompu n'est rien.
 
-    ⚠️ ZITOUNA SEULEMENT (09/12/2026). Le robot BIAT lit les mouvements, pas encore le releve
-    PDF : la BIAT part dans le classeur (sa feuille), pas en PDF.
+    ⚠️ UNE BANQUE QUI ECHOUE N'EMPECHE PAS L'AUTRE (10/12/2026). La Zitouna toujours ; la BIAT des
+    qu'elle a un mouvement dans le mois (la meme regle que sa feuille du classeur).
     """
-    from bank_retenue_sync.bank import movements
+    from bank_retenue_sync.bank import biat, movements
 
-    return [("Relevé bancaire/releve_%s.pdf" % mois, movements.releve_pdf(mois))]
+    pieces, erreurs = [], []
+    try:
+        pieces.append(("Relevé bancaire/releve_%s.pdf" % mois, movements.releve_pdf(mois)))
+    except Exception as e:
+        erreurs.append("relevé bancaire Zitouna : %s" % str(e)[:160])
+    if _banque_active(mois, "BIAT"):
+        try:
+            pieces.append(("Relevé bancaire/releve_BIAT_%s.pdf" % mois, biat.releve_mensuel_pdf(mois)))
+        except Exception as e:
+            erreurs.append("relevé bancaire BIAT : %s" % str(e)[:200])
+    return pieces, erreurs
+
+
+def _banque_active(mois: str, banque: str) -> bool:
+    """La banque a-t-elle au moins un mouvement dans le mois ?"""
+    debut, fin = periode.bornes(mois)
+    return bool(frappe.db.exists(registry.DOCTYPE, {"banque": banque, "date": ["between", [debut, fin]]}))
 
 
 def _format_disponible() -> str | None:
@@ -581,12 +597,11 @@ def _constituer(mois: str, avec_pdf: bool, avec_releve: bool) -> dict:
             archive.writestr("%s/Dépenses/%s" % (racine, chemin), octets)
 
         if avec_releve:
-            _poser_etat(mois, etape="relevé bancaire (portail)", avancement=30)
-            try:
-                for chemin, octets in _releve_bancaire(mois):
-                    archive.writestr("%s/%s" % (racine, chemin), octets)
-            except Exception as e:
-                erreurs.append("relevé bancaire : %s" % str(e)[:160])
+            _poser_etat(mois, etape="relevés bancaires (portails)", avancement=30)
+            pieces, echecs = _releves_bancaires(mois)
+            for chemin, octets in pieces:
+                archive.writestr("%s/%s" % (racine, chemin), octets)
+            erreurs += echecs
 
         if avec_pdf:
             format_impression, entete = _format_disponible(), _entete_disponible()

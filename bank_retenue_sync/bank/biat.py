@@ -1476,6 +1476,41 @@ def archiver_solde(lu: dict) -> dict:
     return {"statut": "archive", "name": doc.name, "solde_banque": doc.solde_banque}
 
 
+def releve_mensuel_pdf(periode: str, timeout: int = 1800) -> bytes:
+    """Le releve MENSUEL BIAT, en PDF (`periode` : 'YYYY-MM'), via le service (10/12/2026, pour le dossier du
+    comptable). Meme chemin que celui de la Zitouna (`movements.releve_pdf`) : un mois deja archive par le
+    service est servi aussitot, sinon le robot passe par l'ecran « Download documents » de MyBIAT.
+
+    ⚠️ PAS DE CONNEXION QUAND LE ROBOT EST SUSPENDU. Une connexion de plus, c'est un SMS de plus (ou un refus
+    de plus sur un compte verrouille) : le releve leve alors l'erreur de suspension, sans appeler le service.
+    ⚠️ ET UN SMS REDEMANDE PENDANT LE RELEVE SUSPEND LE ROBOT, comme pendant un passage. Tout autre echec (un
+    ecran pas encore reconnu) ne touche pas a l'etat du releve des mouvements."""
+    import requests
+
+    from bank_retenue_sync.bank import movements as mv
+
+    etat = dernier_releve()
+    if suspendu_d_apres(etat):
+        raise RuntimeError(message_suspension(etat))
+    periode = (periode or "").strip()
+    r = requests.get(mv._base_url() + "/biat/releves", headers=mv._headers(), timeout=60)
+    r.raise_for_status()
+    if periode not in {x.get("periode") for x in (r.json() or [])}:
+        try:
+            mv.wait_job(mv.start_job("/jobs/biat/releve/pdf",
+                                     {"periode": periode, "idempotency_key": "biat-releve-%s" % periode}),
+                        timeout=timeout)
+        except Exception as e:
+            if motif_suspension(e):
+                _noter_releve(False, str(e)[:300])
+            raise
+    r = requests.get(mv._base_url() + "/biat/releves/%s/pdf" % periode, headers=mv._headers(), timeout=180)
+    r.raise_for_status()
+    if not r.content.startswith(b"%PDF"):
+        raise ValueError("le service n'a pas rendu un PDF pour le relevé BIAT %s" % periode)
+    return r.content
+
+
 def capturer_solde(timeout: int = 300) -> dict:
     """Demande au robot de lire le solde du compte sur le portail, et l'archive. Leve si le service ne
     repond pas (robot pas encore deploye, portail qui redemande un code SMS)."""
