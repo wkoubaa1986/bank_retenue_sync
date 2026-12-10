@@ -126,15 +126,19 @@ class TestLaPage(unittest.TestCase):
 
 class TestLEcriture(unittest.TestCase):
     def test_elle_cite_la_reference_est_validee_et_reclasse(self):
-        src = inspect.getsource(M.creer_ecriture_sans_piece)
-        self.assertIn("cheque_no=doc.reference", src)
-        self.assertIn("Réf. banque {1}", src)
-        self.assertIn("je.submit()", src)
-        self.assertIn("C.run(persist=True)", src)
-        self.assertIn('frappe.only_for("Accounts Manager")', src)
+        coeur = inspect.getsource(M.ecrire_sans_piece)
+        self.assertIn("cheque_no=doc.reference", coeur)
+        self.assertIn("Réf. banque {1}", coeur)
+        self.assertIn("je.submit()", coeur)
+        self.assertIn("_sans_piece(doc)", coeur)
+        # Le coeur ne commite pas : le bouton (ou le patch) porte la transaction et le reclassement.
+        self.assertNotIn("db.commit", coeur)
+        bouton = inspect.getsource(M.creer_ecriture_sans_piece)
+        self.assertIn("C.run(persist=True)", bouton)
+        self.assertIn('frappe.only_for("Accounts Manager")', bouton)
 
     def test_le_sens_de_l_ecriture_suit_celui_du_mouvement(self):
-        src = inspect.getsource(M.creer_ecriture_sans_piece)
+        src = inspect.getsource(M.ecrire_sans_piece)
         self.assertIn('{"account": compte, ("credit" if recu else "debit"): montant}', src)
         self.assertIn('{"account": banque, ("debit" if recu else "credit"): montant}', src)
 

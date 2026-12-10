@@ -585,13 +585,13 @@ def preparer_ecriture_sans_piece(cle: str) -> dict:
             "depenses": _depenses_recurrentes(doc), "conseil": CONSEILS.get(doc.regle or "", "")}
 
 
-@frappe.whitelist()
-def creer_ecriture_sans_piece(cle: str, compte: str, motif: str = "", party: str | None = None) -> dict:
-    """Ecriture d'un mouvement que rien n'identifie, validee, citant la reference bancaire (c'est
-    par elle que la classification la retrouve). Recu : Dr banque / Cr `compte` ; paye :
-    Dr `compte` / Cr banque. Reclasse ensuite."""
-    _guard(write=True)
-    frappe.only_for("Accounts Manager")
+def ecrire_sans_piece(cle: str, compte: str, motif: str = "", party: str | None = None,
+                      origine: str | None = None):
+    """Le coeur de « ✍️ Créer l'écriture » : l'ecriture d'un mouvement que rien n'identifie, validee,
+    citant la reference bancaire (c'est par elle que la classification la retrouve). Recu :
+    Dr banque / Cr `compte` ; paye : Dr `compte` / Cr banque. Ni controle de role, ni commit, ni
+    reclassement : l'appelant les porte — le bouton, ou un patch qui rejoue une saisie du dev
+    (`origine` remplace alors « par <utilisateur> » dans la remarque). -> Journal Entry soumise."""
     from bank_retenue_sync.encaissement.pending import COMPANY
     from bank_retenue_sync.expenses import journal as J
     from bank_retenue_sync.facturation.reglement import compte_de_la_banque
@@ -621,20 +621,31 @@ def creer_ecriture_sans_piece(cle: str, compte: str, motif: str = "", party: str
         contrepartie["cost_center"] = frappe.get_cached_value("Company", COMPANY, "cost_center")
     ligne_banque = {"account": banque, ("debit" if recu else "credit"): montant}
     remarque = _("{0} — Réf. banque {1} du {2} — {3} — {4} — écriture créée depuis "
-                 "l'identification bancaire par {5}.").format(
+                 "l'identification bancaire {5}.").format(
         _("Mouvement reçu") if recu else _("Mouvement payé"),
         doc.reference, frappe.utils.formatdate(doc.date), " ".join(str(doc.operation or "").split()),
-        motif, frappe.session.user)
+        motif, f"({origine})" if origine else _("par {0}").format(frappe.session.user))
     lignes = [ligne_banque, contrepartie] if recu else [contrepartie, ligne_banque]
     je = J.build_journal_entry(COMPANY, doc.date, lignes, remark=remarque,
                                cheque_no=doc.reference, cheque_date=doc.date)
     je.flags.ignore_permissions = True
     je.insert()
     je.submit()
+    return je
+
+
+@frappe.whitelist()
+def creer_ecriture_sans_piece(cle: str, compte: str, motif: str = "", party: str | None = None) -> dict:
+    """« ✍️ Créer l'écriture » : `ecrire_sans_piece`, puis reclassement — le mouvement passe
+    « Identifié » sur l'ecriture qui cite sa reference."""
+    _guard(write=True)
+    frappe.only_for("Accounts Manager")
+    je = ecrire_sans_piece(cle, compte, motif, party)
     frappe.db.commit()
     C.run(persist=True)
-    row = frappe.db.get_value(DOCTYPE, cle, ["statut", "raison", "document_name"], as_dict=True)
-    return {"ecriture": je.name, "compte": compte, "montant": montant, "sens": "Credit" if recu else "Debit",
+    row = frappe.db.get_value(DOCTYPE, cle, ["statut", "raison", "document_name", "credit"], as_dict=True)
+    return {"ecriture": je.name, "compte": compte, "montant": flt(je.total_debit, 3),
+            "sens": "Credit" if flt(row.credit, 3) > 0 else "Debit",
             "statut": row.statut, "raison": row.raison, "document": row.document_name}
 
 

@@ -43,3 +43,5 @@ bank_retenue_sync.patches.relance_bordereaux_role
 bank_retenue_sync.patches.alerte_remises_role
 # Facture JEGHAM FA-2026-0166 : ligne de retenue saisie en « Ajouter » retiree, ecritures refaites (30/11/2026).
 bank_retenue_sync.patches.retenue_ajoutee_facture_jegham
+# Identification bancaire : les ecritures passees sur le dev le 10/12/2026 (deblocages BLOCAVANCE, acompte Jaeco), puis cumul des frais de decembre (frais Aramex, millimes).
+bank_retenue_sync.patches.identification_dev_2026_12_10
