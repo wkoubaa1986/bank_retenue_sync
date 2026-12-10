@@ -147,11 +147,9 @@ def consolider(historique: list) -> list:
     meme jour se cumulent ; la dette bilan d'un mois (`dette_bilan`), elle, garde sa propre ligne
     meme si elle tombe le jour d'une echeance d'achats.
 
-    ⚠️ LE REPORT NE S'IMPUTE PAS ICI, MAIS DANS `reporter`, APRES LES REGLEMENTS. Le deduire
-    ici, avant les reglements, l'inscrivait sur l'echeance la plus ancienne meme payee : le
-    report d'octobre 2026 (425,070 dus par Aqua World) aurait « réduit » l'echeance du 31/07,
-    reglee depuis aout, et le rapport suivant aurait reecrit au partenaire un montant qu'il a deja
-    paye. Le reste du par echeance etait le meme ; c'est ce qu'on affiche qui mentait.
+    ⚠️ LE REPORT NE S'IMPUTE PAS ICI, MAIS DANS `deduire_reports` : sur l'echeance de fin de son
+    mois et les suivantes, jamais sur une plus ancienne (le report d'octobre 2026 aurait « réduit »
+    l'echeance du 31/07, reglee depuis aout).
     """
     from collections import defaultdict
 
@@ -213,27 +211,79 @@ def consolider(historique: list) -> list:
     return out
 
 
-def reporter(lignes: list, historique: list) -> tuple[list, float]:
-    """Impute le report de chaque mois sur les echeances ENCORE OUVERTES. Fonction pure.
+def deduire_reports(lignes: list, historique: list) -> tuple[list, list]:
+    """Deduit le report de chaque mois de l'echeance de FIN DE CE MOIS, puis des suivantes.
+    Fonction pure. Rend (lignes, [{"mois", "montant"}] non deduits). A appeler AVANT `imputer`,
+    et passer le reste a `solder_reports`, APRES.
 
-    Rend (lignes, report non impute). `lignes` sort d'`imputer` : les reglements y sont deja.
+    Le report est ce que l'ajustement d'un mois n'a pas pu absorber faute d'echeances a lui — un
+    mois sans commande, comme octobre 2026 (425,070 dus par Aqua World). Il fait ce qu'aurait fait
+    l'absorption : il diminue l'echeance de fin de ce mois (au 31/10, faite des M+1 / M+2 des mois
+    precedents), et ce qui depasse passe a l'echeance suivante. Les reglements s'imputent ensuite,
+    de la plus ancienne a la plus recente, sur ces montants diminues.
 
-    ⚠️ LA PLUS ANCIENNE ECHEANCE OUVERTE, PAS LA PLUS ANCIENNE TOUT COURT. Le report est ce que
-    l'ajustement d'un mois n'a pas pu absorber faute d'echeances — un mois sans commande, comme
-    octobre 2026. C'est la dette la plus vieille qui s'eteint la premiere ; une echeance deja
-    payee n'en est plus une. Il reduit le DU de l'echeance qu'il touche, comme l'absorption
-    reduit celui de l'echeancier du mois, et le detail le dit.
+    ⚠️ 10/12/2026, SA DEMANDE : « pourquoi tu n'as pas juste diminué son échéance ». Avant, le report
+    s'imputait APRES les reglements, sur la plus ancienne echeance encore ouverte : le 31/10 etait deja
+    eteint par les versements, le report tombait sur le 30/11 et le versement de 3 415,000 du 07/12 se
+    lisait coupe en deux (423,036 sur le 31/10 + 2 991,964 sur le 30/11). Economiq, lui, avait compte
+    comme ici : 3 719,000 le 09/11 pour le 31/10 diminue (3 718,079 − 1,113 deja paye, 2,034 de trop),
+    3 415,000 le 07/12 pour le 30/11 (3 417,318 − 2,034). Le reste du est le meme ; la lecture, non.
 
-    ⚠️ CE QUI DEPASSE TOUTES LES ECHEANCES OUVERTES N'EST PAS PERDU. Il revient a l'appelant,
-    qui l'ajoute a l'excedent : c'est une avance du partenaire, pas une somme qui disparait.
+    ⚠️ JAMAIS SUR UNE ECHEANCE ANTERIEURE AU MOIS. La toute premiere version deduisait le report de
+    la plus ancienne echeance, meme reglee depuis longtemps : octobre aurait « réduit » le 31/07.
+
+    ⚠️ CE QUI DEPASSE TOUTES LES ECHEANCES N'EST PAS PERDU. Il revient a l'appelant (`solder_reports`).
     """
     out = [dict(l) for l in sorted(lignes or [], key=_ordre)]
-    non_impute = 0.0
+    non_deduits = []
     for mois in sorted(historique or [], key=lambda m: m.get("mois") or ""):
         report = _arr(mois.get("report"))
-        if report <= 0:
-            continue
         cle = mois.get("mois") or ""
+        if report <= 0 or len(cle) < 7:
+            continue
+        fin = _dernier_jour(int(cle[:4]), int(cle[5:7]))
+        for l in out:
+            if report <= 0.0005:
+                break
+            montant = _arr(l.get("montant"))
+            if (l.get("date") or "") < fin or montant <= 0.001:
+                continue
+            pris = min(montant, report)
+            l["montant"] = _arr(montant - pris)
+            if l.get("reste") is not None:
+                l["reste"] = _arr(max(0.0, _arr(l.get("reste")) - pris)) or None
+            l["report"] = _arr(_arr(l.get("report")) + pris)
+            l["reports"] = list(l.get("reports") or []) + [{"mois": cle, "montant": _arr(pris)}]
+            l["detail"] = _detail_report(l, cle, pris, report)
+            report = _arr(report - pris)
+        if report > 0.0005:
+            non_deduits.append({"mois": cle, "montant": report})
+    # Une echeance entierement eteinte par un report, sans rien de paye, n'existe plus au
+    # consolide — comme une echeance absorbee (cf. `consolider`).
+    out = [l for l in out if _arr(l.get("montant")) > 0.001 or _arr(l.get("paye")) > 0.001]
+    return out, non_deduits
+
+
+def _detail_report(ligne, cle, pris, report) -> str:
+    return "  |  ".join(x for x in (ligne.get("detail"), "↓ Ajust. %s (mois sans échéance) : −%.3f%s" % (
+        cle, pris, "" if pris >= report - 0.0005 else " (partiel)")) if x)
+
+
+def solder_reports(lignes: list, non_deduits: list) -> tuple[list, float]:
+    """Ce que `deduire_reports` n'a pu deduire faute d'echeance a la fin du mois ou apres : sur les
+    echeances ENCORE OUVERTES, de la plus ancienne a la plus recente. Fonction pure. A appeler
+    APRES `imputer`. Rend (lignes, excedent).
+
+    ⚠️ CAS RARE, MAIS SANS CE FILET L'ECRAN SE CONTREDIT. Un mois sans commande apres deux autres
+    mois sans commande n'a aucune echeance a diminuer ; si une echeance plus ancienne reste
+    impayee, afficher a la fois « reste dû » et « avance » serait faux : Aqua World doit le report,
+    le partenaire doit l'echeance, les deux se compensent. Une echeance deja reglee n'est jamais
+    touchee. Ce qui depasse encore est une avance du partenaire (l'excedent).
+    """
+    out = [dict(l) for l in sorted(lignes or [], key=_ordre)]
+    excedent = 0.0
+    for nd in non_deduits or []:
+        report, cle = _arr(nd.get("montant")), nd.get("mois") or ""
         for l in out:
             if report <= 0.0005:
                 break
@@ -246,30 +296,29 @@ def reporter(lignes: list, historique: list) -> tuple[list, float]:
             l["reste"] = reste or None
             l["report"] = _arr(_arr(l.get("report")) + pris)
             l["reports"] = list(l.get("reports") or []) + [{"mois": cle, "montant": _arr(pris)}]
-            l["detail"] = "  |  ".join(x for x in (l.get("detail"), "↓ Report %s : −%.3f%s" % (
-                cle, pris, "" if pris >= report - 0.0005 else " (partiel)")) if x)
+            l["detail"] = _detail_report(l, cle, pris, report)
             paye = _arr(l.get("paye"))
             l["statut"] = (("payé" if paye > 0.001 else "absorbé") if reste <= 0.001
                            else ("partiel" if paye > 0.001 else "non_payé"))
             report = _arr(report - pris)
-        non_impute = _arr(non_impute + max(0.0, report))
-    # Une echeance entierement eteinte par un report, sans rien de paye, n'existe plus au
-    # consolide — comme une echeance absorbee (cf. `consolider`).
+        excedent = _arr(excedent + max(0.0, report))
     out = [l for l in out if _arr(l.get("montant")) > 0.001 or _arr(l.get("paye")) > 0.001]
-    return out, non_impute
+    return out, excedent
 
 
 def etat(historique: list, versements: list, en_attente: dict | None = None) -> dict:
-    """Le consolide et ses totaux. Fonction pure — `consolider`, `imputer`, puis `reporter`.
+    """Le consolide et ses totaux. Fonction pure — `consolider`, `deduire_reports`, `imputer`, puis
+    `solder_reports` (le reste d'un report qui n'a trouve aucune echeance a sa date ou apres).
 
     `en_attente` : {payment_entry: {"montant", ...}} — l'argent recu pour des commandes de mois
     pas encore enregistres (`economiq.en_attente`). Mis de cote, il n'eteint aucune echeance.
     """
     a_imputer, deja_deduits = hors_base(historique, versements)
     a_imputer, attente = mettre_de_cote(a_imputer, en_attente)
-    lignes, excedent = imputer(consolider(historique), a_imputer)
-    lignes, non_impute = reporter(lignes, historique)
-    excedent = _arr(excedent + non_impute)
+    lignes, non_deduits = deduire_reports(consolider(historique), historique)
+    lignes, excedent = imputer(lignes, a_imputer)
+    lignes, surplus = solder_reports(lignes, non_deduits)
+    excedent = _arr(excedent + surplus)
     return {"lignes": lignes, "excedent": excedent,
             "versements_a_imputer": a_imputer, "reglements_deja_deduits": deja_deduits,
             "reglements_en_attente": attente,

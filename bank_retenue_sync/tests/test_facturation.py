@@ -348,17 +348,17 @@ class TestConsolideEconomiq(unittest.TestCase):
         self.assertEqual(r["reste"], 50.0)
 
     def test_consolider_ne_deduit_plus_le_report(self):
-        """Le report s'impute APRES les reglements (`reporter`), plus ici."""
+        """Le report se deduit dans `deduire_reports`, plus ici."""
         from bank_retenue_sync.partenaire.echeancier import consolider
         r = consolider([self._mois("2026-05", [self._e("2026-07-31", 100.0)]),
                         self._mois("2026-06", [], report=40.0)])
         self.assertEqual([(l["date"], l["montant"]) for l in r], [("2026-07-31", 100.0)])
 
-    def test_le_report_saute_une_echeance_deja_payee(self):
-        """Octobre 2026 : le report reduit l'echeance OUVERTE (31/10), pas celle du 31/07 payee.
+    def test_le_report_diminue_l_echeance_de_fin_de_son_mois(self):
+        """Octobre 2026 : le report diminue l'echeance du 31/10, pas celle du 31/07 deja payee.
 
-        Le reste du est le meme ; mais reecrire au partenaire le montant d'une echeance qu'il a
-        deja reglee ferait mentir le rapport suivant.
+        Sa regle (10/12/2026) : un mois sans commande diminue l'echeance de ce mois ; reecrire au
+        partenaire le montant d'une echeance qu'il a deja reglee ferait mentir le rapport suivant.
         """
         from bank_retenue_sync.partenaire.echeancier import etat
         r = etat([self._mois("2026-07", [self._e("2026-07-31", 100.0),
@@ -368,12 +368,14 @@ class TestConsolideEconomiq(unittest.TestCase):
         juillet, octobre = r["lignes"]
         self.assertEqual((juillet["montant"], juillet["paye"], juillet["statut"]),
                          (100.0, 100.0, "payé"))
-        self.assertNotIn("Report", juillet["detail"])
+        self.assertNotIn("Ajust. 2026-10", juillet["detail"])
         self.assertEqual((octobre["montant"], octobre["reste"]), (70.0, 70.0))
-        self.assertIn("↓ Report 2026-10 : −30.000", octobre["detail"])
+        self.assertIn("↓ Ajust. 2026-10 (mois sans échéance) : −30.000", octobre["detail"])
         self.assertEqual(r["reste"], 70.0)
 
-    def test_un_report_au_dela_des_echeances_ouvertes_va_en_excedent(self):
+    def test_un_report_sans_echeance_a_sa_date_solde_l_ancienne_ouverte_puis_l_excedent(self):
+        """Aucune echeance au 31/10 ni apres : le report compense le 31/07 impaye (filet de
+        `solder_reports`) ; ce qui depasse est une avance."""
         from bank_retenue_sync.partenaire.echeancier import etat
         r = etat([self._mois("2026-07", [self._e("2026-07-31", 100.0)]),
                   self._mois("2026-10", [], report=150.0)], [])
@@ -381,6 +383,7 @@ class TestConsolideEconomiq(unittest.TestCase):
         self.assertEqual(r["excedent"], 50.0)      # le surplus n'est pas perdu
 
     def test_une_echeance_eteinte_par_paiement_et_report_est_payee(self):
+        """Aout sans commande ni echeance au 31/08 : le reste du 31/07 s'eteint par le report."""
         from bank_retenue_sync.partenaire.echeancier import etat
         r = etat([self._mois("2026-07", [self._e("2026-07-31", 100.0)]),
                   self._mois("2026-08", [], report=60.0)],
@@ -388,6 +391,15 @@ class TestConsolideEconomiq(unittest.TestCase):
         (l,) = r["lignes"]
         self.assertEqual((l["montant"], l["paye"], l["reste"], l["statut"]),
                          (40.0, 40.0, None, "payé"))
+
+    def test_le_filet_ne_touche_pas_une_echeance_deja_payee(self):
+        from bank_retenue_sync.partenaire.echeancier import etat
+        r = etat([self._mois("2026-07", [self._e("2026-07-31", 100.0)]),
+                  self._mois("2026-10", [], report=30.0)],
+                 [{"payment_entry": "PE-1", "date": "2026-08-02", "montant": 100.0}])
+        (juillet,) = r["lignes"]
+        self.assertEqual((juillet["montant"], juillet["paye"], juillet["statut"]), (100.0, 100.0, "payé"))
+        self.assertEqual(r["excedent"], 30.0)
 
     def test_changements_d_une_projection(self):
         from bank_retenue_sync.partenaire.echeancier import changements
