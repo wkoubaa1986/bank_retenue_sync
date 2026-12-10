@@ -19,8 +19,17 @@ frappe.pages["identification-bancaire"].on_page_load = function (wrapper) {
 // bank_retenue_sync.api.mouvements.get_data. Le JS ne calcule aucun montant.
 
 const IB_STATUTS = ["Identifie", "Identifie non comptabilise", "Orphelin", "A verifier", "Ignore"];
-// Crédits qui ont leur propre circuit : pas d'écriture « à la main » (miroir de mouvements.REGLES_CIRCUIT_DEDIE).
-const IB_REGLES_CIRCUIT_DEDIE = ["enc_cheque", "enc_cheque_preavise", "enc_effet", "vir_aramex", "remise_tpe"];
+// Mouvements qui ont leur propre circuit : pas d'écriture « à la main » (miroirs de
+// mouvements.REGLES_CIRCUIT_DEDIE et mouvements.CATEGORIES_CIRCUIT_DEDIE).
+const IB_REGLES_CIRCUIT_DEDIE = ["enc_cheque", "enc_cheque_preavise", "enc_effet", "vir_aramex", "remise_tpe",
+  "cheque_repris"];
+const IB_CATEGORIES_CIRCUIT_DEDIE = ["frais_bancaires", "frais_lc"];
+
+/** Mouvement sans pièce et sans circuit à lui : « ✍️ Créer l'écriture » (miroir de mouvements._sans_piece). */
+function ib_sans_piece(r) {
+  return ["Orphelin", "A verifier"].includes(r.statut) && !r.document_name && !r.lien_manuel && !r.ignore_manuel
+    && !IB_REGLES_CIRCUIT_DEDIE.includes(r.regle) && !IB_CATEGORIES_CIRCUIT_DEDIE.includes(r.categorie);
+}
 
 const IB_STATUT_LABEL = {
   Identifie: "Identifié",
@@ -246,11 +255,8 @@ class IdentificationBancaire {
     this.$root.on("click", "[data-detacher]", (e) =>
       this._detacher($(e.currentTarget).attr("data-detacher"))
     );
-    this.$root.on("click", "[data-recu]", (e) =>
-      this._ecriture_recu($(e.currentTarget).attr("data-recu")));
-    this.$root.on("click", "[data-creer]", (e) =>
-      this._creer($(e.currentTarget).attr("data-creer"))
-    );
+    this.$root.on("click", "[data-sans-piece]", (e) =>
+      this._ecriture_sans_piece($(e.currentTarget).attr("data-sans-piece")));
     this.$root.on("click", '[data-action="historique-solde"]', () => this._historique_solde());
     this.$root.on("click", '[data-action="decomposer-biat"]', () => this._decomposer_biat());
     this.$root.on("click", '[data-action="activer-biat"]', () => this._activer_biat());
@@ -2042,16 +2048,15 @@ class IdentificationBancaire {
             __("Choisir le fournisseur : écriture Frais de LC + TVA déductible pour toute l'opération ({0} lignes)", [this._taille_groupe(r)])
           )}">🏭 Affecter à un fournisseur (LC)</button>`);
         }
-      } else if (r.statut === "Orphelin" && r.categorie !== "frais_bancaires" && r.sens !== "Credit") {
-        // Dépense récurrente paramétrée : uniquement des débits (le moteur refuse tout crédit).
-        b.push(`<button data-creer="${esc(r.cle)}">Créer l'écriture</button>`);
       }
-      // Mouvement REÇU que rien n'identifie (10/12/2026 — déblocages de provision restés « À vérifier ») :
-      // l'opérateur choisit la contrepartie, l'écriture Dr banque / Cr compte est créée, validée, et cite la
-      // référence bancaire. Pas pour les crédits qui ont leur circuit (remises, traites, Aramex, cartes).
-      if (r.sens === "Credit" && ["Orphelin", "A verifier"].includes(r.statut)
-          && !IB_REGLES_CIRCUIT_DEDIE.includes(r.regle)) {
-        b.push(`<button data-recu="${esc(r.cle)}" title="${esc(
+      // Mouvement que rien n'identifie (10/12/2026), reçu (déblocages de provision) ou payé (acompte sur
+      // financement) : l'opérateur choisit la contrepartie, l'écriture banque / compte est créée, validée, et
+      // cite la référence bancaire. Il remplace l'ancien bouton des dépenses récurrentes, qui en créait le
+      // brouillon sans rien montrer (un virement fournisseur de 1 700 y devenait un salaire de 1 700) : la
+      // fenêtre montre la dépense qui revendique le débit et garde son brouillon à un clic. Une ligne d'une
+      // échéance à plusieurs lignes (principal, profit, TVA…) n'a pas le bouton : l'écriture porte le groupe.
+      if (ib_sans_piece(r) && !(String(r.groupe || "").startsWith("echeance-") && this._taille_groupe(r) > 1)) {
+        b.push(`<button data-sans-piece="${esc(r.cle)}" title="${esc(
           __("Choisir le compte en face : l'écriture banque / compte est créée, validée, et rattachée à ce mouvement")
         )}">✍️ Créer l'écriture</button>`);
       }
@@ -2358,40 +2363,44 @@ class IdentificationBancaire {
     d.show();
   }
 
-  /** ✍️ Mouvement reçu que rien n'identifie (10/12/2026) : l'opérateur choisit la contrepartie (les comptes
-      déjà utilisés pour ce genre de mouvement sont proposés) ; le serveur crée et valide l'écriture
-      Dr banque / Cr compte, qui cite la référence bancaire, puis reclasse. */
-  async _ecriture_recu(cle) {
+  /** ✍️ Mouvement que rien n'identifie (10/12/2026), reçu ou payé : l'opérateur choisit la contrepartie (les
+      comptes déjà utilisés pour ce genre de mouvement sont proposés) ; le serveur crée et valide l'écriture
+      — reçu : Dr banque / Cr compte ; payé : Dr compte / Cr banque —, qui cite la référence bancaire, puis
+      reclasse. Un débit qu'une dépense récurrente revendique la montre, et garde son brouillon à un clic. */
+  async _ecriture_sans_piece(cle) {
     const esc = frappe.utils.escape_html;
     const money = (v) => format_number(flt(v || 0, 3), null, 3);
-    const r = await frappe.call({ method: this._m("preparer_ecriture_recu"), args: { cle }, freeze: true });
+    const r = await frappe.call({ method: this._m("preparer_ecriture_sans_piece"), args: { cle }, freeze: true });
     const x = r.message || {};
     const mv = x.mouvement || {};
+    const recu = mv.sens === "Credit";
     const d = new frappe.ui.Dialog({
-      title: __("Créer l'écriture de ce mouvement reçu"),
+      title: recu ? __("Créer l'écriture de ce mouvement reçu") : __("Créer l'écriture de ce mouvement payé"),
       fields: [
         { fieldtype: "HTML", fieldname: "entete" },
         { fieldtype: "Link", fieldname: "compte", options: "Account", reqd: 1,
-          label: __("Compte en face (crédité)"),
+          label: recu ? __("Compte en face (crédité)") : __("Compte en face (débité)"),
           get_query: () => ({ filters: { is_group: 0, disabled: 0, name: ["!=", x.compte_banque] } }),
           onchange: () => maj() },
         { fieldtype: "Data", fieldname: "party_type", hidden: 1 },
         { fieldtype: "Dynamic Link", fieldname: "party", options: "party_type", label: __("Tiers"),
           depends_on: "eval:doc.party_type" },
         { fieldtype: "Small Text", fieldname: "motif", reqd: 1, label: __("Ce que c'est"),
-          description: __("Ex. : déblocage de la provision BLOCAVANCE. Écrit dans la remarque de l'écriture.") },
+          description: (recu ? __("Ex. : déblocage de la provision BLOCAVANCE.")
+            : __("Ex. : acompte sur le financement IS2634300015.")) + " " + __("Écrit dans la remarque de l'écriture.") },
         { fieldtype: "HTML", fieldname: "apercu" },
       ],
       primary_action_label: __("Créer et valider l'écriture"),
       primary_action: async (v) => {
         const res = await frappe.call({
-          method: this._m("creer_ecriture_recu"), freeze: true, freeze_message: __("Écriture et reclassement…"),
+          method: this._m("creer_ecriture_sans_piece"), freeze: true, freeze_message: __("Écriture et reclassement…"),
           args: { cle, compte: v.compte, motif: v.motif || "", party: v.party || null },
         });
         const y = res.message || {};
         d.hide();
         frappe.show_alert({
-          message: __("Écriture {0} créée et validée ({1} au crédit de {2}) — mouvement {3}.",
+          message: __(recu ? "Écriture {0} créée et validée ({1} au crédit de {2}) — mouvement {3}."
+            : "Écriture {0} créée et validée ({1} au débit de {2}) — mouvement {3}.",
             [`<a href="/app/journal-entry/${encodeURIComponent(y.ecriture)}" target="_blank">${esc(y.ecriture)}</a>`,
              money(y.montant), esc(y.compte), IB_STATUT_LABEL[y.statut] || y.statut]),
           indicator: y.statut === "Identifie" ? "green" : "orange",
@@ -2411,26 +2420,43 @@ class IdentificationBancaire {
         await d.set_value("party_type", type);
         await d.set_value("party", "");
       }
+      const tiers = type ? ` <span class="text-muted">(${type === "Customer" ? __("client") : __("fournisseur")} à choisir)</span>` : "";
+      const l_banque = `<tr><td>${recu ? __("Débit") : __("Crédit")} — ${esc(x.compte_banque || "")}</td><td class="num">${money(mv.montant)}</td></tr>`;
+      const l_compte = `<tr><td>${recu ? __("Crédit") : __("Débit")} — ${esc(compte || "")}${tiers}</td><td class="num">${money(mv.montant)}</td></tr>`;
       d.fields_dict.apercu.$wrapper.html(compte ? `
-        <table class="ib-rat" style="margin-top:4px"><tbody>
-          <tr><td>${__("Débit")} — ${esc(x.compte_banque || "")}</td><td class="num">${money(mv.montant)}</td></tr>
-          <tr><td>${__("Crédit")} — ${esc(compte)}${type ? ` <span class="text-muted">(${type === "Customer" ? __("client") : __("fournisseur")} à choisir)</span>` : ""}</td>
-              <td class="num">${money(mv.montant)}</td></tr>
-        </tbody></table>
+        <table class="ib-rat" style="margin-top:4px"><tbody>${recu ? l_banque + l_compte : l_compte + l_banque}</tbody></table>
         <div class="text-muted" style="font-size:12px;margin-top:4px">${__(
           "Datée du {0}, elle cite la référence {1} : c'est par elle que le mouvement passera « Identifié ».",
           [esc(frappe.datetime.str_to_user(mv.date)), esc(mv.reference || "")])}</div>` : "");
     };
     const proposes = (x.comptes || []).map((c) => `<button class="btn btn-xs btn-default" data-propose="${esc(c.compte)}"
         style="margin:2px 4px 0 0">${esc(c.compte)} <span class="text-muted">(${c.nb})</span></button>`).join("");
+    const depenses = x.depenses || [];
+    const bloc_depense = depenses.length === 1 ? `
+      <div style="margin:6px 0;padding:6px 8px;border-radius:6px;background:var(--subtle-fg);font-size:12.5px">
+        ${__("Une dépense récurrente revendique ce débit (même montant) : <b>{0}</b>. Si c'est bien elle :",
+          [esc(depenses[0].libelle)])}
+        <button class="btn btn-xs btn-default" data-depense style="margin-left:4px">${__("Créer son brouillon")}</button>
+        <div class="text-muted">${__("Sinon, choisissez le compte ci-dessous : le montant seul ne prouve rien.")}</div></div>`
+      : depenses.length > 1 ? `<div class="text-muted" style="margin:6px 0;font-size:12.5px">${__(
+          "Plusieurs dépenses récurrentes revendiquent ce débit ({0}) : choisissez le compte vous-même.",
+          [esc(depenses.map((p) => p.libelle).join(", "))])}</div>` : "";
     d.fields_dict.entete.$wrapper.html(`
       <div class="ib-rat-mvt"><b>${esc(frappe.datetime.str_to_user(mv.date))}</b> · ${esc(mv.operation || "")}
-        · <span class="text-muted">${esc(mv.reference || "")}</span> · <b>${money(mv.montant)}</b></div>
-      ${mv.raison ? `<div class="text-muted" style="font-size:12px;margin:4px 0">${esc(mv.raison)}</div>` : ""}
-      ${proposes ? `<div style="margin:6px 0 4px;font-size:12.5px">${__("Déjà utilisés pour ce genre de mouvement :")}<br>${proposes}</div>` : ""}`);
+        · <span class="text-muted">${esc(mv.reference || "")}</span> · <b>${money(mv.montant)}</b>
+        · ${recu ? __("reçu") : __("payé")}</div>
+      ${x.conseil ? `<div style="margin:6px 0;padding:6px 8px;border-radius:6px;background:var(--yellow-highlight-color, #fff7d6);font-size:12.5px">💡 ${esc(x.conseil)}</div>` : ""}
+      ${bloc_depense}
+      ${proposes ? `<div style="margin:6px 0 4px;font-size:12.5px">${__("Déjà utilisés pour ce genre de mouvement :")}<br>${proposes}</div>` : ""}
+      <div class="text-muted" style="font-size:12px;margin-top:4px">${__(
+        "Déjà saisi ailleurs sans la référence (caisse, paiement) ? Fermez et utilisez 🔗 Rattacher : une écriture ici le compterait deux fois.")}</div>`);
     d.fields_dict.entete.$wrapper.find("[data-propose]").on("click", async (e) => {
       await d.set_value("compte", $(e.currentTarget).attr("data-propose"));
       maj();
+    });
+    d.fields_dict.entete.$wrapper.find("[data-depense]").on("click", () => {
+      d.hide();
+      this._creer(cle);
     });
     d.show();
   }
