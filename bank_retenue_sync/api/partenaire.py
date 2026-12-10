@@ -137,13 +137,16 @@ def get_consolide(mois=None) -> dict:
     # L'argent recu pour une commande d'un mois pas encore enregistre reste de cote (10/12/2026).
     dernier = enregistres[-1]["mois"] if enregistres else None
     attente = M_economiq.en_attente(dernier) if dernier else {}
+    jour = frappe.utils.today()
     try:
-        base = echeancier.etat(enregistres, versements, attente)
+        base = echeancier.etat(enregistres, versements, attente, jour)
     except echeancier.BaseDetteInvalide as exc:
         frappe.throw(str(exc))
     out = {
         "mois_enregistres": [m["mois"] for m in enregistres],
-        "lignes": base["lignes"],
+        # Le releve (10/12/2026) : une echeance par date, dette bilan comprise ; le reste ou le
+        # trop-paye d'une echeance passe a la suivante. Cf. `echeancier.relever`.
+        "lignes": base["releve"],
         # Chaque reglement entier et ce qu'il a paye ; les parts mises de cote.
         "reglements": base["reglements"],
         "en_attente": base["reglements_en_attente"],
@@ -160,10 +163,10 @@ def get_consolide(mois=None) -> dict:
     if projete:
         try:
             apres = echeancier.etat(enregistres + [projete], versements,
-                                    M_economiq.en_attente(projete["mois"]))
+                                    M_economiq.en_attente(projete["mois"]), jour)
         except echeancier.BaseDetteInvalide as exc:
             frappe.throw(str(exc))
-        changes = echeancier.changements(base["lignes"], apres["lignes"])
+        changes = echeancier.changements(base["releve"], apres["releve"])
         if changes or abs(apres["excedent"] - base["excedent"]) > 0.0005:
             out["projection"] = {
                 "mois": projete["mois"], "libelle": projete["libelle"],

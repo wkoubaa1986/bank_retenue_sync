@@ -521,7 +521,9 @@ class TestProseDeterministe(unittest.TestCase):
         self.assertNotIn("nul", texte)
         self.assertIn("425,070", texte)
         self.assertIn("AQUA WORLD", texte)
-        self.assertIn("reportés sur les échéances encore ouvertes", texte)
+        # 10/12/2026 : il diminue l'echeance de fin de ce mois, puis les suivantes.
+        self.assertIn("diminuent l’échéance de fin de mois", texte)
+        self.assertNotIn("de la plus ancienne", texte)
 
     def test_absorption_partielle_et_report(self):
         d = donnees_juin()
@@ -909,3 +911,59 @@ class TestReglementsImputes(unittest.TestCase):
 
     def test_sans_aucun_reglement_on_le_dit(self):
         self.assertIn("Aucun règlement imputé", self.court(consolide=[]))
+
+
+class TestReleveAuRapport(unittest.TestCase):
+    """Le releve au rapport court (10/12/2026) : ce qui passe d'une echeance a l'autre se dit."""
+
+    def releve(self):
+        return [
+            {"date": "2026-10-31", "nature": "commandes", "montant": 3718.079, "du": 3716.966,
+             "paye": 3719.0, "reste": None, "statut": "payé",
+             "report_entrant": {"date": "2026-09-30", "montant": -1.113},
+             "reporte": {"date": "2026-11-30", "montant": -2.034},
+             "reglements": [{"payment_entry": "ACC-PAY-2026-08346", "date": "2026-11-09",
+                             "montant": 3719.0, "mode": "Espèces", "impute": 3719.0}]},
+            {"date": "2026-11-30", "nature": "commandes", "montant": 3417.318, "du": 3415.284,
+             "paye": 3415.0, "reste": None, "statut": "reporté",
+             "report_entrant": {"date": "2026-10-31", "montant": -2.034},
+             "reporte": {"date": "2026-12-31", "montant": 0.284},
+             "reglements": [{"payment_entry": "ACC-PAY-2026-08845", "date": "2026-12-07",
+                             "montant": 3415.0, "mode": "Espèces", "impute": 3415.0}]},
+            {"date": "2026-12-31", "nature": "commandes", "montant": 1142.114, "du": 1142.398,
+             "dette_bilan": 10.42, "libelle_dette_bilan": "Dette bilan 11-2026",
+             "paye": None, "reste": 1142.398, "statut": "non_payé",
+             "report_entrant": {"date": "2026-11-30", "montant": 0.284}, "reporte": None,
+             "reglements": []},
+        ]
+
+    def court(self):
+        d = donnees_juin()
+        d["consolide"] = self.releve()
+        return rapport.rendre_court(d)
+
+    def test_le_trop_paye_diminue_la_suivante(self):
+        texte = self.court()
+        self.assertIn("Échéance du 2026-11-30 — dû 3 415,284 TND (2,034 TND payés en trop sur "
+                      "l’échéance du 2026-10-31), payé 3 415,000 TND :", texte)
+        self.assertIn("2,034 TND payés en trop : ils diminuent l’échéance du 2026-11-30", texte)
+        self.assertNotIn("part d’un règlement", texte)       # chaque reglement entier
+
+    def test_le_reste_passe_a_la_suivante_et_la_dette_bilan_s_y_lit(self):
+        texte = self.court()
+        self.assertIn("0,284 TND restant dus : reportés sur l’échéance du 2026-12-31", texte)
+        self.assertIn("2026-12-31 : 1 142,398 (dont Dette bilan 11-2026 : 10,420 ; 0,284 TND "
+                      "restant dus de l’échéance du 2026-11-30)", texte)
+
+    def test_le_tableau_du_complet_est_le_releve(self):
+        d = donnees_juin()
+        d["consolide"] = self.releve()
+        section = rapport.rendre(d).split("## 5.", 1)[1].split("## 6.", 1)[0]
+        self.assertIn("| 2026-11-30 | 3 415,284 | 3 415,000 | 0,284 TND restant dus : reportés "
+                      "sur l’échéance du 2026-12-31 | reporté |", section)
+
+    def test_les_nombres_du_releve_sont_autorises(self):
+        d = donnees_juin()
+        d["consolide"] = self.releve()
+        self.assertTrue({3415.284, 2.034, 0.284, 10.42, 3719.0}.issubset(rapport.valeurs_autorisees(d)))
+

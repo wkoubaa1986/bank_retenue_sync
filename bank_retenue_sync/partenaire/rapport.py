@@ -149,7 +149,8 @@ def donnees(mois: str = None) -> dict:
     dernier = mois_du_consolide[-1]["mois"] if mois_du_consolide else None
     try:
         etat = echeancier.etat(mois_du_consolide, versements,
-                               M_economiq.en_attente(dernier) if dernier else {})
+                               M_economiq.en_attente(dernier) if dernier else {},
+                               frappe.utils.today())
     except echeancier.BaseDetteInvalide as exc:
         frappe.throw(str(exc))
     lignes, avance = etat["lignes"], etat["excedent"]
@@ -288,7 +289,9 @@ def donnees(mois: str = None) -> dict:
         "avance": avance,
         "avances_futures": avances_futures,
         "total_avances_futures": total_avances_futures,
-        "consolide": lignes,
+        # Le releve, comme a l'ecran (10/12/2026) : c'est lui que le partenaire lit. Les `lignes`
+        # coupees au millime ne servent plus qu'aux calculs ci-dessus (couvertes, avances).
+        "consolide": etat.get("releve", lignes),
     }
 
 
@@ -315,16 +318,19 @@ def prose_deterministe(d: dict) -> dict:
                       "aucune échéance des achats : c’est une dette bilan, à payer à part, "
                       "le %s." % (CLIENT, montant(dette["montant"]), dette["date"]))
     elif not absorbees and report > 0.001:
+        # ⚠️ 10/12/2026 : le report diminue l'echeance de FIN DE CE MOIS, puis les suivantes —
+        # plus « les échéances encore ouvertes, de la plus ancienne à la plus récente ».
         absorption = ("Aucune échéance ce mois-ci pour l’absorber : les %s TND dus par AQUA "
-                      "WORLD sont reportés sur les échéances encore ouvertes, de la plus "
-                      "ancienne à la plus récente." % montant(report))
+                      "WORLD diminuent l’échéance de fin de mois (le %s), puis les suivantes."
+                      % (montant(report), (d.get("periode") or {}).get("fin") or ""))
     elif not absorbees:
         absorption = ("Aucune absorption ce mois-ci : l’ajustement est nul."
                       if abs(flt(d["ajustement"])) < 0.001 else "Aucune absorption ce mois-ci.")
     elif report > 0.001:
         absorption = ("%s TND ont été absorbés sur l’échéancier du mois ; le surplus de %s TND "
-                      "est reporté sur les échéances encore ouvertes, de la plus ancienne à la "
-                      "plus récente." % (montant(flt(d["ajustement"]) - report), montant(report)))
+                      "diminue les échéances des autres mois, à partir de celle du %s."
+                      % (montant(flt(d["ajustement"]) - report), montant(report),
+                         (d.get("periode") or {}).get("fin") or ""))
     else:
         absorption = ("Le montant de %s TND a été absorbé pour réduire l’échéance du %s."
                       % (montant(d["ajustement"]), absorbees[0].get("date") or ""))
@@ -447,8 +453,16 @@ def valeurs_autorisees(d: dict) -> set:
         out.add(round(flt(c.get("impute")), PRECISION))
         out.add(round(flt(c.get("montant")), PRECISION))
     for l in d["consolide"] or []:
-        for cle in ("montant", "paye", "reste"):
+        for cle in ("montant", "paye", "reste", "du", "dette_bilan"):
             out.add(round(flt(l.get(cle)), PRECISION))
+        # Le releve : ce qui passe d'une echeance a l'autre, et les reglements entiers.
+        for cle in ("report_entrant", "reporte"):
+            out.add(round(abs(flt((l.get(cle) or {}).get("montant"))), PRECISION))
+        for c in l.get("composantes") or []:
+            out.add(round(flt(c.get("montant")), PRECISION))
+        for r in l.get("reglements") or []:
+            out.add(round(flt(r.get("impute")), PRECISION))
+            out.add(round(flt(r.get("montant")), PRECISION))
         # Les apports du detail sont eux aussi des donnees : `consolider` les compose depuis les
         # echeances des mois enregistres. Les omettre ferait crier le garde-fou sur le §5 lui-meme.
         out.update(nombres(franciser(l.get("detail"))))
@@ -728,7 +742,7 @@ def rendre_court(d: dict, prose: dict = None) -> str:
     if reste and not bilans:
         L += ["", "Reste dû sur l’ensemble des échéances : **%s TND** (%s)."
               % (montant(sum(flt(l.get("reste")) for l in reste)),
-                 ", ".join("%s : %s" % (l["date"], montant(l.get("reste"))) for l in reste))]
+                 ", ".join(_reste_echeance(l) for l in reste))]
     elif reste:
         # ⚠️ LES ACHATS ET LA DETTE BILAN SE DISENT SEPAREMENT, comme a l'ecran.
         L += ["", "Reste dû sur l’ensemble des échéances : **%s TND**, dont :"
@@ -736,7 +750,7 @@ def rendre_court(d: dict, prose: dict = None) -> str:
         if achats:
             L += ["- achats : %s TND (%s)"
                   % (montant(sum(flt(l.get("reste")) for l in achats)),
-                     ", ".join("%s : %s" % (l["date"], montant(l.get("reste"))) for l in achats))]
+                     ", ".join(_reste_echeance(l) for l in achats))]
         L += ["- dette bilan : %s TND (%s)"
               % (montant(sum(flt(l.get("reste")) for l in bilans)),
                  ", ".join("%s, le %s : %s" % (l["libelle"], l["date"], montant(l.get("reste")))
@@ -769,7 +783,11 @@ def rendre_court(d: dict, prose: dict = None) -> str:
         L += [entete + " :", ""]
         for ligne in reglees:
             regs = ligne.get("reglements") or []
-            L += ["- %s — %s TND :" % (maj(_nom_echeance(ligne)), montant(ligne.get("paye")))]
+            # Le releve dit le du de l'echeance, report de la precedente compris (10/12/2026).
+            du = ("dû %s TND%s, payé " % (montant(ligne["du"]), " (%s)" % _entree(ligne)
+                                           if _entree(ligne) else "")
+                  if "du" in ligne else "")
+            L += ["- %s — %s%s TND :" % (maj(_nom_echeance(ligne)), du, montant(ligne.get("paye")))]
             for x in regs:
                 impute, verse = flt(x.get("impute")), flt(x.get("montant"))
                 # UN REGLEMENT PARTAGE ENTRE DEUX ECHEANCES DOIT LE DIRE. Sans cette mention, la
@@ -783,6 +801,7 @@ def rendre_court(d: dict, prose: dict = None) -> str:
             if reste_ligne > 0.001:
                 L += ["   - %s TND — avance reportée des mois précédents (aucune pièce de ce "
                       "cycle)" % montant(reste_ligne)]
+            L += ["   - %s" % t for t in _sortie(ligne)]
     else:
         L += ["- Aucun règlement imputé à ce jour."]
     L += _reglements_deja_deduits(d)
@@ -802,6 +821,42 @@ def rendre_court(d: dict, prose: dict = None) -> str:
     L += ["", "*Le détail commande par commande et le calcul complet restent consultables sur "
           "l’écran Partenaire Economiq.*"]
     return "\n".join(L)
+
+
+def _entree(ligne: dict) -> str:
+    """Ce que l'echeance recoit de la precedente au releve : un reste (+) ou un trop-paye (−)."""
+    r = ligne.get("report_entrant") or {}
+    m = flt(r.get("montant"))
+    if m > 0.0005:
+        return "%s TND restant dus de l’échéance du %s" % (montant(m), r.get("date") or "")
+    if m < -0.0005:
+        return "%s TND payés en trop sur l’échéance du %s" % (montant(-m), r.get("date") or "")
+    return ""
+
+
+def _sortie(ligne: dict) -> list:
+    """Ce que l'echeance passe a la suivante au releve. -> [phrase] (vide si rien)."""
+    r = ligne.get("reporte") or {}
+    m = flt(r.get("montant"))
+    if m < -0.0005:
+        return ["%s TND payés en trop : ils diminuent l’échéance du %s"
+                % (montant(-m), r.get("date") or "")]
+    if m > 0.0005:
+        return ["%s TND restant dus : reportés sur l’échéance du %s"
+                % (montant(m), r.get("date") or "")]
+    return []
+
+
+def _reste_echeance(ligne: dict) -> str:
+    """« 2026-12-31 : 1 142,398 (dont dette bilan … ; 0,284 TND restant dus de l’échéance du …) »."""
+    dont = []
+    if flt(ligne.get("dette_bilan")) and not ligne.get("libelle"):
+        dont.append("%s : %s" % (ligne.get("libelle_dette_bilan") or "dette bilan",
+                                 montant(ligne["dette_bilan"])))
+    if flt((ligne.get("report_entrant") or {}).get("montant")) > 0.0005:
+        dont.append(_entree(ligne))
+    return "%s : %s%s" % (ligne["date"], montant(ligne.get("reste")),
+                          " (dont %s)" % " ; ".join(dont) if dont else "")
 
 
 def _dette_bilan_court(d: dict, titre: str = "## Dette bilan") -> list:
@@ -1003,10 +1058,13 @@ def rendre(d: dict, prose: dict = None) -> str:
 
     # 5 — consolide
     L += ["", "## 5. 📊 État Consolidé Final", "", "### Tableau État Consolidé", ""]
+    # Le releve : le du d'une echeance compte ce que la precedente lui passe (un reste, ou un
+    # trop-paye qui la diminue) ; la colonne Reste dit ce qu'elle passe a la suivante.
     L += _tableau(["Date", "Dû (TND)", "Payé (TND)", "Reste (TND)", "Statut", "Détail"],
-                  [[l["date"], montant(l["montant"]), _ou_null(l.get("paye")),
-                    _ou_null(l.get("reste")), l.get("statut") or "",
-                    franciser(l.get("detail"))] for l in d["consolide"]])
+                  [[l["date"], montant(l.get("du", l["montant"])), _ou_null(l.get("paye")),
+                    "; ".join(_sortie(l)) or _ou_null(l.get("reste")), l.get("statut") or "",
+                    "  |  ".join(x for x in (franciser(l.get("detail")), _entree(l)) if x)]
+                   for l in d["consolide"]])
     if d.get("projete"):
         L += ["", "- *Projection* : ce mois n’est pas encore enregistré ; le consolidé l’inclut "
               "tel qu’il est calculé aujourd’hui."]

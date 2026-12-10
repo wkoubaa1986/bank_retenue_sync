@@ -306,27 +306,168 @@ def solder_reports(lignes: list, non_deduits: list) -> tuple[list, float]:
     return out, excedent
 
 
-def etat(historique: list, versements: list, en_attente: dict | None = None) -> dict:
-    """Le consolide et ses totaux. Fonction pure — `consolider`, `deduire_reports`, `imputer`, puis
-    `solder_reports` (le reste d'un report qui n'a trouve aucune echeance a sa date ou apres).
+def etat(historique: list, versements: list, en_attente: dict | None = None,
+         aujourd_hui: str | None = None) -> dict:
+    """Le consolide et ses totaux. Fonction pure.
+
+    Deux lectures du meme argent, au meme reste du :
+    - `releve` (`relever`) : CE QUE L'ON MONTRE, a l'ecran et au partenaire. Une echeance par date,
+      chaque reglement entier sur une echeance, le reste ou le trop-paye reporte sur la suivante.
+    - `lignes` (`imputer` de la plus ancienne a la plus recente, puis `solder_reports`) : les
+      reglements coupes au millime, echeance par echeance. Ils fondent le reste dû des ACHATS et de
+      la DETTE BILAN separement (`par_nature`) et le justificatif du rapport.
 
     `en_attente` : {payment_entry: {"montant", ...}} — l'argent recu pour des commandes de mois
     pas encore enregistres (`economiq.en_attente`). Mis de cote, il n'eteint aucune echeance.
+    `aujourd_hui` : 'AAAA-MM-JJ' ; par defaut la date du jour (cf. `relever`).
     """
     a_imputer, deja_deduits = hors_base(historique, versements)
     a_imputer, attente = mettre_de_cote(a_imputer, en_attente)
-    lignes, non_deduits = deduire_reports(consolider(historique), historique)
-    lignes, excedent = imputer(lignes, a_imputer)
+    composantes, non_deduits = deduire_reports(consolider(historique), historique)
+    lignes, excedent = imputer(composantes, a_imputer)
     lignes, surplus = solder_reports(lignes, non_deduits)
     excedent = _arr(excedent + surplus)
-    return {"lignes": lignes, "excedent": excedent,
+    releve, _ = relever(composantes, a_imputer, aujourd_hui, _credits(non_deduits))
+    return {"lignes": lignes, "releve": releve, "excedent": excedent,
             "versements_a_imputer": a_imputer, "reglements_deja_deduits": deja_deduits,
             "reglements_en_attente": attente,
-            "reglements": par_reglement(versements, lignes, historique, en_attente),
-            "total": _arr(sum(_arr(l.get("montant")) for l in lignes)),
-            "paye": _arr(sum(_arr(l.get("paye")) for l in lignes)),
-            "reste": _arr(sum(_arr(l.get("reste")) for l in lignes)),
+            "reglements": par_reglement(versements, releve, historique, en_attente),
+            # Les totaux du releve : la somme de ses colonnes. Le reste est celui des `lignes`.
+            "total": _arr(sum(_arr(l.get("montant")) for l in releve)),
+            "paye": _arr(sum(_arr(l.get("paye")) for l in releve)),
+            "reste": _arr(sum(_arr(l.get("reste")) for l in releve)),
             "par_nature": par_nature(lignes)}
+
+
+def _credits(non_deduits: list) -> list:
+    """Le report qu'aucune echeance n'a pu prendre a sa date ou apres : au releve, il compte comme
+    un reglement d'Aqua World a la fin de son mois (cf. `solder_reports` cote `lignes`)."""
+    out = []
+    for nd in non_deduits or []:
+        cle = nd.get("mois") or ""
+        if len(cle) < 7 or _arr(nd.get("montant")) <= 0.0005:
+            continue
+        out.append({"payment_entry": "", "credit": True, "mode": "Ajustement",
+                    "date": _dernier_jour(int(cle[:4]), int(cle[5:7])),
+                    "reference": "Ajust. %s (mois sans échéance)" % cle,
+                    "montant": _arr(nd.get("montant"))})
+    return out
+
+
+def _par_date(lignes: list) -> list:
+    """Une echeance par date : les achats et la dette bilan du meme jour ensemble (10/12/2026)."""
+    par_date = {}
+    for l in sorted(lignes or [], key=_ordre):
+        par_date.setdefault(l.get("date") or "", []).append(l)
+    out = []
+    for date, ls in sorted(par_date.items()):
+        achats = [l for l in ls if (l.get("nature") or COMMANDES) == COMMANDES]
+        bilans = [l for l in ls if l.get("nature") == DETTE_BILAN]
+        g = {"date": date, "nature": COMMANDES if achats else DETTE_BILAN,
+             "montant": _arr(sum(_arr(l.get("montant")) for l in ls)),
+             # Ce qui etait deja paye avant l'ancrage (l'avance de juin sur le 31/07, cf. amorce).
+             "paye_avant": _arr(sum(_arr(l.get("paye")) for l in ls)),
+             "composantes": [{"nature": l.get("nature") or COMMANDES,
+                              "montant": _arr(l.get("montant")),
+                              "libelle": l.get("libelle") or ""} for l in ls],
+             "reports": [r for l in ls for r in (l.get("reports") or [])],
+             "detail": "  |  ".join(l.get("detail") for l in ls if l.get("detail"))}
+        if bilans:
+            g["dette_bilan"] = _arr(sum(_arr(l.get("montant")) for l in bilans))
+            g["libelle_dette_bilan"] = " + ".join(l.get("libelle") for l in bilans if l.get("libelle"))
+            if not achats:
+                g["libelle"] = g["libelle_dette_bilan"]
+        out.append(g)
+    return out
+
+
+def _rouler(groupes: list, affectes: list, jour: str) -> list:
+    """Le du de chaque echeance, report de la precedente compris, et ce qui passe a la suivante."""
+    out, report, precedente = [], 0.0, None
+    for i, g in enumerate(groupes):
+        suivante = groupes[i + 1]["date"] if i + 1 < len(groupes) else None
+        du = _arr(g["montant"] + report)
+        paye = _arr(g["paye_avant"] + sum(_arr(v.get("montant")) for v in affectes[i]))
+        solde = _arr(du - paye)
+        r = {"entrant": report, "de": precedente, "du": du, "paye": paye, "solde": solde,
+             "reporte": 0.0, "vers": None, "reste": 0.0}
+        report = 0.0
+        if solde < -0.0005 and suivante:
+            r["reporte"], r["vers"], report = solde, suivante, solde
+        elif solde > 0.0005:
+            # ⚠️ UN RESTE NE PASSE A LA SUIVANTE QUE SI L'ECHEANCE EST ECHUE ET TRAITEE : payee en
+            # partie, ou la suivante deja echue a son tour. Sinon le 30/11 encore attendu le 03/12
+            # se lirait « reporté » et le 31/12 gonflerait de 3 415 avant meme le reglement.
+            if suivante and g["date"] <= jour and (paye > 0.0005 or suivante <= jour):
+                r["reporte"], r["vers"], report = solde, suivante, solde
+            else:
+                r["reste"] = solde
+        precedente = g["date"]
+        out.append(r)
+    return out
+
+
+def relever(lignes: list, versements: list, aujourd_hui: str | None = None,
+            credits: list | None = None) -> tuple[list, float]:
+    """Le releve des echeances, tel que le partenaire le lit. Fonction pure.
+
+    `lignes` : celles de `deduire_reports` (une par date et par nature, AVANT `imputer`).
+    Rend (releve, excedent) ; une ligne par date : `montant` (ce que l'echeance porte), le report
+    de la precedente (`report_entrant` : + un reste, − un trop-paye), `du`, les reglements ENTIERS
+    comptes pour elle, `paye`, puis `reste` ou `reporte` (ce qui passe a la suivante).
+
+    ⚠️ 10/12/2026, SA DEMANDE : « la dette bilan non payée, ajoute-la dans la même échéance ; le non
+    payé de l'échéance d'avant, ajoute-le dans la suivante, et vice versa le surpayé doit diminuer ».
+    Le 30/11 se lisait 3 417,318 dû, 3 417,034 payé (2,034 du 09/11 + 3 415,000), 0,284 restant ;
+    il se lit 3 417,318 − 2,034 de trop au 31/10 = 3 415,284, payé 3 415,000, 0,284 sur le 31/12.
+
+    ⚠️ UN REGLEMENT COMPTE POUR L'ECHEANCE QUI VIENT DE TOMBER, pas pour la suivante : Economiq
+    paie le 31/10 le 09/11, le 30/11 le 07/12. Avant la premiere echeance, il compte pour elle.
+    Si cette echeance est deja couverte, c'est une avance : il compte pour la suivante.
+
+    ⚠️ LE RESTE DU NE CHANGE PAS : c'est celui d'`imputer`, presente autrement.
+    """
+    import datetime
+
+    jour = aujourd_hui or datetime.date.today().isoformat()
+    groupes = _par_date(lignes)
+    pieces = sorted([dict(v) for v in (versements or []) if _arr(v.get("montant")) > 0.0005]
+                    + [dict(c) for c in (credits or []) if _arr(c.get("montant")) > 0.0005],
+                    key=lambda v: (v.get("date") or "", v.get("payment_entry") or ""))
+    if not groupes:
+        return [], _arr(sum(_arr(v.get("montant")) for v in pieces))
+    affectes = [[] for _ in groupes]
+    for v in pieces:
+        d = v.get("date") or ""
+        i = max([k for k, g in enumerate(groupes) if g["date"] <= d] or [0])
+        while i + 1 < len(groupes) and _rouler(groupes, affectes, jour)[i]["solde"] <= 0.0005:
+            i += 1
+        affectes[i].append(v)
+
+    roules = _rouler(groupes, affectes, jour)
+    out = []
+    for g, r, regs in zip(groupes, roules, affectes):
+        reste, reporte = r["reste"], r["reporte"]
+        if r["solde"] <= 0.0005:
+            statut = "payé"
+        elif reporte:
+            statut = "reporté"
+        else:
+            statut = "partiel" if r["paye"] > 0.0005 else "non_payé"
+        ligne = {k: g[k] for k in ("date", "nature", "montant", "composantes", "reports", "detail")
+                 if k in g}
+        ligne.update({
+            "du": r["du"], "paye": r["paye"] or None, "reste": reste or None, "statut": statut,
+            "reglements": [{**v, "impute": _arr(v.get("montant"))} for v in regs],
+            "report_entrant": ({"date": r["de"], "montant": r["entrant"]}
+                               if abs(r["entrant"]) > 0.0005 else None),
+            "reporte": {"date": r["vers"], "montant": reporte} if r["vers"] else None})
+        for k in ("libelle", "dette_bilan", "libelle_dette_bilan"):
+            if k in g:
+                ligne[k] = g[k]
+        out.append(ligne)
+    dernier = roules[-1]["solde"]
+    return out, _arr(-dernier) if dernier < -0.0005 else 0.0
 
 
 def mettre_de_cote(versements: list, en_attente: dict | None) -> tuple[list, list]:
@@ -362,15 +503,24 @@ def par_reglement(versements: list, lignes: list, historique: list,
     ⚠️ LE CONSOLIDE COUPE UN REGLEMENT EN MORCEAUX, CETTE VUE LE RECOLLE. Le 07/12/2026, 3 415,000
     se lisaient « 423,036 » sur une ligne et « 2 991,964 » sur une autre ; personne ne retrouvait
     son versement.
+
+    `lignes` : le `releve` (un reglement entier par echeance). Le dernier reglement d'une echeance
+    trop payee porte `trop_paye` et `vers` (l'echeance qu'il diminue ; None : une avance).
     """
     imputes = {}
     for l in lignes or []:
-        for r in l.get("reglements") or []:
-            nom = r.get("payment_entry")
-            if nom and _arr(r.get("impute")) > 0.0005:
-                imputes.setdefault(nom, []).append({"type": "echeance", "date": l.get("date"),
-                                                    "nature": l.get("nature") or COMMANDES,
-                                                    "montant": _arr(r.get("impute"))})
+        regs = [r for r in (l.get("reglements") or [])
+                if r.get("payment_entry") and _arr(r.get("impute")) > 0.0005]
+        reporte = l.get("reporte") or {}
+        trop = _arr(-_arr(reporte.get("montant"))) if _arr(reporte.get("montant")) < 0 else 0.0
+        if l is (lignes or [None])[-1] and not reporte and _arr(l.get("paye")) - _arr(l.get("du")) > 0.0005:
+            trop = _arr(_arr(l.get("paye")) - _arr(l.get("du")))
+        for j, r in enumerate(regs):
+            part = {"type": "echeance", "date": l.get("date"), "nature": l.get("nature") or COMMANDES,
+                    "montant": _arr(r.get("impute"))}
+            if trop > 0.0005 and j == len(regs) - 1:
+                part.update(trop_paye=_arr(min(trop, part["montant"])), vers=reporte.get("date"))
+            imputes.setdefault(r.get("payment_entry"), []).append(part)
     # La base d'un mois enregistre « sur dette » a deja retire ces reglements (cf. `hors_base`).
     bases = {}
     for mois in sorted(historique or [], key=lambda m: m.get("mois") or ""):

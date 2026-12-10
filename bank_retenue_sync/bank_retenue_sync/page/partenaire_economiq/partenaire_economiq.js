@@ -947,14 +947,17 @@ class PartenaireEconomiq {
           <td>${l.date}</td>
           <td>${l.nature === "dette_bilan"
             ? `<span class="pe-badge bad">${this._esc(l.libelle || "Dette bilan")}</span>`
-            : `<span class="pe-badge neutre">Achats</span>`}</td>
+            : `<span class="pe-badge neutre">Achats</span>${l.dette_bilan
+              ? `<br><span class="pe-badge bad" style="margin-top:3px;">${this._esc(
+                  l.libelle_dette_bilan || "Dette bilan")}</span>` : ""}`}</td>
           <td class="num">${this._du(l)}</td>
           <td class="num">${l.paye ? this._m(l.paye) : "—"}</td>
-          <td class="num">${l.reste ? this._m(l.reste) : "—"}</td>
+          <td class="num">${this._reste(l)}</td>
           <td><span class="pe-badge ${l.statut === "payé" ? "ok"
-            : l.statut === "partiel" ? "neutre" : "bad"}">${this._esc(l.statut)}</span></td>
+            : l.statut === "partiel" || l.statut === "reporté" ? "neutre" : "bad"}">${this._esc(l.statut)}</span></td>
           <td class="muted" style="font-size:11px;">${(l.reglements || []).length
-            ? l.reglements.map((r) => `${this._lien("Payment Entry", r.payment_entry)}
+            ? l.reglements.map((r) => `${r.payment_entry ? this._lien("Payment Entry", r.payment_entry)
+                : this._esc(r.reference || "ajustement")}
                 ${this._m(r.impute)}${entiers[r.payment_entry] && entiers[r.payment_entry] - r.impute > 0.0005
                   ? ` <span class="muted">sur ${this._m(entiers[r.payment_entry])}</span>` : ""}
                 <span class="muted">${this._esc(r.date)}</span>`).join("<br>")
@@ -970,25 +973,49 @@ class PartenaireEconomiq {
     }
   }
 
-  /** La colonne « Dû » : le montant de l’échéance, et la déduction d’un mois sans échéance
-   * (« report ») écrite en clair au lieu d’un dû déjà diminué que rien n’explique.
-   * 10/12/2026 : le 30/11 affichait 3 002,964 « dû » ; il valait 3 417,318, moins 414,354
-   * d’ajustement d’octobre.
+  /** La colonne « Dû » du relevé, écrite en clair : les achats de la date, l’ajustement d’un
+   * mois sans commande qui les diminue, la dette bilan du même jour, puis ce que l’échéance
+   * précédente lui passe (son reste, ou son trop-payé qui la diminue).
+   * 10/12/2026 : le 30/11 se lisait 3 417,318 dû et 3 417,034 payé ; il se lit 3 417,318 −
+   * 2,034 de trop au 31/10 = 3 415,284, payé 3 415,000, et 0,284 passe au 31/12.
    */
   _du(l) {
     const reports = l.reports || [];
-    if (!reports.length) return `<b>${this._m(l.montant)}</b>`;
+    const entrant = (l.report_entrant || {}).montant || 0;
+    const bilan = l.nature === "dette_bilan" ? 0 : (l.dette_bilan || 0);
+    const du = l.du === undefined ? l.montant : l.du;
+    if (!reports.length && !bilan && Math.abs(entrant) < 0.0005) return `<b>${this._m(du)}</b>`;
     const deduit = reports.reduce((s, r) => s + r.montant, 0);
     const mois = (m) => `${m.slice(5, 7)}/${m.slice(0, 4)}`;
-    return `<span class="muted">${this._m(l.montant + deduit)}</span>
-      ${reports.map((r) => `<br><span class="muted" style="font-size:11px;"
-        title="Ajustement du bilan d’un mois sans échéance à réduire : il se déduit de l’échéance ouverte suivante">−
-        ${this._m(r.montant)} ajust. ${mois(r.mois)}</span>`).join("")}
-      <br><b>${this._m(l.montant)}</b>`;
+    const date = (d) => (d ? `${d.slice(8, 10)}/${d.slice(5, 7)}` : "");
+    const petit = (t, titre) => `<br><span class="muted" style="font-size:11px;"
+      ${titre ? `title="${this._esc(titre)}"` : ""}>${t}</span>`;
+    return `<span class="muted">${this._m(l.montant - bilan + deduit)}</span>`
+      + reports.map((r) => petit(`− ${this._m(r.montant)} ajust. ${mois(r.mois)}`,
+          "Ajustement du bilan d’un mois sans commande : il diminue l’échéance de fin de ce mois, puis les suivantes")).join("")
+      + (bilan ? petit(`+ ${this._m(bilan)} ${this._esc(l.libelle_dette_bilan || "dette bilan")}`) : "")
+      + (entrant > 0.0005 ? petit(`+ ${this._m(entrant)} reste du ${date(l.report_entrant.date)}`,
+          "Ce qui n’a pas été payé sur l’échéance précédente") : "")
+      + (entrant < -0.0005 ? petit(`− ${this._m(-entrant)} payé en trop le ${date(l.report_entrant.date)}`,
+          "Le trop-payé de l’échéance précédente diminue celle-ci") : "")
+      + `<br><b>${this._m(du)}</b>`;
   }
 
-  /** Chaque règlement reçu, entier, et ce qu’il a payé. Le tableau des échéances le coupe en
-   * morceaux (3 415,000 = 423,036 sur le 31/10 + 2 991,964 sur le 30/11) : ici il se relit d’un bloc.
+  /** La colonne « Reste » du relevé : ce qui reste dû, ou ce qui passe à l’échéance suivante. */
+  _reste(l) {
+    const r = l.reporte || {};
+    const date = (d) => (d ? `${d.slice(8, 10)}/${d.slice(5, 7)}` : "");
+    if ((r.montant || 0) > 0.0005) {
+      return `—<br><span class="muted" style="font-size:11px;">${this._m(r.montant)} → ${date(r.date)}</span>`;
+    }
+    if ((r.montant || 0) < -0.0005) {
+      return `—<br><span class="muted" style="font-size:11px;">trop-payé ${this._m(-r.montant)} → ${date(r.date)}</span>`;
+    }
+    return l.reste ? this._m(l.reste) : "—";
+  }
+
+  /** Chaque règlement reçu, entier, et l’échéance pour laquelle il compte. Un trop-payé le dit :
+   * 3 719,000 le 09/11 pour le 31/10, dont 2,034 de trop qui diminuent le 30/11.
    */
   _reglements_recus(c) {
     const regs = c.reglements || [];
@@ -997,8 +1024,11 @@ class PartenaireEconomiq {
     const mois = (m) => `${m.slice(5, 7)}/${m.slice(0, 4)}`;
     const part = (p) => {
       if (p.type === "echeance") {
+        const trop = (p.trop_paye || 0) > 0.0005
+          ? ` <span class="muted">— dont ${this._m(p.trop_paye)} de trop, ${p.vers
+            ? `qui diminuent l’échéance du ${date(p.vers)}` : "en avance"}</span>` : "";
         return `${p.nature === "dette_bilan" ? "dette bilan" : "échéance"} du ${date(p.date)} :
-          <b>${this._m(p.montant)}</b>`;
+          <b>${this._m(p.montant)}</b>${trop}`;
       }
       if (p.type === "base") {
         return `payé à la commande, déjà retiré de la base de ${mois(p.mois)} : <b>${this._m(p.montant)}</b>`;
@@ -1046,8 +1076,8 @@ class PartenaireEconomiq {
           ? ` <span class="muted">(dû ${this._m(x.montant_avant)} → ${this._m(x.montant_apres)})</span>`
           : ""}`));
     const report = p.report > 0.0005
-      ? ` Le report de <b>${this._m(p.report)}</b> dû par Aqua World s’impute sur les échéances
-         encore ouvertes, de la plus ancienne à la plus récente.`
+      ? ` Le report de <b>${this._m(p.report)}</b> dû par Aqua World diminue l’échéance de fin
+         de ce mois, puis les suivantes.`
       : "";
     return `<div class="pe-note">Projection avec <b>${this._esc(p.libelle)}</b> (mois non
       enregistré) : reste dû <b>${this._m(c.reste)}</b> → <b>${this._m(p.reste)}</b>.${report}
