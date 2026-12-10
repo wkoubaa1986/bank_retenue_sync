@@ -144,8 +144,12 @@ def donnees(mois: str = None) -> dict:
     # 2026 reportait 425,070 dus par Aqua World et le rapport gardait 6 427,660 de reste du.
     # L'ecran demande d'enregistrer le mois avant d'envoyer ; le rapport, lui, ne se contredit plus.
     enregistres, projete = historique.pour_le_consolide(tableau)
+    mois_du_consolide = enregistres + ([projete] if projete else [])
+    # Les reglements de commandes d'un mois pas encore enregistre restent de cote, comme a l'ecran.
+    dernier = mois_du_consolide[-1]["mois"] if mois_du_consolide else None
     try:
-        etat = echeancier.etat(enregistres + ([projete] if projete else []), versements)
+        etat = echeancier.etat(mois_du_consolide, versements,
+                               M_economiq.en_attente(dernier) if dernier else {})
     except echeancier.BaseDetteInvalide as exc:
         frappe.throw(str(exc))
     lignes, avance = etat["lignes"], etat["excedent"]

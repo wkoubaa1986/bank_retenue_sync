@@ -927,7 +927,18 @@ class PartenaireEconomiq {
            · dette bilan <b>${this._m(bilan.reste)}</b>
            <span class="muted">(dette bilan due ${this._m(bilan.total)}, payée
            ${this._m(bilan.paye)})</span></div>` : "";
-      $c.html(saisie + this._note_projection(c) + excedent + dettes + separe
+      // Un règlement entier, pour dire « 2 991,964 sur 3 415,000 » à côté de chaque morceau.
+      const entiers = {};
+      (c.reglements || []).forEach((r) => { entiers[r.payment_entry] = r.montant; });
+      const attente = (c.en_attente || []).length
+        ? `<div class="pe-note">${c.en_attente.map((a) => `${this._lien("Payment Entry", a.payment_entry)}
+            : <b>${this._m(a.montant)}</b> reçus le ${this._esc(a.date)} pour
+            ${(a.commandes || []).map((so) => this._lien("Sales Order", so)).join(", ")}`).join("<br>")}
+            <br><span class="muted">Commande${c.en_attente.length > 1 ? "s" : ""} d’un mois pas encore
+            enregistré : cet argent est mis de côté, il ne paie aucune ancienne échéance. Il sera
+            retiré de la base du mois à son enregistrement.</span></div>`
+        : "";
+      $c.html(saisie + this._note_projection(c) + excedent + dettes + separe + attente
         + `<div class="pe-scroll"><table class="pe-tbl">
         <thead><tr><th>Échéance</th><th>Nature</th><th class="num">Dû</th><th class="num">Payé</th>
           <th class="num">Reste</th><th>Statut</th><th>Règlements</th>
@@ -937,24 +948,83 @@ class PartenaireEconomiq {
           <td>${l.nature === "dette_bilan"
             ? `<span class="pe-badge bad">${this._esc(l.libelle || "Dette bilan")}</span>`
             : `<span class="pe-badge neutre">Achats</span>`}</td>
-          <td class="num"><b>${this._m(l.montant)}</b></td>
+          <td class="num">${this._du(l)}</td>
           <td class="num">${l.paye ? this._m(l.paye) : "—"}</td>
           <td class="num">${l.reste ? this._m(l.reste) : "—"}</td>
           <td><span class="pe-badge ${l.statut === "payé" ? "ok"
             : l.statut === "partiel" ? "neutre" : "bad"}">${this._esc(l.statut)}</span></td>
           <td class="muted" style="font-size:11px;">${(l.reglements || []).length
             ? l.reglements.map((r) => `${this._lien("Payment Entry", r.payment_entry)}
-                ${this._m(r.impute)} <span class="muted">${this._esc(r.date)}</span>`).join("<br>")
+                ${this._m(r.impute)}${entiers[r.payment_entry] && entiers[r.payment_entry] - r.impute > 0.0005
+                  ? ` <span class="muted">sur ${this._m(entiers[r.payment_entry])}</span>` : ""}
+                <span class="muted">${this._esc(r.date)}</span>`).join("<br>")
             : "—"}</td>
           <td class="muted" style="font-size:11px;">${this._esc(l.detail)}</td></tr>`).join("")}
         </tbody>
         <tfoot><tr><td colspan="2">${c.mois_enregistres.length} mois</td>
           <td class="num">${this._m(c.total)}</td><td class="num">${this._m(c.paye)}</td>
           <td class="num">${this._m(c.reste)}</td><td colspan="3"></td></tr></tfoot>
-        </table></div>`);
+        </table></div>` + this._reglements_recus(c));
     } catch (e) {
       $c.html(this._erreur(e));
     }
+  }
+
+  /** La colonne « Dû » : le montant de l’échéance, et la déduction d’un mois sans échéance
+   * (« report ») écrite en clair au lieu d’un dû déjà diminué que rien n’explique.
+   * 10/12/2026 : le 30/11 affichait 3 002,964 « dû » ; il valait 3 417,318, moins 414,354
+   * d’ajustement d’octobre.
+   */
+  _du(l) {
+    const reports = l.reports || [];
+    if (!reports.length) return `<b>${this._m(l.montant)}</b>`;
+    const deduit = reports.reduce((s, r) => s + r.montant, 0);
+    const mois = (m) => `${m.slice(5, 7)}/${m.slice(0, 4)}`;
+    return `<span class="muted">${this._m(l.montant + deduit)}</span>
+      ${reports.map((r) => `<br><span class="muted" style="font-size:11px;"
+        title="Ajustement du bilan d’un mois sans échéance à réduire : il se déduit de l’échéance ouverte suivante">−
+        ${this._m(r.montant)} ajust. ${mois(r.mois)}</span>`).join("")}
+      <br><b>${this._m(l.montant)}</b>`;
+  }
+
+  /** Chaque règlement reçu, entier, et ce qu’il a payé. Le tableau des échéances le coupe en
+   * morceaux (3 415,000 = 423,036 sur le 31/10 + 2 991,964 sur le 30/11) : ici il se relit d’un bloc.
+   */
+  _reglements_recus(c) {
+    const regs = c.reglements || [];
+    if (!regs.length) return "";
+    const date = (d) => (d ? `${d.slice(8, 10)}/${d.slice(5, 7)}/${d.slice(0, 4)}` : "");
+    const mois = (m) => `${m.slice(5, 7)}/${m.slice(0, 4)}`;
+    const part = (p) => {
+      if (p.type === "echeance") {
+        return `${p.nature === "dette_bilan" ? "dette bilan" : "échéance"} du ${date(p.date)} :
+          <b>${this._m(p.montant)}</b>`;
+      }
+      if (p.type === "base") {
+        return `payé à la commande, déjà retiré de la base de ${mois(p.mois)} : <b>${this._m(p.montant)}</b>`;
+      }
+      if (p.type === "attente") {
+        return `commande d’un mois pas encore enregistré (${(p.commandes || []).map((so) =>
+          this._lien("Sales Order", so)).join(", ")}) : <b>${this._m(p.montant)}</b>`;
+      }
+      return "";
+    };
+    const total = regs.reduce((s, r) => s + r.montant, 0);
+    return `<div class="pe-note" style="margin-top:14px;"><b>Règlements reçus</b> depuis le
+        ${this._esc(date(c.depuis))} : ${regs.length} pour <b>${this._m(total)}</b>
+        <span class="muted">— chaque règlement entier, et ce qu’il a payé.</span></div>
+      <div class="pe-scroll"><table class="pe-tbl">
+        <thead><tr><th>Reçu le</th><th>Pièce</th><th class="num">Montant</th><th>Mode</th>
+          <th>Ce qu’il a payé</th></tr></thead>
+        <tbody>${regs.map((r) => `<tr>
+          <td>${this._esc(date(r.date))}</td>
+          <td>${this._lien("Payment Entry", r.payment_entry)}${r.reference
+            ? `<br><span class="muted" style="font-size:11px;">${this._esc(r.reference)}</span>` : ""}</td>
+          <td class="num"><b>${this._m(r.montant)}</b></td>
+          <td class="muted">${this._esc(r.mode)}</td>
+          <td style="font-size:12px;">${(r.parts || []).map(part).join("<br>")}${r.excedent > 0.0005
+            ? `${(r.parts || []).length ? "<br>" : ""}excédent, pas encore imputé : <b>${this._m(r.excedent)}</b>` : ""}</td>
+        </tr>`).join("")}</tbody></table></div>`;
   }
 
   /** Ce que deviendrait le consolidé si le mois affiché était enregistré.

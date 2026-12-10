@@ -245,6 +245,7 @@ def reporter(lignes: list, historique: list) -> tuple[list, float]:
             reste = _arr(ouvert - pris)
             l["reste"] = reste or None
             l["report"] = _arr(_arr(l.get("report")) + pris)
+            l["reports"] = list(l.get("reports") or []) + [{"mois": cle, "montant": _arr(pris)}]
             l["detail"] = "  |  ".join(x for x in (l.get("detail"), "↓ Report %s : −%.3f%s" % (
                 cle, pris, "" if pris >= report - 0.0005 else " (partiel)")) if x)
             paye = _arr(l.get("paye"))
@@ -258,18 +259,103 @@ def reporter(lignes: list, historique: list) -> tuple[list, float]:
     return out, non_impute
 
 
-def etat(historique: list, versements: list) -> dict:
-    """Le consolide et ses totaux. Fonction pure — `consolider`, `imputer`, puis `reporter`."""
+def etat(historique: list, versements: list, en_attente: dict | None = None) -> dict:
+    """Le consolide et ses totaux. Fonction pure — `consolider`, `imputer`, puis `reporter`.
+
+    `en_attente` : {payment_entry: {"montant", ...}} — l'argent recu pour des commandes de mois
+    pas encore enregistres (`economiq.en_attente`). Mis de cote, il n'eteint aucune echeance.
+    """
     a_imputer, deja_deduits = hors_base(historique, versements)
+    a_imputer, attente = mettre_de_cote(a_imputer, en_attente)
     lignes, excedent = imputer(consolider(historique), a_imputer)
     lignes, non_impute = reporter(lignes, historique)
     excedent = _arr(excedent + non_impute)
     return {"lignes": lignes, "excedent": excedent,
             "versements_a_imputer": a_imputer, "reglements_deja_deduits": deja_deduits,
+            "reglements_en_attente": attente,
+            "reglements": par_reglement(versements, lignes, historique, en_attente),
             "total": _arr(sum(_arr(l.get("montant")) for l in lignes)),
             "paye": _arr(sum(_arr(l.get("paye")) for l in lignes)),
             "reste": _arr(sum(_arr(l.get("reste")) for l in lignes)),
             "par_nature": par_nature(lignes)}
+
+
+def mettre_de_cote(versements: list, en_attente: dict | None) -> tuple[list, list]:
+    """Retire des versements a imputer la part destinee aux commandes d'un mois pas encore
+    enregistre. Fonction pure. -> (versements restants, parts mises de cote)."""
+    reste_a_mettre = {nom: _arr((e or {}).get("montant")) for nom, e in (en_attente or {}).items()}
+    restants, de_cote = [], []
+    for v in versements or []:
+        nom = v.get("payment_entry")
+        montant = _arr(v.get("montant"))
+        pris = min(max(0.0, montant), max(0.0, reste_a_mettre.get(nom, 0.0)))
+        if pris > 0.0005:
+            de_cote.append({**v, "montant": _arr(pris),
+                            "commandes": list(((en_attente or {}).get(nom) or {}).get("commandes") or []),
+                            "mois": list(((en_attente or {}).get(nom) or {}).get("mois") or [])})
+            reste_a_mettre[nom] = _arr(reste_a_mettre[nom] - pris)
+        reste = _arr(montant - pris)
+        if reste > 0.0005:
+            restants.append({**v, "montant": reste})
+    return restants, de_cote
+
+
+def par_reglement(versements: list, lignes: list, historique: list,
+                  en_attente: dict | None = None) -> list:
+    """Chaque reglement recu, ENTIER, et ce qu'il a paye. Fonction pure.
+
+    -> [{payment_entry, date, montant, mode, reference, parts: [...], excedent}], du plus recent au
+    plus ancien. Une part : {"type": "echeance", "date", "nature", "montant"} (eteinte au
+    consolide), {"type": "base", "mois", "montant"} (deja retiree de la base du mois : payee a la
+    commande), {"type": "attente", "montant", "commandes", "mois"} (commande d'un mois pas encore
+    enregistre).
+
+    ⚠️ LE CONSOLIDE COUPE UN REGLEMENT EN MORCEAUX, CETTE VUE LE RECOLLE. Le 07/12/2026, 3 415,000
+    se lisaient « 423,036 » sur une ligne et « 2 991,964 » sur une autre ; personne ne retrouvait
+    son versement.
+    """
+    imputes = {}
+    for l in lignes or []:
+        for r in l.get("reglements") or []:
+            nom = r.get("payment_entry")
+            if nom and _arr(r.get("impute")) > 0.0005:
+                imputes.setdefault(nom, []).append({"type": "echeance", "date": l.get("date"),
+                                                    "nature": l.get("nature") or COMMANDES,
+                                                    "montant": _arr(r.get("impute"))})
+    # La base d'un mois enregistre « sur dette » a deja retire ces reglements (cf. `hors_base`).
+    bases = {}
+    for mois in sorted(historique or [], key=lambda m: m.get("mois") or ""):
+        if not mois.get("base_sur_dette"):
+            continue
+        for r in mois.get("reglements_deduits") or []:
+            nom = r.get("payment_entry")
+            if nom and _arr(r.get("montant")) > 0.0005:
+                bases.setdefault(nom, []).append({"type": "base", "mois": mois.get("mois"),
+                                                  "montant": _arr(r.get("montant"))})
+    out = []
+    for v in versements or []:
+        nom = v.get("payment_entry")
+        total = _arr(v.get("montant"))
+        parts = list(imputes.get(nom) or [])
+        # Le meme ordre que `hors_base` puis `mettre_de_cote` : base du mois, puis attente.
+        dispo = _arr(total - sum(p["montant"] for p in parts))
+        for b in bases.get(nom) or []:
+            pris = _arr(min(dispo, b["montant"]))
+            if pris > 0.0005:
+                parts.append({**b, "montant": pris})
+                dispo = _arr(dispo - pris)
+        attente = (en_attente or {}).get(nom) or {}
+        pris = _arr(min(dispo, _arr(attente.get("montant"))))
+        if pris > 0.0005:
+            parts.append({"type": "attente", "montant": pris,
+                          "commandes": list(attente.get("commandes") or []),
+                          "mois": list(attente.get("mois") or [])})
+            dispo = _arr(dispo - pris)
+        out.append({"payment_entry": nom, "date": v.get("date"), "montant": total,
+                    "mode": v.get("mode") or "", "reference": v.get("reference") or "",
+                    "parts": parts, "excedent": dispo if dispo > 0.0005 else 0.0})
+    out.sort(key=lambda r: (r.get("date") or "", r.get("payment_entry") or ""), reverse=True)
+    return out
 
 
 def par_nature(lignes: list) -> dict:

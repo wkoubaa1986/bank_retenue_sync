@@ -134,13 +134,19 @@ def get_consolide(mois=None) -> dict:
     tableau = M_economiq.tableau(mois) if mois else None
     enregistres, projete = historique.pour_le_consolide(tableau)
     versements = encaissements.recus(amorce.DEPUIS)
+    # L'argent recu pour une commande d'un mois pas encore enregistre reste de cote (10/12/2026).
+    dernier = enregistres[-1]["mois"] if enregistres else None
+    attente = M_economiq.en_attente(dernier) if dernier else {}
     try:
-        base = echeancier.etat(enregistres, versements)
+        base = echeancier.etat(enregistres, versements, attente)
     except echeancier.BaseDetteInvalide as exc:
         frappe.throw(str(exc))
     out = {
         "mois_enregistres": [m["mois"] for m in enregistres],
         "lignes": base["lignes"],
+        # Chaque reglement entier et ce qu'il a paye ; les parts mises de cote.
+        "reglements": base["reglements"],
+        "en_attente": base["reglements_en_attente"],
         "depuis": amorce.DEPUIS,
         "versements": versements,
         "dettes": encaissements.dettes(amorce.DEPUIS),
@@ -153,7 +159,8 @@ def get_consolide(mois=None) -> dict:
     }
     if projete:
         try:
-            apres = echeancier.etat(enregistres + [projete], versements)
+            apres = echeancier.etat(enregistres + [projete], versements,
+                                    M_economiq.en_attente(projete["mois"]))
         except echeancier.BaseDetteInvalide as exc:
             frappe.throw(str(exc))
         changes = echeancier.changements(base["lignes"], apres["lignes"])

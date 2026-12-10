@@ -236,6 +236,50 @@ def commandes(mois: str) -> list:
     return out
 
 
+def reglements_payes(commandes_: list) -> list:
+    """[(payment_entry, commande, montant)] : l'argent RECU sur ces commandes depuis l'ancrage.
+
+    C'est ce que l'enregistrement du mois retire de sa base (`base_dette`), et ce que le consolide
+    met de cote tant que le mois n'est pas enregistre (`en_attente`) : une seule regle pour les deux.
+    """
+    from bank_retenue_sync.partenaire.amorce import DEPUIS
+
+    out = []
+    for c in commandes_ or []:
+        for r in c.get("reglements") or []:
+            if (r.get("paye") and r.get("payment_entry")
+                    and (not r.get("date") or r["date"] >= DEPUIS)):
+                out.append((r["payment_entry"], c.get("sales_order"), flt(r["montant"])))
+    return out
+
+
+def en_attente(apres: str, jusqu_a: str | None = None) -> dict:
+    """L'argent recu pour des commandes de mois PAS ENCORE ENREGISTRES (apres `apres`, jusqu'au
+    mois courant). -> {payment_entry: {"montant", "commandes": [...], "mois": [...]}}.
+
+    ⚠️ SANS CELA, IL ERRE SUR LES VIEILLES ECHEANCES. Le consolide impute tout reglement sur la
+    plus ancienne echeance ouverte ; un reglement de commande du mois en cours (11 DT d'un envoi
+    Aramex le 09/12/2026) eteignait donc une echeance de novembre — et le reste d'un report y
+    apparaissait (« −10,716 ») — jusqu'a l'enregistrement de decembre, qui le retire de sa base.
+    Mis de cote des maintenant, il ne bouge plus quand le mois s'enregistre.
+    """
+    fin = periode.normaliser(jusqu_a) if jusqu_a else periode.courant()
+    out = {}
+    if not apres or apres >= fin:
+        return out
+    mois = apres
+    while mois < fin:
+        mois = periode.cle(*periode.suivant(*periode.eclater(mois)))
+        for nom, commande, montant in reglements_payes(commandes(mois)):
+            e = out.setdefault(nom, {"montant": 0.0, "commandes": [], "mois": []})
+            e["montant"] = flt(e["montant"] + montant, PRECISION)
+            if commande not in e["commandes"]:
+                e["commandes"].append(commande)
+            if mois not in e["mois"]:
+                e["mois"].append(mois)
+    return out
+
+
 def base_dette(commandes_: list) -> dict:
     """La dette à étaler avant bilan et les règlements qu'elle a déjà déduits.
 
@@ -243,14 +287,9 @@ def base_dette(commandes_: list) -> dict:
     avoirs commerciaux restent déduits. Les versements seront exclus une seule
     fois du consolidé, à hauteur de leur allocation sur ces commandes.
     """
-    from bank_retenue_sync.partenaire.amorce import DEPUIS
-
     deduits = defaultdict(float)
-    for c in commandes_:
-        for r in c.get("reglements") or []:
-            if (r.get("paye") and r.get("payment_entry")
-                    and (not r.get("date") or r["date"] >= DEPUIS)):
-                deduits[r["payment_entry"]] += flt(r["montant"])
+    for nom, _commande, montant in reglements_payes(commandes_):
+        deduits[nom] += montant
     return {
         "base_sur_dette": True,
         "base_echeancier": flt(sum(flt(c.get("dette")) + flt(c.get("diminue_bilan"))
