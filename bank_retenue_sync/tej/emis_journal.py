@@ -76,17 +76,20 @@ def exclue(cheque_no) -> bool:
     return any(libelle.startswith(p) for p in PREFIXES_EXCLUS)
 
 
-def candidates(depuis=None) -> list:
-    """Les écritures qui portent une retenue d'achat et devraient avoir un certificat."""
+def candidates(depuis=None, journal_entry=None) -> list:
+    """Les écritures qui portent une retenue d'achat et devraient avoir un certificat
+    (ou la seule `journal_entry`, si elle en est)."""
     depuis = depuis or DEPUIS
+    une = " AND je.name = %s" if journal_entry else ""
     lignes = frappe.db.sql(
         """SELECT je.name, je.posting_date, je.cheque_no, je.user_remark, je.total_debit,
                   SUM(jea.credit) AS retenue
            FROM `tabJournal Entry Account` jea
            INNER JOIN `tabJournal Entry` je ON je.name = jea.parent
            WHERE je.docstatus = 1 AND je.posting_date >= %s
-             AND jea.account = %s AND jea.credit > 0
-           GROUP BY je.name""", (getdate(depuis), R.compte()), as_dict=True)
+             AND jea.account = %s AND jea.credit > 0""" + une + """
+           GROUP BY je.name""",
+        (getdate(depuis), R.compte()) + ((journal_entry,) if journal_entry else ()), as_dict=True)
     return [l for l in lignes if not exclue(l.cheque_no)]
 
 
@@ -133,37 +136,57 @@ def synchroniser(depuis=None) -> dict:
     rapatries = rapatrier_certificats()
     crees, revus = 0, 0
     for c in candidates(depuis):
-        lu = lire_piece(c.user_remark)
-        supplier, matricule, manque = _fournisseur(lu["fournisseur"])
-        if frappe.db.exists(DOCTYPE, c.name):
-            doc = frappe.get_doc(DOCTYPE, c.name)
-            if doc.statut == "Émis":
-                continue
-            revus += 1
-        else:
-            doc = frappe.new_doc(DOCTYPE)
-            doc.journal_entry = c.name
-            crees += 1
-        doc.date_piece = c.posting_date
-        # ⚠️ LES ÉCRITURES D'AVANT CETTE RÈGLE N'ONT PAS LE TTC DANS LEUR REMARQUE. La retenue,
-        # elle, se lit toujours sur la ligne comptable. Le total débit de l'écriture EST le TTC
-        # pour une dépense de caisse (charge + TVA) : il sert de repli plutôt que d'afficher un
-        # zéro qui ferait douter du reste (cas ACC-JV-2026-00698, saisie à la main le 04/09).
-        doc.montant_ttc = lu["ttc"] or flt(c.total_debit, 3)
-        doc.retenue = flt(c.retenue, 3)
-        doc.fournisseur_lu = lu["fournisseur"]
-        doc.numero_facture = doc.numero_facture or lu["numero_facture"]
-        if not doc.supplier:
-            doc.supplier = supplier
-        doc.matricule = _matricule(doc.supplier)
-        manques = _manques(doc)
-        doc.note = " · ".join(manques)
-        if doc.statut != "Ignoré":
-            doc.statut = "Incomplet" if manques else "À émettre"
-        doc.flags.ignore_permissions = True
-        doc.save()
+        fait = _remplir(c)
+        crees += fait == "creee"
+        revus += fait == "revue"
     frappe.db.commit()
     return {"crees": crees, "revus": revus, "certificats_rapatries": rapatries}
+
+
+def preparer_ligne(journal_entry, supplier=None):
+    """La ligne de CETTE écriture, tout de suite (la caisse l'appelle à l'enregistrement, 10/12/2026).
+    `supplier` : la fiche que la caisse vient de rattacher ou de créer — le nom lu sur la pièce
+    peut s'écrire autrement que la fiche, le rapprochement par le nom ne la retrouverait pas.
+    Ne commite pas : la transaction de la saisie s'en charge. -> « creee » / « revue » / None."""
+    for c in candidates(journal_entry=journal_entry):
+        return _remplir(c, supplier=supplier)
+    return None
+
+
+def _remplir(c, supplier=None):
+    """Crée ou remet à jour la ligne de l'écriture candidate `c`. Jamais une ligne émise."""
+    lu = lire_piece(c.user_remark)
+    trouve, _mat, _manque = _fournisseur(lu["fournisseur"])
+    if frappe.db.exists(DOCTYPE, c.name):
+        doc = frappe.get_doc(DOCTYPE, c.name)
+        if doc.statut == "Émis":
+            return None
+        fait = "revue"
+    else:
+        doc = frappe.new_doc(DOCTYPE)
+        doc.journal_entry = c.name
+        fait = "creee"
+    doc.date_piece = c.posting_date
+    # ⚠️ LES ÉCRITURES D'AVANT CETTE RÈGLE N'ONT PAS LE TTC DANS LEUR REMARQUE. La retenue,
+    # elle, se lit toujours sur la ligne comptable. Le total débit de l'écriture EST le TTC
+    # pour une dépense de caisse (charge + TVA) : il sert de repli plutôt que d'afficher un
+    # zéro qui ferait douter du reste (cas ACC-JV-2026-00698, saisie à la main le 04/09).
+    doc.montant_ttc = lu["ttc"] or flt(c.total_debit, 3)
+    doc.retenue = flt(c.retenue, 3)
+    doc.fournisseur_lu = lu["fournisseur"]
+    doc.numero_facture = doc.numero_facture or lu["numero_facture"]
+    if supplier and frappe.db.exists("Supplier", supplier):
+        doc.supplier = supplier
+    elif not doc.supplier:
+        doc.supplier = trouve
+    doc.matricule = _matricule(doc.supplier)
+    manques = _manques(doc)
+    doc.note = " · ".join(manques)
+    if doc.statut != "Ignoré":
+        doc.statut = "Incomplet" if manques else "À émettre"
+    doc.flags.ignore_permissions = True
+    doc.save()
+    return fait
 
 
 def _fournisseur(nom):

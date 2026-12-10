@@ -292,7 +292,9 @@ class TestSoumissionEnTacheDeFond(unittest.TestCase):
 
     def test_la_synchronisation_ne_touche_jamais_une_ligne_emise(self):
         """La référence du certificat est la preuve d'une déclaration partie."""
-        self.assertIn('if doc.statut == "Émis":', self.source(F.synchroniser))
+        # Chaque ligne passe par `_remplir` (la synchronisation, et la caisse à l'enregistrement).
+        self.assertIn("_remplir(c)", self.source(F.synchroniser))
+        self.assertIn('if doc.statut == "Émis":', self.source(F._remplir))
 
 
 class TestBoutonSurLEcriture(unittest.TestCase):
@@ -760,3 +762,54 @@ class TestControleSaisie(unittest.TestCase):
     def test_le_timbre_sort_de_l_assiette_de_la_proposition(self):
         c = D.controle("Facture d'achat", 4595.022, timbre=1.0)
         self.assertEqual(c["retenue"], 45.94)      # JEGHAM FA-2026-0153
+
+
+class TestLignePrepareeALEnregistrement(unittest.TestCase):
+    """La caisse prépare la ligne du certificat dès l'enregistrement, fournisseur rattaché (10/12/2026).
+    Cas réel : LA TOLERIE MODERNE — sans fiche, la ligne attendait « Incomplet »."""
+
+    def setUp(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        self.mock = mock
+        self.c = SimpleNamespace(name="ACC-JV-2026-09999", posting_date="2026-12-10", cheque_no="",
+                                 total_debit=1775.885, retenue=17.749,
+                                 user_remark="Tôlerie\nFournisseur : LA TOLERIE MODERNE\nFacture n° 125\n"
+                                             "Retenue à la source achat : 17.749 sur 1775.885 TTC")
+        self.doc = SimpleNamespace(supplier=None, numero_facture=None, statut="Incomplet", flags=SimpleNamespace(),
+                                   save=mock.Mock())
+        mock.patch.object(F.frappe, "new_doc", return_value=self.doc, create=True).start()
+        mock.patch.object(F, "_matricule", side_effect=lambda s: "1234567A/M/000" if s else "").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def _existe(self, supplier_existe=True):
+        return self.mock.patch.object(F.frappe.db, "exists", create=True,
+                                      side_effect=lambda dt, nom=None: dt == "Supplier" and supplier_existe)
+
+    def test_la_fiche_de_la_caisse_est_rattachee_et_la_ligne_est_a_emettre(self):
+        with self._existe(), self.mock.patch.object(F, "candidates", return_value=[self.c]) as cand, \
+                self.mock.patch.object(F, "_fournisseur", return_value=(None, "", "")):
+            self.assertEqual(F.preparer_ligne(self.c.name, supplier="TOLERIE MODERNE SARL"), "creee")
+        cand.assert_called_once_with(journal_entry=self.c.name)
+        self.assertEqual(self.doc.supplier, "TOLERIE MODERNE SARL")
+        self.assertEqual(self.doc.numero_facture, "125")
+        self.assertEqual(self.doc.statut, "À émettre")
+        self.doc.save.assert_called_once()
+
+    def test_sans_fiche_la_ligne_reste_incomplete(self):
+        with self._existe(False), self.mock.patch.object(F, "candidates", return_value=[self.c]), \
+                self.mock.patch.object(F, "_fournisseur", return_value=(None, "", "")):
+            F.preparer_ligne(self.c.name, supplier=None)
+        self.assertIsNone(self.doc.supplier)
+        self.assertEqual(self.doc.statut, "Incomplet")
+
+    def test_une_ecriture_sans_retenue_n_a_pas_de_ligne(self):
+        with self.mock.patch.object(F, "candidates", return_value=[]):
+            self.assertIsNone(F.preparer_ligne("ACC-JV-2026-00001", supplier="X"))
+        self.doc.save.assert_not_called()
+
+    def test_la_synchronisation_ne_commite_qu_elle(self):
+        self.assertNotIn("db.commit", inspect.getsource(F.preparer_ligne))
+        self.assertNotIn("db.commit", inspect.getsource(F._remplir))
+        self.assertIn("frappe.db.commit()", inspect.getsource(F.synchroniser))
