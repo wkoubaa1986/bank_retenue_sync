@@ -49,3 +49,5 @@ bank_retenue_sync.patches.identification_dev_2026_12_10
 bank_retenue_sync.patches.virement_eges_plus_20261210
 # SAL-ORD-2026-04964 (NOVATION TECH, 09/12/2026) : majoration carte perdue a la validation ; commande, BL, facture et paiement remis a 286,700, le montant encaisse au terminal (remise BIAT 0030, 11/12/2026).
 bank_retenue_sync.patches.majoration_carte_commande_04964
+# Certificats de retenue : la regularisation automatique etait eteinte depuis le 30/10/2026 par un enregistrement des reglages (champ a cocher jamais enregistre lu 0) ; rallumee (11/12/2026).
+bank_retenue_sync.patches.ras_regularisation_auto_rallumee
