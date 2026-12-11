@@ -195,6 +195,44 @@ class TestChoixDuReglementAReprendre(unittest.TestCase):
         self.assertIn("lequel corriger", r["raison"])
         self.assertEqual(len(r["candidats"]), 3)
 
+    def cheques(self, *pieces, mode="Chèque"):
+        """[(jour, montant du cheque, part imputee a la facture)]"""
+        return [{"name": "ACC-PAY-%s" % i, "posting_date": jour, "mode_of_payment": mode,
+                 "paid_amount": montant, "docstatus": 1, "allocated_amount": alloue, "idx": i + 1}
+                for i, (jour, montant, alloue) in enumerate(pieces)]
+
+    def test_le_dernier_reglement_compte_est_repris(self):
+        """Regle du proprietaire (11/12/2026). Cas reel BEN Sassi BIOAQUA : facture de 4 414,113 soldee par
+        deux cheques de 3 000 DT (20/10 et 25/11), certificat de 44,130. Aucun montant ne bouge : la part
+        du dernier cheque est decalee vers les autres dettes du client, sinon elle devient son avoir."""
+        r = P.reglement_a_reprendre(cert(montant_retenue=44.130, date_paiement=date(2026, 12, 8)),
+                                    self.cheques((date(2026, 11, 25), 3000.0, 2527.484),
+                                                 (date(2026, 10, 20), 3000.0, 1885.629)), ttc=4414.113)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["reglement"]["name"], "ACC-PAY-0")
+        self.assertEqual(r["regle"], P.REGLE_DERNIER_COMPTE)
+        self.assertTrue(P.regle_sure(r["regle"]))            # la regularisation automatique l'applique seule
+
+    def test_le_dernier_reglement_trop_petit_laisse_la_place_au_precedent(self):
+        """Un complement de 20 DT ne peut pas ceder 44 DT : le dernier qui le PEUT est repris."""
+        r = P.reglement_a_reprendre(cert(montant_retenue=44.130),
+                                    self.cheques((date(2026, 10, 20), 3000.0, 1885.629),
+                                                 (date(2026, 11, 25), 3000.0, 2508.484),
+                                                 (date(2026, 12, 1), 20.0, 20.0)))
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["reglement"]["name"], "ACC-PAY-1")
+
+    def test_une_dette_sur_la_facture_ecarte_la_regle_du_dernier(self):
+        """La regle ne vaut que pour une facture payee SEULEMENT par de l'argent compte. Avec une dette
+        trop petite pour porter la retenue, on ne sait plus ce que le client a retenu : on demande."""
+        lignes = (self.cheques((date(2026, 10, 20), 3000.0, 1885.629), (date(2026, 11, 25), 3000.0, 2508.484))
+                  + [{"name": "ACC-PAY-D", "posting_date": date(2026, 11, 26), "docstatus": 1,
+                      "mode_of_payment": P.MODE_DETTE_DEFAUT, "paid_amount": 20.0, "allocated_amount": 20.0,
+                      "idx": 3}])
+        r = P.reglement_a_reprendre(cert(montant_retenue=44.130), lignes)
+        self.assertFalse(r["ok"])
+        self.assertEqual(len(r["candidats"]), 2)
+
     def test_le_choix_explicite_de_l_utilisateur_prime(self):
         """C'est la sortie du refus precedent : la machine ne tranche pas, l'utilisateur si."""
         r = P.reglement_a_reprendre(cert(), self.reglements(1155.0, 1155.0), choisi="ACC-PAY-1")

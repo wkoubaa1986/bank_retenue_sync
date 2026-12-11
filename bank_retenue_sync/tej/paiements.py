@@ -45,8 +45,9 @@ TOLERANCE_TIMBRE = 0.015
 
 # Les regles qui DESIGNENT le reglement sans arbitrage : les seules que la regularisation automatique
 # de nuit applique (cf. `regulariser_auto`). « choix explicite » n'en fait pas partie par construction.
+REGLE_DERNIER_COMPTE = "dernier reglement compte de la facture"
 REGLES_SURES = ("dette portee par la facture", "seul reglement qui la couvre", "reglement du TTC entier",
-                "reglement du jour declare au portail")
+                "reglement du jour declare au portail", REGLE_DERNIER_COMPTE)
 
 # Fenetre d'anti-doublon : une retenue du meme client au meme montant a moins de deux mois est
 # tres probablement la meme, saisie autrement (sur une commande, a une autre date).
@@ -503,8 +504,9 @@ def reglement_a_reprendre(cert: dict, lignes=None, choisi: str = None, ttc: floa
     4. un reglement tombe A LA DATE EXACTE declaree au portail — le portail date le jour ou le
        client a paye net, et cette date-la ne ment pas.
 
-    Hors de ces quatre cas, on rend la LISTE DES CANDIDATS et on laisse l'humain trancher : mieux
-    vaut une question qu'une ecriture reprise au hasard.
+    Hors de ces cas (et de ceux ajoutes depuis, commentes dans le corps : la dette d'abord, le complement
+    du reglement net, le dernier reglement compte), on rend la LISTE DES CANDIDATS et on laisse l'humain
+    trancher : mieux vaut une question qu'une ecriture reprise au hasard.
     """
     montant = flt(cert.get("montant_retenue"), 3)
     if lignes is None:
@@ -588,6 +590,19 @@ def reglement_a_reprendre(cert: dict, lignes=None, choisi: str = None, ttc: floa
         if len(du_jour) == 1:
             return {"ok": True, "reglement": du_jour[0],
                     "regle": "reglement du jour declare au portail"}
+
+    # 6. LE DERNIER REGLEMENT COMPTE (regle du proprietaire, 11/12/2026 — BEN Sassi BIOAQUA, facture 01864
+    #    soldee par deux cheques de 3 000 DT, certificat de 44,130 reste « sans ecriture »). La facture n'est
+    #    payee QUE par de l'argent compte : aucun montant ne bouge, seule l'imputation d'un reglement est
+    #    decalee de la retenue vers les autres dettes du client — ou, s'il ne doit rien, laissee en avoir
+    #    (cf. `ajuster`). Quel que soit le reglement repris, la dette du client baisse du meme montant : le
+    #    choix n'engage donc pas d'argent. On reprend le DERNIER, celui qui a fini de solder la facture et
+    #    qui la depasse de la retenue. Deux reglements du meme jour ne se departagent pas : on demande.
+    if not toutes and all(c.get("posting_date") for c in candidats):
+        dernier_jour = max(getdate(c["posting_date"]) for c in candidats)
+        derniers = [c for c in candidats if getdate(c["posting_date"]) == dernier_jour]
+        if len(derniers) == 1:
+            return {"ok": True, "reglement": derniers[0], "regle": REGLE_DERNIER_COMPTE}
 
     return {"ok": False,
             "raison": "%s reglements peuvent porter la retenue : lequel corriger ?"
