@@ -13,7 +13,7 @@ import json
 
 import frappe
 from frappe import _
-from frappe.utils import flt
+from frappe.utils import flt, get_datetime
 
 from bank_retenue_sync.bank import classify as C, registry, rules as R
 
@@ -827,22 +827,83 @@ def rattacher_dette_client(cle: str, dettes, motif: str = "") -> dict:
 PREFIXE_ECART_BANCAIRE = "Écart bancaire — "
 
 
-def echeancier_restaure(rows: list, encaissement: str, dettes: list, due_date=None) -> tuple:
+def echeancier_restaure(rows: list, encaissement: str, dettes: list, due_date=None, depuis=None) -> tuple:
     """Ce qu'il faut retirer et remettre dans l'echeancier d'une commande pour DEFAIRE un
     virement : les lignes « Virement » que cet encaissement y a ecrites s'en vont, et chaque dette
     retrouve sa ligne « Dette non payée » du montant d'origine. Fonction pure.
 
-    `rows`   : [{name, mode_of_payment, payment_amount, description}] de la commande ;
-    `dettes` : [{valeur}] les dettes de cette commande portees par le virement.
-    -> (noms des lignes a retirer, lignes a ajouter)."""
+    `rows`   : [{name, mode_of_payment, payment_amount, description, creation}] de la commande ;
+    `dettes` : [{valeur, reste}] les dettes de cette commande portees par le virement ; `reste` =
+               ce que le virement n'a PAS paye (virement partiel), 0 sinon ;
+    `depuis` : creation de l'encaissement.
+    -> (noms des lignes a retirer, lignes a ajouter).
+
+    VIREMENT PARTIEL (11/12/2026) : le traitement a remplace la ligne « Dette non payée » d'origine
+    par la ligne « Virement » de la part payee ET une ligne « Dette non payée » du reste, sans
+    description, posee a l'encaissement. Elle s'en va aussi : sinon la dette d'origine remise
+    s'ajouterait au reste (SAL-ORD-2026-04886 : 608,200 + 304,100 pour une commande de 608,200)."""
     a_retirer = [r["name"] for r in (rows or [])
                  if r.get("mode_of_payment") == "Virement"
                  and encaissement and encaissement in (r.get("description") or "")]
+    for d in dettes or []:
+        reste = round(flt(d.get("reste")), 3)
+        if reste < 0.001:
+            continue
+        for r in rows or []:
+            if (r["name"] not in a_retirer and r.get("mode_of_payment") == "Dette non payée"
+                    and abs(flt(r.get("payment_amount")) - reste) < 0.0005
+                    and not (r.get("description") or "").strip()
+                    and (not depuis or not r.get("creation")
+                         or get_datetime(r["creation"]) >= get_datetime(depuis))):
+                a_retirer.append(r["name"])
+                break
     a_ajouter = [{"mode_of_payment": "Dette non payée", "payment_amount": round(flt(d["valeur"]), 3),
                   "due_date": due_date,
                   "description": "Dette rétablie : rattachement au virement défait (encaissement %s)" % encaissement}
                  for d in (dettes or []) if flt(d.get("valeur")) > 0]
     return a_retirer, a_ajouter
+
+
+def _restes_du_traitement(enc, client: str, lignes: list) -> list:
+    """[(ligne, paiement de reste)] pour chaque dette que ce virement n'a payee qu'EN PARTIE.
+
+    Le traitement de l'encaissement remplace alors la dette par un paiement « Dette non payée »
+    du RESTE (meme client, compte « Dettes - A&S », reference = la commande — ou la piece de la
+    dette d'origine quand elle n'avait pas de commande), cree a l'encaissement. Il faut l'annuler
+    avant de remettre la dette d'origine, sinon le client doit deux fois le reste.
+    Refus (rien n'est touche) si le reste est introuvable ou a depuis ete encaisse ailleurs."""
+    from bank_retenue_sync.encaissement.pending import DETTE_ACCOUNT, already_encaissed_refs
+
+    out, vus, encaisses = [], set(), None
+    for l in lignes:
+        reste = round(flt(l.valeur) - flt(l.valeur_du_cheque), 3)
+        if reste < 0.001:
+            continue
+        cible = l.get("bl")
+        if not cible:
+            _ligne, data = _document_supprime("Payment Entry", l.ref_paiement)
+            refs = (data or {}).get("references") or []
+            cible = refs[0].get("reference_name") if refs else None
+        candidats = frappe.get_all("Payment Entry",
+                                   filters={"party_type": "Customer", "party": client,
+                                            "paid_to": DETTE_ACCOUNT, "docstatus": 1,
+                                            "reference_no": cible or "",
+                                            "creation": [">=", enc.creation]},
+                                   fields=["name", "paid_amount"], order_by="creation asc")
+        nom = next((c.name for c in candidats
+                    if c.name not in vus and abs(flt(c.paid_amount, 3) - reste) < 0.0005), None)
+        if not nom:
+            frappe.throw(_("La dette {0} n'a été payée qu'en partie ({1} sur {2}) et son reste de {3} "
+                           "est introuvable : rien n'a été défait, à reprendre à la main.")
+                         .format(l.ref_paiement, flt(l.valeur_du_cheque, 3), flt(l.valeur, 3), reste))
+        if encaisses is None:
+            encaisses = already_encaissed_refs()
+        if nom in encaisses:
+            frappe.throw(_("Le reste {0} de la dette {1} a depuis été encaissé : défaites d'abord cet "
+                           "encaissement-là. Rien n'a été défait.").format(nom, l.ref_paiement))
+        vus.add(nom)
+        out.append((l, nom))
+    return out
 
 
 def _document_supprime(doctype: str, nom: str):
@@ -1024,6 +1085,8 @@ def defaire_rattachement(cle: str, motif: str = "") -> dict:
                  if frappe.db.exists("Deleted Document", {"deleted_doctype": "Payment Entry",
                                                           "deleted_name": l.ref_paiement,
                                                           "creation": [">=", enc.creation]})}
+    # Restes des dettes payees en partie : cherches AVANT toute annulation (refus = rien de touche).
+    restes = _restes_du_traitement(enc, client, lignes)
     en_place = {}
     for nom in pes:
         pe = frappe.get_doc("Payment Entry", nom)
@@ -1033,6 +1096,14 @@ def defaire_rattachement(cle: str, motif: str = "") -> dict:
         pe.flags.ignore_links = True          # l'encaissement le designe encore : c'est voulu
         pe.cancel()
         trace.append(_("paiement bancaire {0} annulé").format(nom))
+    # 1 bis. Le reste d'une dette payee en partie s'annule : la dette d'origine, remise entiere
+    #    juste apres, le contient deja.
+    for l, nom in restes:
+        pe = frappe.get_doc("Payment Entry", nom)
+        pe.flags.ignore_permissions = True
+        pe.flags.ignore_links = True
+        pe.cancel()
+        trace.append(_("reste de la dette {0} ({1}) annulé : {2}").format(l.ref_paiement, flt(pe.paid_amount, 3), nom))
 
     # 2. Les paiements de dette d'origine reviennent : de la corbeille (imputes a la facture
     #    actuelle de leur commande, a defaut a la commande), ou refaits a partir du paiement
@@ -1083,13 +1154,15 @@ def defaire_rattachement(cle: str, motif: str = "") -> dict:
     par_commande: dict = {}
     for l in lignes:
         if l.get("bl") and frappe.db.exists("Sales Order", l.bl):
-            par_commande.setdefault(l.bl, []).append({"valeur": l.valeur})
+            par_commande.setdefault(l.bl, []).append(
+                {"valeur": l.valeur, "reste": round(flt(l.valeur) - flt(l.valeur_du_cheque), 3)})
     for so_nom, dettes in par_commande.items():
         so = frappe.get_doc("Sales Order", so_nom)
-        rows = [{"name": r.name, "mode_of_payment": r.mode_of_payment,
-                 "payment_amount": r.payment_amount, "description": r.description}
+        rows = [{"name": r.name, "mode_of_payment": r.mode_of_payment, "payment_amount": r.payment_amount,
+                 "description": r.description, "creation": r.creation}
                 for r in so.payment_schedule]
-        a_retirer, a_ajouter = echeancier_restaure(rows, enc.name, dettes, due_date=doc.date)
+        a_retirer, a_ajouter = echeancier_restaure(rows, enc.name, dettes, due_date=doc.date,
+                                                   depuis=enc.creation)
         so.payment_schedule = [r for r in so.payment_schedule if r.name not in a_retirer]
         for a in a_ajouter:
             so.append("payment_schedule", a)

@@ -113,11 +113,46 @@ class TestDefaire(unittest.TestCase):
         retirer, _ = API.echeancier_restaure(rows, "ENC-CELUI-CI", [{"valeur": 100.0}])
         self.assertEqual(retirer, [])
 
+    def test_virement_partiel_la_ligne_du_reste_s_en_va(self):
+        """ENC-10-12-2026-00002 : 304,100 payes sur la dette de 608,200 de SAL-ORD-2026-04886. Le
+        traitement a laisse « Virement 304,1 » + « Dette non payée 304,1 » (sans description)."""
+        rows = [{"name": "ps-reste", "mode_of_payment": "Dette non payée", "payment_amount": 304.1,
+                 "description": None, "creation": "2026-12-10 17:01:39.034965"},
+                {"name": "ps-vir", "mode_of_payment": "Virement", "payment_amount": 304.1,
+                 "description": "Represente 64 [%] du virement recu de FM WATER PLUS dans l'encaissement "
+                                "payement N:ENC-10-12-2026-00002", "creation": "2026-12-10 17:01:39.024311"}]
+        retirer, ajouter = API.echeancier_restaure(rows, "ENC-10-12-2026-00002",
+                                                   [{"valeur": 608.2, "reste": 304.1}], "2026-12-10",
+                                                   depuis="2026-12-10 17:01:37.077781")
+        self.assertEqual(sorted(retirer), ["ps-reste", "ps-vir"])
+        self.assertEqual([(a["mode_of_payment"], a["payment_amount"]) for a in ajouter],
+                         [("Dette non payée", 608.2)])
+
+    def test_une_dette_anterieure_du_meme_montant_reste(self):
+        rows = [{"name": "ps-avant", "mode_of_payment": "Dette non payée", "payment_amount": 304.1,
+                 "description": None, "creation": "2026-12-01 10:00:00"},
+                {"name": "ps-decrite", "mode_of_payment": "Dette non payée", "payment_amount": 304.1,
+                 "description": "Dette rétablie : …", "creation": "2026-12-10 18:00:00"}]
+        retirer, _ = API.echeancier_restaure(rows, "ENC-X", [{"valeur": 608.2, "reste": 304.1}],
+                                             depuis="2026-12-10 17:01:37")
+        self.assertEqual(retirer, [])
+
+    def test_sans_reste_rien_de_plus_ne_s_en_va(self):
+        rows = [{"name": "ps-1", "mode_of_payment": "Dette non payée", "payment_amount": 50.0,
+                 "description": None, "creation": "2026-12-10 18:00:00"}]
+        retirer, _ = API.echeancier_restaure(rows, "ENC-X", [{"valeur": 50.0, "reste": 0}],
+                                             depuis="2026-12-10 17:00:00")
+        self.assertEqual(retirer, [])
+
     def test_le_serveur_remet_tout_en_l_etat(self):
         src = inspect.getsource(API.defaire_rattachement)
         self.assertIn("pe.cancel()", src)
         self.assertIn("_restaurer_paiement_supprime(l.ref_paiement, redirections)", src)
-        self.assertIn("echeancier_restaure(rows, enc.name, dettes, due_date=doc.date)", src)
+        self.assertIn("echeancier_restaure(rows, enc.name, dettes, due_date=doc.date,", src)
+        self.assertIn("depuis=enc.creation)", src)
+        # virement partiel : le reste se cherche AVANT toute annulation, puis s'annule
+        self.assertLess(src.index("restes = _restes_du_traitement(enc, client, lignes)"), src.index("pe.cancel()"))
+        self.assertIn("for l, nom in restes:", src)
         self.assertIn("enc.cancel()", src)
         self.assertIn('frappe.db.delete("Liste Dettes"', src)       # encaissement groupé : lot retiré
         self.assertIn('"reference_doctype": "Sales Invoice"', src)  # refus si imputé sur une facture

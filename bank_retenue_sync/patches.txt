@@ -45,3 +45,5 @@ bank_retenue_sync.patches.alerte_remises_role
 bank_retenue_sync.patches.retenue_ajoutee_facture_jegham
 # Identification bancaire : les ecritures passees sur le dev le 10/12/2026 (deblocages BLOCAVANCE, acompte Jaeco), puis cumul des frais de decembre (frais Aramex, millimes).
 bank_retenue_sync.patches.identification_dev_2026_12_10
+# Virement Sté EGES-PLUS du 10/12/2026 (FT26344PF5YF, 471,600) impute a tort a FM WATER PLUS : defait puis refait sur l'ancienne dette Aramex ACC-PAY-2026-01141 (11/12/2026).
+bank_retenue_sync.patches.virement_eges_plus_20261210
