@@ -47,3 +47,5 @@ bank_retenue_sync.patches.retenue_ajoutee_facture_jegham
 bank_retenue_sync.patches.identification_dev_2026_12_10
 # Virement Sté EGES-PLUS du 10/12/2026 (FT26344PF5YF, 471,600) impute a tort a FM WATER PLUS : defait puis refait sur l'ancienne dette Aramex ACC-PAY-2026-01141 (11/12/2026).
 bank_retenue_sync.patches.virement_eges_plus_20261210
+# SAL-ORD-2026-04964 (NOVATION TECH, 09/12/2026) : majoration carte perdue a la validation ; commande, BL, facture et paiement remis a 286,700, le montant encaisse au terminal (remise BIAT 0030, 11/12/2026).
+bank_retenue_sync.patches.majoration_carte_commande_04964
