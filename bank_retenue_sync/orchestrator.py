@@ -679,6 +679,9 @@ def process_encaissements(insert=True, refresh=True, use_ai=True, movements=None
     aliases.update(party.manual_aliases())
     booked = pending.bank_refs_already_booked([m.get("reference") for m in virements])
     resolver = party_match.resolver(out["diagnostics"]) if use_ai else None
+    # Une dette Aramex ancienne est dans les deux viviers (cf. get_pending_dettes_aramex) : si la remise
+    # d'Aramex arrive enfin dans ce meme passage, elle la prend, et aucun virement ne doit la solder aussi.
+    pend_det = pending.sans_pieces_prises(pend_det, ara_rows)
     vir_lots, d4 = matching.match_virements(movements, pend_det, consumed=consumed["virement"],
                                             booked=booked, ai_resolver=resolver, aliases=aliases)
     out["diagnostics"] += d1 + d2 + d3 + d4 + d5

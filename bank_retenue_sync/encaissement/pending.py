@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 
 import frappe
-from frappe.utils import flt
+from frappe.utils import add_days, flt, getdate
 
 COMPANY = "Aquaworld & Servicing"
 CHEQUE_ACCOUNT = "Chèques - A&S"
@@ -27,6 +27,9 @@ ARAMEX_ACCOUNT = "Livraison Aramex - A&S"
 # de 'Débiteurs' vers ce compte, et il y reste jusqu'a reception du virement.
 DETTE_ACCOUNT = "Dettes - A&S"
 BANK_ACCOUNT = "STE430127B - Zitouna - A&S"
+# Au-dela, une PE Aramex avec n° de suivi encore ouverte n'attend plus la remise d'Aramex : le client
+# peut la regler lui-meme par virement (cf. get_pending_dettes_aramex). Aramex remet en 1 a 2 semaines.
+ARAMEX_DELAI_DETTE_JOURS = 30
 
 # Table enfant (fieldname du Table) -> DocType de la ligne : sert a reper les ref_paiement deja pris.
 _ENCAISSEMENT_CHILD_TABLES = ("Liste Cheque", "Liste Aramex", "Liste Traite Bancaire", "Liste Dettes")
@@ -314,7 +317,8 @@ def _pending_pes(paid_to: str, exclude: set, extractor=None) -> list:
             "paid_to": paid_to,
             "docstatus": 1,
         },
-        fields=["name", "party", "reference_no", "reference_date", "paid_amount", "payment_type", "paid_from"]
+        fields=["name", "party", "reference_no", "reference_date", "posting_date", "paid_amount",
+                "payment_type", "paid_from"]
                + (["custom_impaye_origine"] if avec_origine else []),
         order_by="reference_date asc",
     )
@@ -377,7 +381,7 @@ def get_pending_dettes(exclude: set = None) -> list:
     return out
 
 
-def get_pending_dettes_aramex(exclude: set = None) -> list:
+def get_pending_dettes_aramex(exclude: set = None, aujourd_hui=None) -> list:
     """Reliquats de dette CLIENT restes sur le compte Aramex, sans numero de suivi.
 
     POURQUOI CE VIVIER EXISTE
@@ -393,6 +397,15 @@ def get_pending_dettes_aramex(exclude: set = None) -> list:
 
     LE DISCRIMINANT EST L'ABSENCE DE NUMERO DE SUIVI. Une PE du compte Aramex qui en porte un
     (33 sur 36 en aout 2026) attend une remise d'Aramex et ne doit PAS entrer ici.
+
+    SAUF UNE DETTE ARAMEX ANCIENNE (11/12/2026). Une PE avec n° de suivi encore ouverte
+    `ARAMEX_DELAI_DETTE_JOURS` jours apres sa date, Aramex ne la remettra plus : c'est le client
+    qui la regle, par virement. Cas reel : Sté EGES-PLUS, colis 51330109106 du 11/03/2026
+    (ACC-PAY-2026-01141, 471,600), vire le 10/12/2026 (« VIR TN AUTRE BQ STE E G E S-PLUS ») ; le
+    robot ne voyait aucune dette a ce client et a impute le virement a FM WATER PLUS (mot commun
+    « PLUS »). La PE RESTE sur le compte Aramex (decision du proprietaire : on ne la deplace pas) et
+    reste aussi visible du flux aramex (`get_pending_aramex`) si la remise arrivait malgre tout ;
+    le robot peut seulement la voir quand le client vire lui-meme.
 
     DESTINATION : LA TABLE DETTES, comme n'importe quelle dette
     ----------------------------------------------------------
@@ -412,14 +425,24 @@ def get_pending_dettes_aramex(exclude: set = None) -> list:
     deja prevu pour les dettes a libelle libre.
     """
     exclude = exclude if exclude is not None else already_encaissed_refs()
+    limite = add_days(getdate(aujourd_hui), -ARAMEX_DELAI_DETTE_JOURS)
     out = []
     for pe in _pending_pes(ARAMEX_ACCOUNT, exclude, extractor=_extract_aramex_number):
         if pe.get("numero"):
-            continue
+            depuis = pe.get("posting_date") or pe.get("reference_date")
+            if not depuis or getdate(depuis) > limite:
+                continue          # remise Aramex encore attendue
+            pe["aramex_ancienne"] = 1
         pe["sales_order"] = None
         pe["origine_compte"] = ARAMEX_ACCOUNT
         out.append(pe)
     return out
+
+
+def sans_pieces_prises(dettes: list, lignes: list) -> list:
+    """`dettes` sans celles qu'une ligne d'un autre flux du meme passage encaisse deja (`ref_paiement`)."""
+    prises = {l.get("ref_paiement") for l in lignes or [] if l.get("ref_paiement")}
+    return [d for d in dettes or [] if d["name"] not in prises]
 
 
 def dette_matches_schedule(sales_order: str, valeur: float) -> bool:
