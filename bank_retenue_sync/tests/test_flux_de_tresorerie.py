@@ -10,6 +10,7 @@ import frappe
 from bank_retenue_sync import install
 from bank_retenue_sync.bank_retenue_sync.report.flux_de_tresorerie import flux_de_tresorerie as rapport
 from bank_retenue_sync.bank_retenue_sync.report.flux_de_tresorerie import sources as src
+from bank_retenue_sync.bank_retenue_sync.report.flux_de_tresorerie import simulation as sim
 
 DEBUT = date(2026, 1, 1)
 FIN = date(2026, 3, 31)
@@ -193,6 +194,55 @@ class TestFluxTresorerie(unittest.TestCase):
                 self.assertEqual([s["values"][0] for s in chart["data"]["datasets"]], valeurs)
         vide = rapport.presenter(soldes, [], DEBUT, DEBUT, rapport.TOUS, rapport.JOURNALIER)[1]
         self.assertEqual((vide[0]["variation"], vide[0]["solde"]), (0, 105))
+
+    def test_simulation_duree_ou_fin_inclusive_et_apport_unique(self):
+        fin = date(2026, 1, 31)
+        projets, baisse = sim.lire_scenario(json.dumps({"lignes": [
+            dict(type="Pret", debut="2026-02-28", duree=2, mensualite=30),
+            dict(type="Leasing", debut="2026-03-05", fin="2026-04-05", mensualite=20, apport=70),
+            dict(type="Pret", debut="2027-01-15", duree=2, fin="2027-02-15", mensualite=10.125),
+        ]}), fin)
+        rows = sim.projeter({src.CAISSE: 0}, [mouvement(100000)], DEBUT, fin, [], {}, projets, baisse)
+        self.assertEqual((len(rows), rows[0]["groupe"], rows[-1]["groupe"]), (13, "02/2026", "02/2027"))
+        self.assertEqual([r["variation"] for r in rows[:4]], [70000, -20000, 80000, 100000])
+        self.assertEqual([r["solde"] for r in rows[:3]], [170000, 150000, 230000])
+        self.assertEqual(sum(r["apport"] for r in rows), 70000)
+        self.assertEqual(rows[-1]["nouveaux_prets"], 10125)
+
+    def test_simulation_mois_entame_et_remplacement_des_echeances_historiques(self):
+        historique = [mouvement(100000), mouvement(-10000, poste=src.SALAIRES),
+                      mouvement(-30000, poste=src.PRETS), mouvement(-4000, poste=src.VEHICULES)]
+        historique[1].jour = date(2026, 1, 27)
+        regle = mouvement(-3000, poste=src.VEHICULES)
+        regle.jour = date(2026, 2, 1)
+        arrete = date(2026, 2, 12)
+        plan = [sim.Financement("Leasing", 0, None, 4000), sim.Financement("Pret", 0, sim._mois(DEBUT), 30000)]
+        rows = sim.projeter({}, historique + [regle], DEBUT, arrete, plan, {}, [], 10)
+        self.assertEqual((rows[0]["ouverture"], rows[0]["vehicules"], rows[0]["variation"]), (53000, 1000, -11000))
+        self.assertEqual((rows[1]["entrees"], rows[1]["salaires"], rows[1]["prets"]), (90000, 10000, 0))
+        self.assertEqual(rows[1]["variation"], 76000)
+        self.assertEqual(rows[-1]["vehicules"], 4000)
+
+    def test_simulation_transferts_et_avances_dans_le_solde_seulement(self):
+        flux = [mouvement(15000, poste=src.HORS_CARTE), mouvement(20000, poste=src.TRANSFERT),
+                mouvement(-20000, src.CAISSE, poste=src.TRANSFERT),
+                mouvement(-50000, poste="Avances de financement"), mouvement(90000, piece="AV")]
+        exclus = {(DEBUT, src.JOURNAL, "AV"): 50000}
+        rows = sim.projeter({}, flux, DEBUT, date(2026, 1, 31), [], exclus, [], 0)
+        self.assertEqual((rows[0]["ouverture"], rows[0]["avant"]), (55000, 40000))
+        self.assertEqual(rows[0]["solde"], 95000)
+
+    def test_simulation_refuse_dates_incoherentes_et_montants_invalides(self):
+        projet = dict(type="Pret", debut="2026-04-12", duree=12, mensualite=500)
+        with patch.object(frappe, "throw", side_effect=frappe.ValidationError):
+            for modif in (dict(debut="2026-03-31"), dict(fin="2026-12-01"), dict(duree=0),
+                          dict(duree=2.5), dict(mensualite=-1), dict(apport=-1), dict(mensualite="NaN")):
+                with self.subTest(modif=modif), self.assertRaises(frappe.ValidationError):
+                    sim.lire_scenario({"lignes": [{**projet, **modif}]}, FIN)
+            with self.assertRaises(frappe.ValidationError):
+                sim.lire_scenario({"baisse": 105}, FIN)
+            with self.assertRaises(frappe.ValidationError):
+                sim.projeter({}, [], DEBUT, date(2026, 1, 18), [], {}, [], 0)
 
     def test_acces_banque_et_raccourci(self):
         with patch.object(frappe, "only_for", side_effect=frappe.PermissionError) as acces:

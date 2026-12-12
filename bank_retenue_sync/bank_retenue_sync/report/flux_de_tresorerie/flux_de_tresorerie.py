@@ -10,6 +10,7 @@ from frappe.utils import add_months, getdate
 from bank_retenue_sync.encaissement.pending import COMPANY
 from bank_retenue_sync.install import ROLE_BANQUE
 
+from . import simulation
 from .sources import (
     BANQUE_SEULE, BIAT, CAISSE, COMPTES, HORS_CARTE, POSTES, PRETS, SALAIRES,
     TRANSFERT, TRANSFERTS, VEHICULES, ZITOUNA, millimes, mouvements,
@@ -20,6 +21,7 @@ MOIS = ("Janv.", "Févr.", "Mars", "Avr.", "Mai", "Juin", "Juil.", "Août", "Sep
 TOUS = "Tous les comptes"
 MENSUEL = "Par mois"
 JOURNALIER = "Par jour"
+SIMULATION = "Simulation prêts et leasings"
 PAR_COMPTE = "Par compte"
 PAR_TIERS = "Par bénéficiaire ou contrat"
 DETAIL = "Tous les mouvements"
@@ -345,6 +347,70 @@ def presenter(soldes, lignes, debut, fin, compte, vue, type_graphique=VARIATION)
     return colonnes, tableau, note, graphique, resume
 
 
+def _simulation(soldes, lignes, debut, fin, scenario):
+    nouveaux, baisse = simulation.lire_scenario(scenario, fin)
+    contrats = simulation.contrats_actifs()
+    projections = simulation.projeter(soldes, lignes, debut, fin, contrats,
+                                      simulation.entrees_exceptionnelles(debut, fin), nouveaux, baisse)
+    colonnes = [
+        _col("groupe", "Mois", 135), _argent("avant", "Flux avant projet"),
+        _argent("nouveaux_prets", "Nouveaux prêts"),
+        _col("nouveaux_leasings", "Nouveaux leasings", 155, "Currency", precision=3),
+        _argent("apport", "Apports et frais"), _argent("variation", "Flux après projet"),
+        _argent("solde", "Solde final"), _argent("ouverture", "Solde initial"),
+        _argent("entrees", "Entrées prévues"), _col("sorties", "Sorties hors échéances", 185, "Currency", precision=3),
+        _argent("salaires", "Dont salaires"), _argent("prets", "Prêts existants"),
+        _argent("vehicules", "Leasings existants"), _col("base", "Mois de référence", 150)]
+    tableau = [{k: v / 1000 if isinstance(v, int) else v for k, v in r.items()} for r in projections]
+    graphique = {
+        "type": "bar", "title": "Flux mensuel avant et après projet (DT)",
+        "fieldtype": "Currency", "colors": ["#90a4b8", "#147d91"], "disableEntryAnimation": 1,
+        "data": {"labels": [r["groupe"] for r in tableau],
+                 "datasets": [{"name": titre, "values": [r[cle] for r in tableau]}
+                              for cle, titre in (("avant", "Sans projet"), ("variation", "Avec projet"))]},
+    }
+    pire = min(projections, key=lambda r: r["variation"])
+    bas = min(projections, key=lambda r: r["solde"])
+    deficits = sum(r["variation"] < 0 for r in projections)
+    cumul = sum(r["variation"] for r in projections)
+    resume = [
+        dict(label="Flux toujours positif ?", value="Oui" if pire["variation"] > 0 else "Non", datatype="Data",
+             indicator="Red" if deficits else "Green" if pire["variation"] > 0 else "Orange"),
+        dict(label="Périodes en déficit", value=deficits, datatype="Int", indicator="Red" if deficits else "Green"),
+        _indicateur("Flux le plus bas · " + pire["groupe"], pire["variation"], "Red" if deficits else "Blue"),
+        _indicateur("Flux cumulé", cumul, "Green" if cumul > 0 else "Red"),
+        _indicateur("Solde le plus bas · " + bas["groupe"], bas["solde"], "Red" if bas["solde"] <= 0 else "Blue"),
+        _indicateur("Solde final", projections[-1]["solde"], "Red" if projections[-1]["solde"] <= 0 else "Blue"),
+    ]
+    if not nouveaux:
+        hypothese = "Aucun nouveau financement."
+    elif len(nouveaux) == 1:
+        hypothese = "Un financement ajouté."
+    else:
+        hypothese = f"{len(nouveaux)} financements ajoutés."
+    note = (f"Simulation des trois comptes au {fin:%d/%m/%Y}. {hypothese} "
+            f"Baisse des entrées de {baisse} %. ")
+    if bas["solde"] <= 0:
+        premier = next(r for r in projections if r["solde"] <= 0)
+        note += "Premier solde nul ou négatif en " + premier["groupe"] + ". "
+    else:
+        note += "Tous les soldes de fin de période restent positifs. "
+    note += ("Utilisez « Simuler des financements » pour modifier les échéances."
+             "<details><summary>Hypothèses de la simulation</summary>"
+             "Le flux mesure la variation du mois. Le solde inclut la trésorerie de départ. "
+             "La projection utilise les mois complets de l’historique, le même mois de l’année ou la moyenne à défaut. "
+             "Le mois entamé couvre seulement les jours restants. Les salaires sont inclus. "
+             "Les transferts, avances de financement, déblocages et reprises d’épargne identifiés sont exclus. "
+             "Les échéances historiques sont remplacées par les contrats actifs. "
+             "Chaque projet ajoute les mensualités et l’apport initial, sans recette supplémentaire. "
+             "Cette estimation mensuelle ne mesure pas les découverts en cours de mois.")
+    sans_fin = sum(c.fin is None for c in contrats)
+    if sans_fin:
+        note += f" Contrats sans date de fin maintenus sur toute la projection ({sans_fin})."
+    note += "</details>"
+    return colonnes, tableau, note, graphique, resume
+
+
 def execute(filters=None):
     frappe.only_for(ROLE_BANQUE)
     frappe.has_permission("Company", doc=COMPANY, throw=True)
@@ -356,10 +422,14 @@ def execute(filters=None):
     graphique = filtres.get("graphique") or VARIATION
     if debut < ORIGINE or fin < debut:
         frappe.throw("Choisissez une période valide à partir du 1er janvier 2026.")
-    vues = (*SYNTHESES, PAR_TIERS, DETAIL, INTERNES, A_VERIFIER, *POSTES)
+    vues = (*SYNTHESES, SIMULATION, PAR_TIERS, DETAIL, INTERNES, A_VERIFIER, *POSTES)
     if compte not in (TOUS, *COMPTES) or vue not in vues:
         frappe.throw("Compte ou vue inconnu.")
     if graphique not in GRAPHIQUES:
         frappe.throw("Graphique inconnu.")
+    if vue == SIMULATION and (fin > getdate(frappe.utils.today()) or compte != TOUS):
+        frappe.throw("Choisissez tous les comptes et un historique se terminant au plus tard aujourd’hui.")
     soldes, lignes = mouvements(debut, fin)
+    if vue == SIMULATION:
+        return _simulation(soldes, lignes, debut, fin, filtres.get("scenario"))
     return presenter(soldes, lignes, debut, fin, compte, vue, graphique)
