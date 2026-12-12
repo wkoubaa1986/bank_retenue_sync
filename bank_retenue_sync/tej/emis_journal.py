@@ -284,7 +284,15 @@ def contexte(ligne: str) -> dict:
         "exercice": getdate(doc.date_piece).year if doc.date_piece else None,
         "deja_emis": doc.certificat or None,
         "manques": manques,
+        # Ce que TEJ exigera sur son premier ecran si ce fournisseur n'a jamais ete declare.
+        **_coordonnees(doc.supplier),
     }
+
+
+def _coordonnees(supplier) -> dict:
+    from bank_retenue_sync.tej import emis as E
+
+    return E.coordonnees_fournisseur(supplier)
 
 
 def _lignes_comme_taxes(je) -> list:
@@ -370,6 +378,16 @@ def emettre(ligne: str, dry_run: bool = True) -> dict:
     en_cours = M_depot.en_cours(doc.journal_entry, piece_type="Journal Entry")
     if en_cours:
         return {"statut": "depot en analyse", "depot": M_depot.vue(en_cours), **ctx}
+    # ⚠️ UN DEPOT « A VERIFIER » BLOQUE AUTANT QU'UN DEPOT EN COURS. Il ne bloquait rien ici : le
+    # 11/12/2026, ACC-JV-2026-01182 a ete emise une seconde fois quatre heures apres une premiere
+    # soumission restee sans verdict. Rien n'etait parti ; avec un vrai doute, c'etait un doublon.
+    doutes = M_depot.incertains_de(doc.journal_entry, piece_type="Journal Entry")
+    if doutes:
+        return {"statut": "a verifier", "depot": M_depot.vue(doutes[0]), **ctx}
+    # Le refus connu d'avance se dit tout de suite, pas trois minutes plus tard dans le bandeau.
+    manque = E.coordonnees_exigees(ctx)
+    if manque:
+        return {"statut": "impossible", **ctx, "manques": [manque]}
 
     nom = M_depot.reserver(ctx)
     frappe.db.commit()
@@ -382,9 +400,11 @@ def emettre(ligne: str, dry_run: bool = True) -> dict:
 def executer_soumission(ligne: str, depot_nom: str = None) -> dict:
     """La soumission reelle, hors requete desk. Appelee par `frappe.enqueue`.
 
-    ⚠️ TOUT ECHEC LAISSE LE DEPOT `incertain`, JAMAIS LIBRE. Une erreur ici ne prouve pas que
-    rien n'est parti : le clic « Valider » a pu aboutir avant la panne. Rendre la piece
-    reemettable serait exactement le geste qui declare en double.
+    ⚠️ UN ECHEC LAISSE LE DEPOT `incertain`, JAMAIS LIBRE — SAUF QUAND ON SAIT. Une erreur ici ne
+    prouve pas que rien n'est parti : le clic « Valider » a pu aboutir avant la panne, et rendre
+    la piece reemettable serait le geste qui declare en double. Deux cas font exception, parce
+    que rien n'a pu partir : un refus du portail, et un arret AVANT « Valider » (le service dit
+    a quelle etape il s'est arrete — cf. `emis.classer_echec`).
     """
     from bank_retenue_sync.tej import emis as E
 
@@ -393,14 +413,14 @@ def executer_soumission(ligne: str, depot_nom: str = None) -> dict:
         res = E.emettre(doc.journal_entry, dry_run=False, ctx=contexte(ligne),
                         depot_reserve=depot_nom)
     except Exception as e:
-        if depot_nom:
-            if E.est_un_refus(e):
-                M_depot.marquer(depot_nom, M_depot.REFUSE,
-                                "le portail a refusé la saisie : %s" % str(e)[:400])
-            else:
-                M_depot.marquer(depot_nom, M_depot.INCERTAIN, str(e)[:400])
+        E.classer_echec(depot_nom, e)
         frappe.db.commit()
         raise
+
+    # Revenue sans rien deposer (barriere locale, coordonnees manquantes, reponse muette) : la
+    # reservation ne doit pas rester `en_envoi` trois quarts d'heure puis passer « a verifier ».
+    E.conclure_resultat(depot_nom, res)
+    frappe.db.commit()
 
     reference = res.get("reference") or res.get("certificat")
     if reference:
@@ -492,14 +512,58 @@ def suivre(ligne: str) -> dict:
     # rapporte, sinon la fenetre tournerait indefiniment sur un certificat deja genere.
     rapatrier_certificats()
     doc = frappe.get_doc(DOCTYPE, ligne)
-    depot = M_depot.en_cours(doc.journal_entry, piece_type="Journal Entry")
+    # ⚠️ LE DERNIER DEPOT, PAS SEULEMENT CELUI QUI EST EN COURS. Ne rendre que `en_cours` faisait
+    # disparaitre le depot au moment precis ou il se concluait mal : l'ecran continuait
+    # d'afficher « Ne relancez pas » sans jamais dire que la soumission avait echoue.
+    depot = _depot_affiche(doc.journal_entry)
+    en_envoi = bool(depot) and depot["statut"] == M_depot.EN_ENVOI
     return {
         "statut": doc.statut,
         "certificat": doc.certificat,
         "emis_le": str(doc.emis_le or ""),
         "depot": M_depot.vue(depot) if depot else None,
-        "progression": E_progression(depot) if depot else None,
+        # La progression ne se demande au service que pendant l'envoi : apres, le job est fini.
+        "progression": E_progression(depot) if en_envoi else None,
+        "termine": doc.statut == "Émis" or not depot
+                   or depot["statut"] not in M_depot.EN_COURS,
     }
+
+
+def _depot_affiche(journal_entry):
+    """Le depot dont l'ecran doit parler : celui qui bloque, sinon le dernier. -> dict | None."""
+    bloquant = M_depot.bloquant(journal_entry, piece_type="Journal Entry")
+    if bloquant:
+        return bloquant if isinstance(bloquant, dict) else bloquant.as_dict()
+    return M_depot.dernier(journal_entry, piece_type="Journal Entry")
+
+
+@frappe.whitelist()
+def verifier(journal_entry: str) -> dict:
+    """« Vérifier maintenant » : relit le portail pour le depot qui bloque cette ecriture."""
+    frappe.only_for(["System Manager", "Accounts Manager"])
+    from bank_retenue_sync.tej import emis as E
+
+    depot = M_depot.bloquant(journal_entry, piece_type="Journal Entry")
+    if not depot:
+        return etat(journal_entry)
+    if depot.get("statut") != M_depot.EN_ENVOI:
+        # Rien a demander au portail tant que la tache de fond n'a pas fini : il n'y a pas
+        # encore de depot a suivre.
+        E.suivre_depot(depot if isinstance(depot, dict) else depot.as_dict())
+        frappe.db.commit()
+    rapatrier_certificats()
+    return etat(journal_entry)
+
+
+@frappe.whitelist()
+def lever_doute(journal_entry: str) -> dict:
+    """« J'ai vérifié sur le portail : il n'y a rien » — rend la piece reemettable, apres relecture."""
+    frappe.only_for(["System Manager", "Accounts Manager"])
+    from bank_retenue_sync.tej import emis as E
+
+    res = E.lever_doute(journal_entry, piece_type="Journal Entry")
+    rapatrier_certificats()
+    return {"resultat": res, **etat(journal_entry)}
 
 
 def E_progression(depot):
@@ -620,7 +684,14 @@ def etat(journal_entry: str) -> dict:
     # « À émettre » sur une ligne à laquelle il manque son fournisseur — vu en test.
     _reetat(doc)
     ctx = contexte(journal_entry)
+    depot = None if doc.statut == "Émis" else _depot_affiche(journal_entry)
+    bloque = bool(depot) and depot["statut"] in M_depot.EN_COURS + (M_depot.INCERTAIN,)
     return {
+        "depot": M_depot.vue(depot) if depot else None,
+        # Un depot en cours ou « a verifier » interdit une nouvelle emission : l'ecran le dit au
+        # lieu de reproposer le bouton rouge.
+        "bloque": bloque,
+        "email": ctx.get("email") or "", "telephone": ctx.get("telephone") or "",
         "concernee": True, "ligne": doc.name, "statut": doc.statut,
         "retenue": flt(doc.retenue, 3), "montant_ttc": flt(doc.montant_ttc, 3),
         "fournisseur_lu": doc.fournisseur_lu, "supplier": doc.supplier,
@@ -629,16 +700,20 @@ def etat(journal_entry: str) -> dict:
         "montant_ht": ctx["montant_ht"], "taux_tva": ctx["taux_tva"],
         "operations": ctx["operations"],
         "manques": ctx["manques"],
-        "peut_emettre": not ctx["manques"] and doc.statut != "Émis",
+        "peut_emettre": not ctx["manques"] and doc.statut != "Émis" and not bloque,
     }
 
 
 @frappe.whitelist()
-def completer(journal_entry: str, supplier=None, numero_facture=None) -> dict:
+def completer(journal_entry: str, supplier=None, numero_facture=None,
+              email=None, telephone=None) -> dict:
     """Rattache le fournisseur et le n° de facture depuis la fiche de l'ecriture.
 
     C'est le seul geste que l'ecran peut faire pour debloquer une emission : le matricule, lui,
     se corrige sur la fiche du fournisseur — on ne le recopie pas ici, sinon deux verites.
+
+    `email` / `telephone` : ce que TEJ exige d'un beneficiaire declare pour la premiere fois.
+    Ils s'ecrivent sur la FICHE du fournisseur, jamais sur la ligne — meme regle.
     """
     frappe.only_for(["System Manager", "Accounts Manager"])
     if not frappe.db.exists(DOCTYPE, journal_entry):
@@ -651,6 +726,10 @@ def completer(journal_entry: str, supplier=None, numero_facture=None) -> dict:
         doc.matricule = _matricule(supplier)
     if numero_facture is not None:
         doc.numero_facture = (numero_facture or "").strip()
+    if doc.supplier and ((email or "").strip() or (telephone or "").strip()):
+        from bank_retenue_sync.tej import emis as E
+
+        E.enregistrer_coordonnees(doc.supplier, email, telephone)
     manques = _manques(doc)
     doc.note = " · ".join(manques)
     doc.statut = "Incomplet" if manques else "À émettre"

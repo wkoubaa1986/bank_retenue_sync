@@ -31,6 +31,8 @@ seul cas qu'existe `BRS Depot TEJ` (cf. `tej/depot.py`).
 """
 from __future__ import annotations
 
+import re
+
 import frappe
 from frappe import _
 from frappe.utils import flt, getdate
@@ -281,6 +283,7 @@ def contexte(facture: str) -> dict:
         "exercice": getdate(doc.posting_date).year if doc.posting_date else None,
         "deja_emis": deja,
         "manques": manques,
+        **coordonnees_fournisseur(doc.supplier),
     }
 
 
@@ -488,6 +491,111 @@ def deja_chez_tej(numero: str, mat: str, rafraichir: bool = False):
     return certificat_vivant(numero, mat, certificats_emis(rafraichir=rafraichir))
 
 
+def coordonnees_fournisseur(fournisseur) -> dict:
+    """L'e-mail et le telephone du fournisseur. -> {email, telephone}, chaines vides si inconnus.
+
+    ⚠️ TEJ LES EXIGE POUR UN BENEFICIAIRE DECLARE POUR LA PREMIERE FOIS. Sur l'ecran du
+    beneficiaire, le portail reconnait le matricule puis laisse deux champs obligatoires vides —
+    « email » et « Numero de telephone » — et ne laisse pas continuer sans eux (LA TOLERIE
+    MODERNE, 11/12/2026). Pour un beneficiaire qu'il connait deja, il ne demande rien.
+
+    La fiche d'abord, puis ses contacts, puis ses adresses : la premiere valeur trouvee.
+    """
+    vide = {"email": "", "telephone": ""}
+    if not fournisseur or not frappe.db.exists("Supplier", fournisseur):
+        return vide
+    fiche = frappe.db.get_value("Supplier", fournisseur,
+                                ["email_id", "mobile_no", "supplier_primary_contact"],
+                                as_dict=True) or {}
+    emails, telephones = [fiche.get("email_id")], [fiche.get("mobile_no")]
+    liens = frappe.get_all("Dynamic Link",
+                           filters={"link_doctype": "Supplier", "link_name": fournisseur,
+                                    "parenttype": ["in", ("Contact", "Address")]},
+                           fields=["parent", "parenttype"], order_by="creation")
+    contacts = [l.parent for l in liens if l.parenttype == "Contact"]
+    if fiche.get("supplier_primary_contact"):
+        contacts.insert(0, fiche["supplier_primary_contact"])
+    for contact in contacts:
+        c = frappe.db.get_value("Contact", contact, ["email_id", "mobile_no", "phone"],
+                                as_dict=True) or {}
+        emails.append(c.get("email_id"))
+        telephones += [c.get("mobile_no"), c.get("phone")]
+    for adresse in [l.parent for l in liens if l.parenttype == "Address"]:
+        a = frappe.db.get_value("Address", adresse, ["email_id", "phone"], as_dict=True) or {}
+        emails.append(a.get("email_id"))
+        telephones.append(a.get("phone"))
+    premier = lambda valeurs: next((str(v).strip() for v in valeurs if (v or "").strip()), "")
+    return {"email": premier(emails), "telephone": premier(telephones)}
+
+
+def enregistrer_coordonnees(fournisseur, email=None, telephone=None) -> dict:
+    """Pose l'e-mail et le telephone saisis depuis la piece sur la fiche du fournisseur. -> dict.
+
+    Sur la FICHE, pas sur la piece : c'est au fournisseur qu'ils appartiennent, et la prochaine
+    piece du meme fournisseur ne doit pas les redemander. On ne remplace jamais une valeur par
+    du vide.
+    """
+    valeurs = {}
+    if (email or "").strip():
+        email = email.strip()
+        if not frappe.utils.validate_email_address(email):
+            frappe.throw(_("L'e-mail « {0} » n'est pas valable.").format(email))
+        valeurs["email_id"] = email
+    if (telephone or "").strip():
+        telephone = telephone.strip()
+        if len(re.sub(r"\D", "", telephone)) < 8:
+            frappe.throw(_("Le téléphone « {0} » est trop court : 8 chiffres au moins.")
+                         .format(telephone))
+        valeurs["mobile_no"] = telephone
+    if valeurs and fournisseur and frappe.db.exists("Supplier", fournisseur):
+        frappe.db.set_value("Supplier", fournisseur, valeurs)
+    return coordonnees_fournisseur(fournisseur)
+
+
+def beneficiaire_nouveau(mat: str, certs) -> bool:
+    """Ce matricule n'a-t-il encore AUCUN certificat chez TEJ ? Fonction pure.
+
+    L'export des certificats emis est complet (son contrat le dit) : un matricule qui n'y figure
+    sous aucun etat n'a jamais ete declare par nous, et c'est a lui que le portail demandera un
+    e-mail et un telephone.
+    """
+    cible = matricule.normaliser(mat)
+    return bool(cible) and not any((c.get("beneficiaire") or "") == cible for c in certs or [])
+
+
+def coordonnees_manquantes(ctx: dict) -> str:
+    """Ce qu'il manque pour declarer un NOUVEAU beneficiaire, en clair, ou "". Fonction pure."""
+    manque = [nom for cle, nom in (("email", _("son e-mail")), ("telephone", _("son téléphone")))
+              if not (ctx.get(cle) or "").strip()]
+    if not manque:
+        return ""
+    return _("{0} est déclaré sur TEJ pour la première fois : le portail exige {1}. "
+             "Renseignez-les ici ou sur la fiche du fournisseur.").format(
+                 ctx.get("fournisseur_nom") or ctx.get("fournisseur") or _("Ce fournisseur"),
+                 _(" et ").join(manque))
+
+
+def coordonnees_exigees(ctx: dict) -> str:
+    """Ce que TEJ exigera et qu'on n'a pas, SANS mettre le robot en route, ou "". Ne leve jamais.
+
+    Le controle qui fait foi est dans `emettre`, sur l'export FRAIS. Celui-ci le devance d'un
+    geste : il lit l'export que le service detient deja (aucune session sur le portail) pour dire
+    tout de suite, a celui qui clique, qu'il manque un e-mail ou un telephone — plutot que par
+    une ligne « rien n'a ete soumis » trois minutes plus tard. Un export vieilli ne peut que
+    faire paraitre « nouveau » un beneficiaire declare depuis : on demande alors des coordonnees
+    dont le portail se serait passe, jamais l'inverse. Service injoignable : on ne dit rien, et
+    le controle d'`emettre` tranchera.
+    """
+    if not coordonnees_manquantes(ctx):
+        return ""
+    try:
+        certs = certificats_emis()
+    except Exception:
+        frappe.clear_last_message()
+        return ""
+    return coordonnees_manquantes(ctx) if beneficiaire_nouveau(ctx.get("matricule"), certs) else ""
+
+
 def charge_utile(ctx: dict, date_paiement=None) -> dict:
     """Le corps envoye au service. Pure : c'est elle qu'on relit avant de soumettre.
 
@@ -500,9 +608,14 @@ def charge_utile(ctx: dict, date_paiement=None) -> dict:
     """
     operations = ctx.get("operations") or [{"montant_ht": ctx["montant_ht"],
                                             "taux_tva": ctx["taux_tva"]}]
+    beneficiaire = {"type_identifiant": "Matricule fiscal", "identifiant": ctx["matricule"]}
+    # Les coordonnees ne partent que si on les a : le service les ignore pour un beneficiaire
+    # que le portail connait, et le corps reste celui d'avant pour toutes les pieces qui passaient.
+    for cle in ("email", "telephone"):
+        if (ctx.get(cle) or "").strip():
+            beneficiaire[cle] = ctx[cle].strip()
     return {
-        "beneficiaire": {"type_identifiant": "Matricule fiscal",
-                         "identifiant": ctx["matricule"]},
+        "beneficiaire": beneficiaire,
         "date_paiement": str(date_paiement or ctx["date_paiement"]),
         "numero_chez_declarant": ctx["bill_no"],
         "operations": [{
@@ -583,6 +696,11 @@ def emettre(facture: str, dry_run: bool = True, date_paiement=None,
     en_cours = M_depot.en_cours(facture, sauf=depot_reserve)
     if en_cours:
         return {"statut": "depot en analyse", "depot": M_depot.vue(en_cours), **ctx}
+    # ⚠️ ET UN DOUTE BLOQUE AUTANT. Un depot `incertain` est une declaration dont on ne sait pas
+    # si elle est partie : la rejouer avant de l'avoir tranche est le geste qui declare en double.
+    doutes = M_depot.incertains_de(facture, sauf=depot_reserve)
+    if doutes:
+        return {"statut": "a verifier", "depot": M_depot.vue(doutes[0]), **ctx}
 
     # ⚠️ TROISIEME BARRIERE, ET LA SEULE QUI FASSE FOI. Les deux premieres sont locales — le PDF
     # attache a la facture, la cle d'idempotence du service — et toutes deux ont un angle mort :
@@ -594,6 +712,15 @@ def emettre(facture: str, dry_run: bool = True, date_paiement=None,
     doublon = certificat_vivant(ctx["bill_no"], ctx["matricule"], certs)
     if doublon:
         return {"statut": "deja chez tej", "doublon": doublon, **ctx}
+    # ⚠️ UN BENEFICIAIRE JAMAIS DECLARE NE PASSE PAS SANS E-MAIL NI TELEPHONE. Le portail les exige
+    # sur son premier ecran ; partir sans eux, c'est faire tourner le robot plusieurs minutes pour
+    # un refus connu d'avance (deux fois le 11/12/2026 sur ACC-JV-2026-01182). L'export qu'on
+    # vient de lire dit qui est nouveau : aucun appel de plus.
+    ctx["nouveau_beneficiaire"] = beneficiaire_nouveau(ctx["matricule"], certs)
+    if ctx["nouveau_beneficiaire"]:
+        manque = coordonnees_manquantes(ctx)
+        if manque:
+            return {"statut": "impossible", **ctx, "manques": [manque]}
     # ⚠️ « PAS TROUVE » N'EST PAS « PAS DE DOUBLON » — MAIS LA QUESTION EST QUAND L'EXPORT A ETE
     # GENERE, PAS CE QU'IL CONTIENT. L'export du portail est toujours complet ; ce qu'il ignore,
     # c'est ce qui a ete emis DEPUIS sa generation. Comparer la date de ses lignes a celle de la
@@ -672,6 +799,131 @@ def est_un_refus(message) -> bool:
     """
     texte = str(message or "").lower()
     return any(m in texte for m in MARQUEURS_REFUS)
+
+
+#: Ce que dit le service quand il est CERTAIN que rien n'est parti : la panne a eu lieu avant le
+#: clic sur « Valider » (service a partir du 12/12/2026).
+MARQUEURS_NON_SOUMIS = ("rien n'a ete soumis a tej", "rien n’a ete soumis a tej")
+
+#: Le service annonce l'etape « soumission » a 95 % JUSTE AVANT de cliquer « Valider ». En deca,
+#: le formulaire etait encore en cours de remplissage : aucune declaration n'a pu partir.
+PCT_VALIDER = 95
+
+
+def arret_avant_valider(job) -> str:
+    """L'etape ou le job de creation s'est arrete AVANT « Valider », ou "". Fonction pure.
+
+    ⚠️ C'EST LE SERVICE QUI SAIT OU IL S'EST ARRETE, ET PERSONNE NE LE LISAIT. `GET /jobs/{id}`
+    rend `progress = {step, pct}` : connexion 10, ouverture 20, beneficiaire 30, en-tete 40,
+    operations jusqu'a 80, soumission 95. Un job en echec a 30 % n'a jamais vu le bouton
+    « Valider » — le classer « a verifier sur le portail » envoyait l'utilisateur y chercher une
+    declaration qui n'a pas pu exister, et bloquait la piece sans issue.
+
+    Rend "" des qu'on ne sait pas : job encore en cours, reussi, sans progression, ou arrive a
+    l'etape de soumission. Le doute reste alors entier.
+    """
+    job = job or {}
+    if (job.get("status") or "") != "failed":
+        return ""
+    prog = job.get("progress") or {}
+    etape, pct = str(prog.get("step") or "").strip(), prog.get("pct")
+    if not etape or pct is None:
+        return ""
+    try:
+        pct = float(pct)
+    except (TypeError, ValueError):
+        return ""
+    if pct >= PCT_VALIDER or "soumission" in etape.lower():
+        return ""
+    return etape
+
+
+def motif_non_soumis(erreur, job=None) -> str:
+    """Pourquoi on est CERTAIN que rien n'a ete soumis, en clair, ou "". Fonction pure.
+
+    Deux preuves, et une seule suffit : le service le dit lui-meme (`MARQUEURS_NON_SOUMIS`), ou
+    son job s'est arrete avant l'etape de soumission (`arret_avant_valider`).
+    """
+    texte = str(erreur or "").strip()
+    detail = texte.split(" failed : ", 1)[-1][:300]
+    if any(m in texte.lower() for m in MARQUEURS_NON_SOUMIS):
+        return detail
+    etape = arret_avant_valider(job)
+    if not etape:
+        return ""
+    motif = _("le robot s'est arrêté à l'étape « {0} », avant « Valider »").format(etape)
+    # Le message du service d'avant le 12/12/2026 accusait le matricule ; la capture du portail
+    # montrait un matricule RECONNU et deux champs obligatoires vides.
+    if "non resolu par tej" in texte.lower():
+        motif += _(" — pour un bénéficiaire déclaré pour la première fois, TEJ exige son e-mail "
+                   "et son téléphone : renseignez-les puis relancez")
+    elif detail:
+        motif += " — " + detail
+    return motif[:420]
+
+
+def lire_job(job_id) -> dict:
+    """Le job du service, ou {} si on ne peut pas le lire. Ne leve jamais."""
+    if not job_id:
+        return {}
+    import requests
+
+    from bank_retenue_sync.bank.movements import _base_url, _headers
+
+    try:
+        r = requests.get(_base_url() + "/jobs/%s" % job_id, headers=_headers(), timeout=30)
+        r.raise_for_status()
+        return r.json() or {}
+    except Exception:
+        frappe.clear_last_message()
+        return {}
+
+
+def classer_echec(depot_nom, erreur) -> str:
+    """Conclut la ligne de depot apres une soumission en echec. -> le statut pose.
+
+    Trois issues, de la plus sure a la moins sure :
+    - REFUSE : le portail a examine la saisie et l'a rejetee apres « Valider » ;
+    - ECHEC : rien n'a ete soumis, c'est prouve (`motif_non_soumis`) — la piece se reemet ;
+    - INCERTAIN : tout le reste. Le clic a pu aboutir avant la panne, la piece reste bloquee.
+    """
+    if not depot_nom:
+        return ""
+    if est_un_refus(erreur):
+        M_depot.marquer(depot_nom, M_depot.REFUSE,
+                        "le portail a refusé la saisie : %s" % str(erreur)[:400])
+        return M_depot.REFUSE
+    job = lire_job(frappe.db.get_value(M_depot.DOCTYPE, depot_nom, "job_creation"))
+    motif = motif_non_soumis(erreur, job)
+    if motif:
+        M_depot.marquer(depot_nom, M_depot.ECHEC, "rien n'a été soumis à TEJ : %s" % motif)
+        return M_depot.ECHEC
+    M_depot.marquer(depot_nom, M_depot.INCERTAIN,
+                    "la soumission a échoué : %s — vérifier sur le portail avant tout "
+                    "nouveau geste" % str(erreur)[:300])
+    return M_depot.INCERTAIN
+
+
+def conclure_resultat(depot_nom, res) -> None:
+    """Conclut la ligne reservee quand la soumission est REVENUE sans avoir rien depose.
+
+    Commun aux factures et aux ecritures : sans lui, une ecriture refusee par une barriere
+    locale gardait sa reservation `en_envoi` pendant 45 minutes, puis passait « a verifier ».
+    """
+    if not depot_nom:
+        return
+    statut = (res or {}).get("statut")
+    # ⚠️ « depot en analyse » N'EST PAS DANS CETTE LISTE, ET NE DOIT JAMAIS Y ENTRER : c'est aussi
+    # ce que rend une soumission REUSSIE dont TEJ n'a pas fini l'analyse — le cas nominal.
+    if statut in ("impossible", "deja emis", "deja chez tej", "a verifier"):
+        detail = "; ".join((res or {}).get("manques") or []) or statut
+        M_depot.marquer(depot_nom, M_depot.ECHEC, "rien n'a été soumis (%s)" % detail)
+    elif statut == "non soumis":
+        M_depot.marquer(depot_nom, M_depot.ECHEC,
+                        "le portail n'a rien enregistré : ni référence, ni dépôt")
+    elif statut == "incertain":
+        M_depot.marquer(depot_nom, M_depot.INCERTAIN,
+                        "réponse inexploitable du service — vérifier sur le portail")
 
 
 def progression(depot_ligne) -> dict:
@@ -1086,6 +1338,12 @@ def soumettre(facture, date_paiement=None):
     en_cours = M_depot.en_cours(facture)
     if en_cours:
         return {"statut": "depot en analyse", "depot": M_depot.vue(en_cours), **ctx}
+    doutes = M_depot.incertains_de(facture)
+    if doutes:
+        return {"statut": "a verifier", "depot": M_depot.vue(doutes[0]), **ctx}
+    manque = coordonnees_exigees(ctx)
+    if manque:
+        return {"statut": "impossible", **ctx, "manques": [manque]}
 
     # La ligne porte la date DECLAREE, pas la date de comptabilisation : c'est elle qui part au
     # portail, donc la seule sous laquelle TEJ connait ce depot (cf. `contexte_reserve`).
@@ -1111,32 +1369,18 @@ def executer_soumission(facture, date_paiement=None, depot_nom=None) -> dict:
                       depot_reserve=depot_nom)
     except Exception as e:
         if depot_nom:
-            # ⚠️ UN REFUS DU PORTAIL N'EST PAS UNE PANNE. TEJ a examiné la saisie et l'a rejetée :
-            # rien n'est parti, et laisser la facture bloquée sur un `incertain` ferait courir
-            # l'utilisateur au portail pour y constater qu'il n'y a rien. Toute AUTRE erreur reste
-            # `incertain` — le clic a pu aboutir avant la panne.
-            if est_un_refus(e):
-                M_depot.marquer(depot_nom, M_depot.REFUSE,
-                                "le portail a refusé la saisie : %s" % str(e)[:400])
-            else:
-                M_depot.marquer(depot_nom, M_depot.INCERTAIN,
-                                "la soumission a échoué : %s — vérifier sur le portail avant tout "
-                                "nouveau geste" % str(e)[:300])
+            # ⚠️ UN REFUS DU PORTAIL N'EST PAS UNE PANNE, ET UN ARRET AVANT « VALIDER » NON PLUS.
+            # Dans les deux cas rien n'est parti, et laisser la facture bloquée sur un `incertain`
+            # ferait courir l'utilisateur au portail pour y constater qu'il n'y a rien. Toute
+            # AUTRE erreur reste `incertain` — le clic a pu aboutir avant la panne.
+            classer_echec(depot_nom, e)
             frappe.db.commit()
         frappe.log_error(title="Soumission TEJ %s" % facture, message=frappe.get_traceback())
         raise
 
     # Un refus des barrières locales n'a rien envoyé : la réservation n'a plus lieu d'être.
-    if res.get("statut") in ("impossible", "deja emis", "deja chez tej") and depot_nom:
-        M_depot.marquer(depot_nom, M_depot.ECHEC,
-                        "rien n'a été soumis (%s)" % res.get("statut"))
-    elif res.get("statut") == "non soumis" and depot_nom:
-        M_depot.marquer(depot_nom, M_depot.ECHEC,
-                        "le portail n'a rien enregistré : ni référence, ni dépôt")
-    elif res.get("statut") == "incertain" and depot_nom:
-        M_depot.marquer(depot_nom, M_depot.INCERTAIN,
-                        "réponse inexploitable du service — vérifier sur le portail")
-    elif res.get("statut") == "soumis" and res.get("reference"):
+    conclure_resultat(depot_nom, res)
+    if res.get("statut") == "soumis" and res.get("reference"):
         try:
             res["pdf"] = attacher_pdf(facture, res["reference"])
         except Exception as e:
@@ -1274,6 +1518,31 @@ def _sans_certificat(statut_courant) -> str:
 
 
 def suivre_depot(ligne, lire_export=None) -> dict:
+    """Le suivi d'UN depot, et la sortie d'un doute qui n'en etait pas un. -> dict.
+
+    ⚠️ UN `incertain` DONT LE JOB S'EST ARRETE AVANT « VALIDER » N'EST PAS UN DOUTE. Le portail
+    et l'export sont interroges D'ABORD (`_suivre_depot`) : si un certificat existe — parce qu'il
+    a ete cree a la main entre-temps — la ligne se conclut `genere`. Ce n'est que si personne n'a
+    rien trouve qu'on relit le job de creation : arrete a l'etape du beneficiaire, il n'a rien pu
+    declarer, et la ligne passe « rien n'a ete soumis » au lieu de bloquer la piece a vie
+    (DEP-2026-02304 et -02312, ACC-JV-2026-01182).
+    """
+    res = _suivre_depot(ligne, lire_export)
+    if (res or {}).get("statut") != M_depot.INCERTAIN:
+        return res
+    nom = ligne["name"] if isinstance(ligne, dict) else ligne.name
+    job = (ligne.get("job_creation") if isinstance(ligne, dict) else ligne.job_creation) \
+        or frappe.db.get_value(M_depot.DOCTYPE, nom, "job_creation")
+    lu = lire_job(job)
+    motif = motif_non_soumis(lu.get("error"), lu)
+    if not motif:
+        return res
+    message = "rien n'a été soumis à TEJ : %s" % motif
+    M_depot.marquer(nom, M_depot.ECHEC, message)
+    return {"depot": nom, "statut": M_depot.ECHEC, "message": message}
+
+
+def _suivre_depot(ligne, lire_export=None) -> dict:
     """Demande a TEJ ou en est UN depot, et conclut s'il est genere. -> dict.
 
     ⚠️ RIEN N'EST RESOUMIS ICI. La route de statut est en lecture seule au contrat ; c'est
@@ -1396,6 +1665,61 @@ def verifier_depots(limite: int = 20) -> dict:
     return {"perdus": len(perdus), "examines": len(a_suivre),
             "generes": len([r for r in out if r.get("statut") == M_depot.GENERE]),
             "details": out}
+
+
+def verifier_depots_recents() -> dict:
+    """Relit de pres les depots qu'on vient de soumettre. Point d'entree du cron de 5 minutes.
+
+    Ne coute RIEN quand rien n'attend (une requete locale). Sinon, memes gestes que le passage
+    regulier, en lecture seule cote portail : la route de statut, puis l'export deja genere.
+    """
+    a_suivre = M_depot.recents_a_suivre()
+    if not a_suivre:
+        return {"examines": 0, "details": []}
+    lire_export = export_du_passage()
+    out = []
+    for ligne in a_suivre:
+        out.append(suivre_depot(ligne, lire_export))
+        frappe.db.commit()
+    return {"examines": len(a_suivre), "details": out}
+
+
+def lever_doute(facture, piece_type=None) -> dict:
+    """« J'ai regarde le portail : il n'y a rien. » -> dict. La seule sortie A LA MAIN d'un doute.
+
+    ⚠️ ON NE CROIT PAS SUR PAROLE, ON RELIT D'ABORD. L'export des certificats emis est REGENERE,
+    puis le portail est interroge sur le depot : si un certificat ou un depot en analyse existe,
+    le doute se conclut tout seul dans le bon sens et rien n'est abandonne. Ce n'est que lorsque
+    ni l'un ni l'autre ne porte cette piece que la ligne passe `abandonne` — au nom de celui qui
+    l'a demande, parce que c'est lui qui rend la piece reemettable.
+    """
+    doutes = M_depot.incertains_de(facture, piece_type=piece_type)
+    if not doutes:
+        return {"statut": "aucun doute", "leves": 0}
+    certs = certificats_emis(rafraichir=True)
+    leves = []
+    for ligne in doutes:
+        cert = certificat_du_portail(ligne, certs)
+        if cert and cert.get("reference"):
+            return _conclure_genere(
+                ligne["name"], ligne["facture"], ligne.get("piece_type") or "Purchase Invoice",
+                cert["reference"],
+                "certificat retrouvé dans l'export des certificats émis du portail (état %s)"
+                % (cert.get("etat") or "?"), source="export")
+        vu = M_depot.interroger(ligne)
+        if vu.get("statut") in (M_depot.GENERE, M_depot.EN_ANALYSE):
+            # Le portail connait un depot ou un certificat : le suivi normal le conclura.
+            res = suivre_depot(ligne, lambda: certs)
+            frappe.db.commit()
+            return {"statut": "a suivre", "depot": ligne["name"],
+                    "message": vu.get("message") or "", "suivi": res}
+        M_depot.marquer(ligne["name"], M_depot.ABANDONNE,
+                        "doute levé par %s le %s : ni certificat ni dépôt pour cette pièce sur "
+                        "le portail (export régénéré et dépôts de la période relus)"
+                        % (frappe.session.user, frappe.utils.now_datetime().strftime("%d/%m/%Y %H:%M")))
+        leves.append(ligne["name"])
+    frappe.db.commit()
+    return {"statut": "leve", "leves": len(leves), "depots": leves}
 
 
 @frappe.whitelist()

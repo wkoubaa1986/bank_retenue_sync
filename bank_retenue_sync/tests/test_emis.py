@@ -1126,3 +1126,393 @@ class TestDateDeLaLigneDeDepot(unittest.TestCase):
 
     def test_le_reste_du_contexte_voyage_intact(self):
         self.assertEqual(self._r("2026-08-13")["bill_no"], "26FA01134")
+
+
+class TestArretAvantValider(unittest.TestCase):
+    """`emis.arret_avant_valider` : ou le robot s'est arrete, quand c'est AVANT « Valider ».
+
+    Le cas fondateur est ACC-JV-2026-01182 (prod, 11/12/2026) : deux jobs en echec a l'etape
+    « beneficiaire », 30 %, classes « a verifier sur le portail ». Rien n'avait pu partir : TEJ
+    n'enregistre une declaration qu'au clic sur « Valider », annonce a 95 %.
+    """
+
+    def _a(self, job):
+        from bank_retenue_sync.tej.emis import arret_avant_valider
+        return arret_avant_valider(job)
+
+    def test_un_echec_a_l_etape_du_beneficiaire_n_a_rien_soumis(self):
+        self.assertEqual(self._a({"status": "failed",
+                                  "progress": {"step": "beneficiaire", "pct": 30}}),
+                         "beneficiaire")
+
+    def test_un_echec_pendant_les_operations_n_a_rien_soumis(self):
+        self.assertEqual(self._a({"status": "failed",
+                                  "progress": {"step": "operation 2/2", "pct": 80}}),
+                         "operation 2/2")
+
+    def test_un_echec_a_l_etape_de_soumission_laisse_le_doute(self):
+        """95 % s'annonce JUSTE AVANT le clic : a partir de la, il a pu aboutir."""
+        self.assertEqual(self._a({"status": "failed",
+                                  "progress": {"step": "soumission", "pct": 95}}), "")
+        self.assertEqual(self._a({"status": "failed",
+                                  "progress": {"step": "confirmation", "pct": 97}}), "")
+
+    def test_le_mot_soumission_suffit_meme_sous_95(self):
+        self.assertEqual(self._a({"status": "failed",
+                                  "progress": {"step": "Soumission du depot", "pct": 90}}), "")
+
+    def test_un_job_qui_n_a_pas_echoue_ne_prouve_rien(self):
+        for statut in ("running", "queued", "succeeded", "", None):
+            self.assertEqual(self._a({"status": statut,
+                                      "progress": {"step": "beneficiaire", "pct": 30}}), "")
+
+    def test_sans_progression_on_ne_conclut_pas(self):
+        self.assertEqual(self._a({"status": "failed"}), "")
+        self.assertEqual(self._a({"status": "failed", "progress": {"step": "", "pct": 30}}), "")
+        self.assertEqual(self._a({"status": "failed",
+                                  "progress": {"step": "beneficiaire", "pct": None}}), "")
+        self.assertEqual(self._a({"status": "failed",
+                                  "progress": {"step": "beneficiaire", "pct": "?"}}), "")
+        self.assertEqual(self._a(None), "")
+        self.assertEqual(self._a({}), "")
+
+
+class TestMotifNonSoumis(unittest.TestCase):
+    """`emis.motif_non_soumis` : la preuve que rien n'est parti, en clair."""
+
+    JOB = {"status": "failed", "progress": {"step": "beneficiaire", "pct": 30}}
+
+    def _m(self, erreur, job=None):
+        from bank_retenue_sync.tej.emis import motif_non_soumis
+        return motif_non_soumis(erreur, job)
+
+    def test_le_service_le_dit_lui_meme(self):
+        motif = self._m("job jb_1 failed : CertCreateError: Rien n'a ete soumis a TEJ : le "
+                        "beneficiaire 1486928W est declare pour la premiere fois")
+        self.assertTrue(motif.startswith("CertCreateError: Rien n'a ete soumis a TEJ"))
+
+    def test_l_ancien_message_du_service_est_explique(self):
+        """« non resolu par TEJ » accusait le matricule ; le portail l'avait reconnu et
+        attendait un e-mail et un telephone."""
+        motif = self._m("CertCreateError: Beneficiaire '1486928W' non resolu par TEJ "
+                        "(Continuer reste desactive)", self.JOB)
+        self.assertIn("« beneficiaire »", motif)
+        self.assertIn("e-mail", motif)
+        self.assertIn("téléphone", motif)
+
+    def test_un_autre_arret_avant_valider_porte_l_erreur_du_service(self):
+        motif = self._m("TimeoutError: wizard introuvable",
+                        {"status": "failed", "progress": {"step": "ouverture du wizard",
+                                                          "pct": 20}})
+        self.assertIn("« ouverture du wizard »", motif)
+        self.assertIn("wizard introuvable", motif)
+
+    def test_sans_preuve_pas_de_motif(self):
+        self.assertEqual(self._m("TimeoutError: confirmation illisible",
+                                 {"status": "failed",
+                                  "progress": {"step": "soumission", "pct": 95}}), "")
+        self.assertEqual(self._m("ConnectionError: service injoignable"), "")
+        self.assertEqual(self._m(None, None), "")
+
+
+class TestBeneficiaireNouveau(unittest.TestCase):
+    """`emis.beneficiaire_nouveau` et `coordonnees_manquantes` : ce que TEJ exige la premiere fois."""
+
+    CERTS = [{"beneficiaire": "1802542W", "numero": "26FA01134", "etat": "VALIDÉE"},
+             {"beneficiaire": "0974450N", "numero": "108", "etat": "ANNULÉE"}]
+
+    def test_un_matricule_absent_de_l_export_est_nouveau(self):
+        from bank_retenue_sync.tej.emis import beneficiaire_nouveau
+        self.assertTrue(beneficiaire_nouveau("1486928W", self.CERTS))
+        self.assertTrue(beneficiaire_nouveau("1486928W", []))
+
+    def test_un_matricule_deja_declare_ne_l_est_pas_meme_annule(self):
+        """Le portail connait le beneficiaire des qu'un certificat a existe, quel que soit son
+        etat : il ne redemandera pas ses coordonnees."""
+        from bank_retenue_sync.tej.emis import beneficiaire_nouveau
+        self.assertFalse(beneficiaire_nouveau("1802542W", self.CERTS))
+        self.assertFalse(beneficiaire_nouveau("974450 / N / A / C / 000", self.CERTS))
+
+    def test_sans_matricule_lisible_on_ne_dit_pas_nouveau(self):
+        from bank_retenue_sync.tej.emis import beneficiaire_nouveau
+        self.assertFalse(beneficiaire_nouveau("", self.CERTS))
+        self.assertFalse(beneficiaire_nouveau(None, self.CERTS))
+
+    def test_les_deux_coordonnees_manquent(self):
+        from bank_retenue_sync.tej.emis import coordonnees_manquantes
+        texte = coordonnees_manquantes({"fournisseur_nom": "LA TOLERIE MODERNE"})
+        self.assertIn("LA TOLERIE MODERNE", texte)
+        self.assertIn("e-mail", texte)
+        self.assertIn("téléphone", texte)
+
+    def test_une_seule_coordonnee_manque(self):
+        from bank_retenue_sync.tej.emis import coordonnees_manquantes
+        texte = coordonnees_manquantes({"email": "compta@tolerie.tn", "telephone": "  "})
+        self.assertNotIn("e-mail", texte)
+        self.assertIn("téléphone", texte)
+
+    def test_rien_ne_manque(self):
+        from bank_retenue_sync.tej.emis import coordonnees_manquantes
+        self.assertEqual(coordonnees_manquantes({"email": "a@b.tn", "telephone": "71234567"}), "")
+
+
+class TestCoordonneesDansLaChargeUtile(unittest.TestCase):
+    """`emis.charge_utile` : l'e-mail et le telephone ne partent que si on les a."""
+
+    CTX = TestChargeUtile.CTX
+
+    def _c(self, ctx):
+        from unittest import mock
+
+        from bank_retenue_sync.tej import emis
+        with mock.patch.object(emis, "type_operation", return_value="Honoraires"), \
+             mock.patch.object(emis, "operation", return_value="soumis à l'IS au taux de 15%"):
+            return emis.charge_utile(ctx)
+
+    def test_sans_coordonnees_le_beneficiaire_est_celui_d_avant(self):
+        for ctx in (self.CTX, dict(self.CTX, email="", telephone=None),
+                    dict(self.CTX, email="   ")):
+            self.assertEqual(self._c(ctx)["beneficiaire"],
+                             {"type_identifiant": "Matricule fiscal", "identifiant": "1802542W"})
+
+    def test_les_coordonnees_connues_partent_nettoyees(self):
+        ben = self._c(dict(self.CTX, email=" compta@tolerie.tn ",
+                           telephone="71 234 567"))["beneficiaire"]
+        self.assertEqual(ben["email"], "compta@tolerie.tn")
+        self.assertEqual(ben["telephone"], "71 234 567")
+        self.assertEqual(ben["identifiant"], "1802542W")
+
+
+class TestClassementDUnEchec(unittest.TestCase):
+    """`emis.classer_echec` et `conclure_resultat` : ce que devient la ligne reservee.
+
+    Trois issues, et la prudence en dernier recours : on ne libere la piece que sur une PREUVE.
+    """
+
+    def _classer(self, erreur, job=None):
+        from unittest import mock
+
+        import frappe
+
+        from bank_retenue_sync.tej import emis
+        poses = []
+        with mock.patch.object(depot, "marquer", side_effect=lambda *a: poses.append(a)), \
+             mock.patch.object(emis, "lire_job", return_value=job or {}), \
+             mock.patch.object(frappe.db, "get_value", return_value="jb_test"):
+            statut = emis.classer_echec("DEP-TEST-1", erreur)
+        return statut, poses
+
+    def test_un_refus_du_portail_reste_un_refus(self):
+        statut, poses = self._classer("Soumission refusee par TEJ : montant incoherent")
+        self.assertEqual(statut, depot.REFUSE)
+        self.assertEqual(poses[0][1], depot.REFUSE)
+
+    def test_un_arret_avant_valider_libere_la_piece(self):
+        statut, poses = self._classer(
+            "job jb_1 failed : CertCreateError: Beneficiaire '1486928W' non resolu par TEJ",
+            {"status": "failed", "progress": {"step": "beneficiaire", "pct": 30}})
+        self.assertEqual(statut, depot.ECHEC)
+        self.assertEqual(poses[0][1], depot.ECHEC)
+        self.assertTrue(poses[0][2].startswith("rien n'a été soumis à TEJ"))
+
+    def test_le_message_du_service_suffit_sans_job_lisible(self):
+        statut, _ = self._classer("CertCreateError: Rien n'a ete soumis a TEJ (arret a l'etape "
+                                  "« en-tete », avant « Valider ») : champ introuvable")
+        self.assertEqual(statut, depot.ECHEC)
+
+    def test_tout_le_reste_garde_le_doute(self):
+        """Le clic a pu aboutir avant la panne : la piece reste bloquee."""
+        for erreur, job in (
+                ("TimeoutError: confirmation illisible",
+                 {"status": "failed", "progress": {"step": "soumission", "pct": 95}}),
+                ("ConnectionError: service injoignable", {}),
+                ("job jb_2 failed : worker tue", {"status": "failed"})):
+            statut, poses = self._classer(erreur, job)
+            self.assertEqual(statut, depot.INCERTAIN, erreur)
+            self.assertIn("vérifier sur le portail", poses[0][2])
+
+    def test_sans_ligne_reservee_rien_ne_se_pose(self):
+        from bank_retenue_sync.tej import emis
+        self.assertEqual(emis.classer_echec(None, "peu importe"), "")
+
+    def _conclure(self, res):
+        from unittest import mock
+
+        from bank_retenue_sync.tej import emis
+        poses = []
+        with mock.patch.object(depot, "marquer", side_effect=lambda *a: poses.append(a)):
+            emis.conclure_resultat("DEP-TEST-1", res)
+        return poses
+
+    def test_une_soumission_reussie_en_analyse_n_est_jamais_touchee(self):
+        """⚠️ LE CAS NOMINAL. « depot en analyse » est ce que rend une declaration PARTIE dont
+        TEJ n'a pas fini l'analyse : la marquer « rien n'a ete soumis » rendrait la piece
+        reemettable alors que le depot existe chez le fisc."""
+        for res in ({"statut": "depot en analyse", "depot": {"numero": "IN260076"}},
+                    {"statut": "soumis", "reference": "9f2c-aa11"},
+                    {"statut": "repetition"}, {}, None):
+            self.assertEqual(self._conclure(res), [], res)
+
+    def test_une_barriere_locale_libere_la_reservation(self):
+        for statut in ("impossible", "deja emis", "deja chez tej", "a verifier"):
+            poses = self._conclure({"statut": statut})
+            self.assertEqual(poses[0][1], depot.ECHEC, statut)
+
+    def test_les_manques_se_lisent_sur_la_ligne(self):
+        poses = self._conclure({"statut": "impossible",
+                                "manques": ["le portail exige son e-mail et son téléphone"]})
+        self.assertIn("exige son e-mail", poses[0][2])
+
+    def test_une_reponse_inexploitable_garde_le_doute(self):
+        self.assertEqual(self._conclure({"statut": "incertain"})[0][1], depot.INCERTAIN)
+
+    def test_sans_ligne_reservee_rien_ne_se_pose_non_plus(self):
+        from unittest import mock
+
+        from bank_retenue_sync.tej import emis
+        with mock.patch.object(depot, "marquer") as marquer:
+            emis.conclure_resultat(None, {"statut": "impossible"})
+        marquer.assert_not_called()
+
+
+class TestDouteQuiNEnEtaitPasUn(unittest.TestCase):
+    """`emis.suivre_depot` : un `incertain` dont le job s'est arrete avant « Valider ».
+
+    DEP-2026-02304 et DEP-2026-02312 (ACC-JV-2026-01182) : le portail ne porte rien, l'export
+    non plus, et le job de creation dit « beneficiaire, 30 % ». Le suivi les sort du doute.
+    """
+
+    LIGNE = {"name": "DEP-TEST-2", "facture": "ACC-JV-TEST", "piece_type": "Journal Entry",
+             "statut": "incertain", "job_creation": "jb_test"}
+
+    def _suivre(self, rendu, job):
+        from unittest import mock
+
+        from bank_retenue_sync.tej import emis
+        poses = []
+        with mock.patch.object(emis, "_suivre_depot", return_value=rendu), \
+             mock.patch.object(emis, "lire_job", return_value=job) as lire, \
+             mock.patch.object(depot, "marquer", side_effect=lambda *a: poses.append(a)):
+            res = emis.suivre_depot(dict(self.LIGNE))
+        return res, poses, lire
+
+    def test_le_job_arrete_au_beneficiaire_conclut_rien_n_a_ete_soumis(self):
+        res, poses, _ = self._suivre(
+            {"depot": "DEP-TEST-2", "statut": "incertain"},
+            {"status": "failed", "progress": {"step": "beneficiaire", "pct": 30},
+             "error": "CertCreateError: Beneficiaire '1486928W' non resolu par TEJ"})
+        self.assertEqual(res["statut"], depot.ECHEC)
+        self.assertEqual(poses[0][:2], ("DEP-TEST-2", depot.ECHEC))
+        self.assertIn("avant « Valider »", poses[0][2])
+
+    def test_un_certificat_retrouve_passe_avant_la_lecture_du_job(self):
+        """Le portail et l'export sont interroges D'ABORD : un certificat cree a la main
+        entre-temps conclut `genere`, et le job n'est meme pas relu."""
+        res, poses, lire = self._suivre(
+            {"depot": "DEP-TEST-2", "statut": "genere", "reference": "9f2c-aa11"},
+            {"status": "failed", "progress": {"step": "beneficiaire", "pct": 30}})
+        self.assertEqual(res["statut"], depot.GENERE)
+        self.assertEqual(poses, [])
+        lire.assert_not_called()
+
+    def test_un_job_arrive_a_la_soumission_garde_le_doute(self):
+        res, poses, _ = self._suivre(
+            {"depot": "DEP-TEST-2", "statut": "incertain"},
+            {"status": "failed", "progress": {"step": "soumission", "pct": 95},
+             "error": "TimeoutError"})
+        self.assertEqual(res["statut"], depot.INCERTAIN)
+        self.assertEqual(poses, [])
+
+    def test_un_job_illisible_garde_le_doute(self):
+        res, poses, _ = self._suivre({"depot": "DEP-TEST-2", "statut": "incertain"}, {})
+        self.assertEqual(res["statut"], depot.INCERTAIN)
+        self.assertEqual(poses, [])
+
+
+class TestCoordonneesExigeesAvantLeRobot(unittest.TestCase):
+    """`emis.coordonnees_exigees` : dire au clic ce que TEJ refusera, sans session sur le portail."""
+
+    CTX = {"matricule": "1486928W", "fournisseur_nom": "LA TOLERIE MODERNE"}
+    CERTS = [{"beneficiaire": "1802542W", "etat": "VALIDÉE"}]
+
+    def _e(self, ctx, certs=None, panne=False):
+        from unittest import mock
+
+        from bank_retenue_sync.tej import emis
+
+        def lire(*a, **k):
+            if panne:
+                raise RuntimeError("service injoignable")
+            return list(self.CERTS if certs is None else certs)
+
+        with mock.patch.object(emis, "certificats_emis", side_effect=lire) as export:
+            return emis.coordonnees_exigees(ctx), export
+
+    def test_un_nouveau_beneficiaire_sans_coordonnees_est_arrete(self):
+        manque, _ = self._e(self.CTX)
+        self.assertIn("LA TOLERIE MODERNE", manque)
+        self.assertIn("e-mail", manque)
+
+    def test_un_beneficiaire_deja_declare_passe_sans_coordonnees(self):
+        manque, _ = self._e(dict(self.CTX, matricule="1802542W"))
+        self.assertEqual(manque, "")
+
+    def test_avec_ses_coordonnees_l_export_n_est_meme_pas_lu(self):
+        manque, export = self._e(dict(self.CTX, email="compta@tolerie.tn", telephone="71234567"))
+        self.assertEqual(manque, "")
+        export.assert_not_called()
+
+    def test_l_export_n_est_jamais_regenere_ici(self):
+        """Regenerer ouvre une session sur le portail : c'est le travail de la tache de fond."""
+        _, export = self._e(self.CTX)
+        export.assert_called_once_with()
+
+    def test_un_service_injoignable_ne_bloque_pas(self):
+        """Le controle qui fait foi reste celui d'`emettre`, sur l'export frais."""
+        manque, _ = self._e(self.CTX, panne=True)
+        self.assertEqual(manque, "")
+
+
+class TestDepotsRecentsASuivre(unittest.TestCase):
+    """`depot.recents_a_suivre` : qui la tache de fond de cinq minutes relit, et a quelle cadence."""
+
+    MAINTENANT = "2026-12-12 10:00:00"
+
+    def _recents(self, lignes):
+        import datetime
+        from unittest import mock
+
+        import frappe
+
+        def dt(v):
+            return datetime.datetime.strptime(v, "%Y-%m-%d %H:%M:%S") if v else None
+
+        rendu = [dict(l, soumis_le=dt(l["soumis_le"]),
+                      derniere_verification=dt(l.get("derniere_verification"))) for l in lignes]
+        with mock.patch.object(frappe.utils, "now_datetime", return_value=dt(self.MAINTENANT)), \
+             mock.patch.object(frappe, "get_all", return_value=rendu):
+            return [l["name"] for l in depot.recents_a_suivre()]
+
+    def test_un_depot_jeune_est_relu_toutes_les_cinq_minutes(self):
+        self.assertEqual(self._recents([
+            {"name": "A", "statut": "en_analyse", "soumis_le": "2026-12-12 09:50:00",
+             "derniere_verification": "2026-12-12 09:55:00"},
+            {"name": "B", "statut": "en_analyse", "soumis_le": "2026-12-12 09:50:00",
+             "derniere_verification": "2026-12-12 09:58:00"},
+            {"name": "C", "statut": "en_analyse", "soumis_le": "2026-12-12 09:58:00",
+             "derniere_verification": None}]), ["A", "C"])
+
+    def test_passe_la_demi_heure_la_cadence_tombe_au_quart_d_heure(self):
+        """Chaque lecture ouvre une session sur le portail, sur le worker que la banque partage."""
+        self.assertEqual(self._recents([
+            {"name": "A", "statut": "en_analyse", "soumis_le": "2026-12-12 09:00:00",
+             "derniere_verification": "2026-12-12 09:55:00"},
+            {"name": "B", "statut": "en_analyse", "soumis_le": "2026-12-12 09:00:00",
+             "derniere_verification": "2026-12-12 09:45:00"}]), ["B"])
+
+    def test_un_doute_n_est_relu_de_pres_qu_une_demi_heure(self):
+        self.assertEqual(self._recents([
+            {"name": "A", "statut": "incertain", "soumis_le": "2026-12-12 09:40:00",
+             "derniere_verification": None},
+            {"name": "B", "statut": "incertain", "soumis_le": "2026-12-12 09:10:00",
+             "derniere_verification": None}]), ["A"])

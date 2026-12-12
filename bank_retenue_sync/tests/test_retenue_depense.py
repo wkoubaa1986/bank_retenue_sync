@@ -272,15 +272,25 @@ class TestSoumissionEnTacheDeFond(unittest.TestCase):
     def test_tout_echec_laisse_le_depot_incertain_jamais_libre(self):
         """⚠️ Une erreur ne prouve pas que rien n'est parti : le clic « Valider » a pu aboutir
         avant la panne. Rendre la pièce réémettable serait le geste qui déclare en double."""
+        from bank_retenue_sync.tej import emis as E
+
+        # Le classement est commun aux factures et aux écritures depuis le 12/12/2026
+        # (`emis.classer_echec`) : l'écriture le délègue, puis laisse remonter l'erreur.
         src = self.source(F.executer_soumission)
-        self.assertIn("M_depot.INCERTAIN", src)
-        self.assertIn("est_un_refus(e)", src)
+        self.assertIn("E.classer_echec(depot_nom, e)", src)
         self.assertIn("raise", src)
+        classement = self.source(E.classer_echec)
+        self.assertIn("est_un_refus(erreur)", classement)
+        # INCERTAIN est le DERNIER recours : il vient après le refus et après la preuve que rien
+        # n'a été soumis, jamais avant.
+        self.assertLess(classement.index("M_depot.ECHEC"), classement.rindex("M_depot.INCERTAIN"))
 
     def test_un_refus_du_portail_n_est_pas_une_panne(self):
         """TEJ a examiné la saisie et l'a rejetée : rien n'est parti, et laisser la pièce
         bloquée sur un « incertain » ferait courir l'utilisateur au portail pour rien."""
-        self.assertIn("M_depot.REFUSE", self.source(F.executer_soumission))
+        from bank_retenue_sync.tej import emis as E
+
+        self.assertIn("M_depot.REFUSE", self.source(E.classer_echec))
 
     def test_l_ecran_interroge_au_lieu_d_attendre(self):
         import inspect
@@ -555,7 +565,10 @@ class TestCertificatPoseSurLaBonnePiece(unittest.TestCase):
         from bank_retenue_sync.tej import emis as E
 
         self.assertIn("_conclure_genere(nom, facture, piece_type,",
-                      inspect.getsource(E.suivre_depot))
+                      inspect.getsource(E._suivre_depot))
+        # `suivre_depot` enveloppe ce suivi (sortie d'un doute prouvé sans objet) et lui passe
+        # la ligne entière, nature de la pièce comprise.
+        self.assertIn("_suivre_depot(ligne, lire_export)", inspect.getsource(E.suivre_depot))
         self.assertIn("attacher_pdf(facture, reference, piece_type)",
                       inspect.getsource(E._conclure_genere))
         self.assertIn('ligne.get("piece_type") or "Purchase Invoice"',

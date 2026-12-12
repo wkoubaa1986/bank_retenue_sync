@@ -511,6 +511,27 @@ function confirmer_soumission(frm, d, m, accord) {
             });
             return;
           }
+          // Une barrière locale a arrêté l'envoi — pièce incomplète, e-mail ou téléphone exigés
+          // par TEJ pour un fournisseur déclaré pour la première fois, doute non levé, certificat
+          // déjà émis. Rien n'est parti : sans ce cas, la réponse tombait dans « Certificat émis ».
+          if (["impossible", "a verifier", "deja emis"].includes(res.statut)) {
+            d.hide();
+            const quoi = (res.manques || []).length
+              ? "<ul><li>" + res.manques.map(frappe.utils.escape_html).join("</li><li>") + "</li></ul>"
+              : res.statut === "a verifier"
+                ? frappe.utils.escape_html((res.depot || {}).message
+                    || __("Une soumission précédente est à vérifier sur le portail."))
+                : __("Un certificat a déjà été émis pour cette facture.");
+            frappe.msgprint({
+              title: __("Rien n'a été soumis"),
+              indicator: "orange",
+              message: quoi + (/e-mail|téléphone/.test(quoi)
+                ? `<p class="text-muted">${__("L'e-mail et le téléphone se renseignent sur la fiche du fournisseur.")}</p>`
+                : ""),
+            });
+            frm.reload_doc();
+            return;
+          }
           d.hide();
           const pj = res.pdf || {};
           frappe.msgprint({

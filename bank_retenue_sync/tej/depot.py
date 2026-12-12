@@ -36,6 +36,8 @@ GENERE = "genere"
 INCERTAIN = "incertain"
 ECHEC = "echec"
 REFUSE = "refuse"
+#: Un doute leve A LA MAIN : quelqu'un a regarde le portail, n'y a rien trouve, et l'a dit.
+ABANDONNE = "abandonne"
 DRY_RUN = "dry_run"
 
 #: Les etats qui interdisent tout nouveau geste sur la facture. `en_envoi` en fait partie AVANT
@@ -137,6 +139,95 @@ def dernier_incertain(facture: str, piece_type: str = None):
         filtres["piece_type"] = piece_type
     nom = frappe.db.get_value(DOCTYPE, filtres, "name", order_by="creation desc")
     return frappe.get_doc(DOCTYPE, nom) if nom else None
+
+
+def incertains_de(facture: str, sauf: str = None, piece_type: str = None) -> list:
+    """Tous les depots `incertain` de cette piece, du plus recent au plus ancien. -> [dict].
+
+    ⚠️ N'IMPORTE LEQUEL BLOQUE, PAS SEULEMENT LE DERNIER. Un depot incertain est une declaration
+    dont on ne sait pas si elle est partie : qu'une tentative plus recente ait echoue proprement
+    ne leve pas ce doute-la. Tant qu'il n'est pas conclu (certificat retrouve, arret avant
+    « Valider » prouve, ou doute leve a la main), la piece ne se reemet pas.
+    """
+    filtres = {"facture": facture, "statut": INCERTAIN}
+    if piece_type:
+        filtres["piece_type"] = piece_type
+    if sauf:
+        filtres["name"] = ["!=", sauf]
+    return frappe.get_all(DOCTYPE, filters=filtres,
+                          fields=["name", "facture", "piece_type", "statut", "numero_depot",
+                                  "numero_declarant", "beneficiaire", "date_paiement",
+                                  "exercice", "suivi", "verifications", "job_creation",
+                                  "reference", "soumis_le", "derniere_verification", "message"],
+                          order_by="creation desc")
+
+
+def bloquant(facture: str, sauf: str = None, piece_type: str = None):
+    """Le depot qui interdit une nouvelle emission de cette piece, ou None. -> dict | Document.
+
+    Un depot en cours (`en_envoi`, `en_analyse`) d'abord, sinon le plus recent des `incertain`.
+    C'est la quatrieme barriere, elargie au doute : le 11/12/2026, une ecriture dont la premiere
+    soumission etait « a verifier sur le portail » a pu etre reemise d'un clic (ACC-JV-2026-01182).
+    Cette fois rien n'etait parti ; avec un vrai doute, c'est le clic qui declare en double.
+    """
+    en_route = en_cours(facture, sauf=sauf, piece_type=piece_type)
+    if en_route:
+        return en_route
+    doutes = incertains_de(facture, sauf=sauf, piece_type=piece_type)
+    return doutes[0] if doutes else None
+
+
+def dernier(facture: str, piece_type: str = None):
+    """Le depot le plus recent de cette piece, quel que soit son etat, ou None. -> dict."""
+    filtres = {"facture": facture}
+    if piece_type:
+        filtres["piece_type"] = piece_type
+    lignes = frappe.get_all(DOCTYPE, filters=filtres,
+                            fields=["name", "facture", "piece_type", "statut", "numero_depot",
+                                    "reference", "soumis_le", "derniere_verification",
+                                    "verifications", "message", "job_creation"],
+                            order_by="creation desc", limit_page_length=1)
+    return lignes[0] if lignes else None
+
+
+def recents_a_suivre(fenetre_min: int = 120, repos_min: int = 4, limite: int = 10,
+                     fenetre_doute_min: int = 30, repos_long_min: int = 14) -> list:
+    """Les depots RECENTS que le portail n'a pas encore tranches. -> [dict], plus ancien d'abord.
+
+    Le suivi regulier passe toutes les deux heures : assez pour un depot de la veille, trop lent
+    pour celui qu'on vient de soumettre et dont on attend le verdict devant l'ecran. Ceux-la —
+    soumis depuis moins de `fenetre_min` — sont relus toutes les quelques minutes, en laissant
+    `repos_min` entre deux lectures du meme depot (chacune pilote un navigateur sur le portail).
+
+    Un `incertain` n'est relu de pres que `fenetre_doute_min` : s'il ne s'est pas conclu en une
+    demi-heure, le relire toutes les cinq minutes n'apprendra rien de plus — le suivi regulier
+    et l'export du lendemain prennent le relais.
+
+    ⚠️ LA CADENCE RALENTIT AVEC L'AGE DU DEPOT. Chaque lecture ouvre une session sur le portail,
+    sur le worker unique que la banque partage : toutes les cinq minutes pendant la premiere
+    demi-heure (`repos_min`), puis tous les quarts d'heure (`repos_long_min`) — une douzaine de
+    lectures au plus par depot, pas vingt-quatre.
+    """
+    maintenant = frappe.utils.now_datetime()
+    depuis = frappe.utils.add_to_date(maintenant, minutes=-fenetre_min)
+    depuis_doute = frappe.utils.add_to_date(maintenant, minutes=-fenetre_doute_min)
+
+    def repos_de(ligne):
+        jeune = ligne.get("soumis_le") and ligne["soumis_le"] >= depuis_doute
+        return frappe.utils.add_to_date(maintenant,
+                                        minutes=-(repos_min if jeune else repos_long_min))
+
+    lignes = frappe.get_all(DOCTYPE,
+                            filters={"statut": ["in", (EN_ANALYSE, INCERTAIN)],
+                                     "soumis_le": [">=", depuis]},
+                            fields=["name", "facture", "piece_type", "statut", "numero_depot",
+                                    "numero_declarant", "beneficiaire", "suivi", "verifications",
+                                    "derniere_verification", "soumis_le"],
+                            order_by="soumis_le asc", limit_page_length=limite)
+    return [l for l in lignes
+            if (l["statut"] != INCERTAIN or l["soumis_le"] >= depuis_doute)
+            and (not l.get("derniere_verification")
+                 or l["derniere_verification"] <= repos_de(l))]
 
 
 def vue(ligne) -> dict:

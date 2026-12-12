@@ -13,25 +13,167 @@ frappe.ui.form.on("Journal Entry", {
   refresh(frm) {
     // Avant validation, ni le montant ni la date de la retenue ne sont définitifs — et TEJ
     // n'accepte pas de correction sans annulation.
+    retirer_bandeau(frm);
     if (frm.doc.docstatus !== 1 || frm.is_new()) return;
     frappe.call({ method: `${API}.etat`, args: { journal_entry: frm.doc.name } })
-      .then((r) => poser_bouton(frm, r.message || {}));
+      .then((r) => {
+        const etat = r.message || {};
+        poser_bouton(frm, etat);
+        poser_bandeau(frm, etat);
+      });
   },
 });
 
 function poser_bouton(frm, etat) {
   if (!etat.concernee) return;
   const emis = etat.statut === "Émis";
+  const dep = etat.bloque ? etat.depot || {} : null;
   const libelle = emis
     ? __("Certificat émis ✓")
-    : etat.peut_emettre
-      ? __("Émettre le certificat de retenue")
-      : __("Certificat de retenue — incomplet");
+    : dep
+      ? dep.statut === "incertain"
+        ? __("Certificat de retenue — à vérifier")
+        : __("Certificat de retenue — émission en cours")
+      : etat.peut_emettre
+        ? __("Émettre le certificat de retenue")
+        : __("Certificat de retenue — incomplet");
   const btn = frm.add_custom_button(libelle, () => fenetre(frm, etat));
-  // Vert quand c'est fait, orange quand il manque quelque chose, rouge quand on peut partir :
-  // la couleur dit l'état sans qu'on ait à ouvrir.
+  // Vert quand c'est fait, orange quand il manque quelque chose ou qu'une émission est en
+  // route, rouge quand on peut partir : la couleur dit l'état sans qu'on ait à ouvrir.
   btn.removeClass("btn-default")
      .addClass(emis ? "btn-success" : etat.peut_emettre ? "btn-danger" : "btn-warning");
+}
+
+// ---------------------------------------------------------------- le bandeau de suivi
+//
+// ⚠️ L’ÉTAT DE L’ÉMISSION SE LIT SUR L’ÉCRITURE, PAS DANS UNE FENÊTRE QU’ON FERME. Le suivi
+// vivait dans une fenêtre : fermée, plus rien ne disait où en était la déclaration, et une
+// soumission qui échouait la laissait tourner sur « Ne relancez pas » sans jamais conclure
+// (ACC-JV-2026-01182, 11/12/2026). Le bandeau reste sur la pièce, se met à jour tout seul, et
+// réapparaît à chaque ouverture tant que l’émission n’est pas conclue.
+
+const BANDEAUX = {
+  en_envoi: { fond: "#e8f1fd", bord: "#2490ef", titre: __("Émission du certificat en cours sur TEJ") },
+  en_analyse: { fond: "#fff5e6", bord: "#f59e0b", titre: __("Déclaration enregistrée par TEJ, en cours d’analyse") },
+  incertain: { fond: "#fdecec", bord: "#dc2626", titre: __("Émission à vérifier : on ne sait pas si la déclaration est partie") },
+  echec: { fond: "#f3f4f6", bord: "#6b7280", titre: __("Rien n’a été soumis à TEJ") },
+  refuse: { fond: "#fff5e6", bord: "#f59e0b", titre: __("TEJ a refusé la saisie : rien n’a été déclaré") },
+};
+
+function retirer_bandeau(frm) {
+  clearTimeout(frm.__brs_tej_timer);
+  frm.__brs_tej_timer = null;
+  $(frm.layout && frm.layout.wrapper).find(".brs-tej-bandeau").remove();
+}
+
+function heure(v) {
+  return v ? frappe.datetime.str_to_user(v).slice(0, 16) : "";
+}
+
+function dessiner_bandeau(frm, dep, prog) {
+  const style = BANDEAUX[dep.statut];
+  if (!style) return;
+  const esc = frappe.utils.escape_html;
+  const p = prog || {};
+  let corps = "";
+  if (dep.statut === "en_envoi") {
+    const pct = p.pct == null ? 0 : Math.max(0, Math.min(100, p.pct));
+    corps = `<div style="background:#fff;border-radius:4px;height:8px;overflow:hidden;margin:8px 0 4px">
+        <div style="background:#2490ef;height:8px;width:${pct}%;transition:width .6s"></div></div>
+      <div style="font-size:12px">${p.pct == null ? __("En file : le robot va démarrer…")
+        : `${pct} % — ${esc(p.step || "")}`}</div>
+      <div style="font-size:12px;margin-top:4px">${__(
+        "Le robot remplit le formulaire du portail : comptez quelques minutes. Vous pouvez quitter cette page. <b>Ne relancez pas.</b>")}</div>`;
+  } else if (dep.statut === "en_analyse") {
+    corps = `<div style="font-size:12.5px;margin-top:4px">${dep.numero
+        ? __("Dépôt n° {0}.", [esc(dep.numero)]) + " " : ""}${__(
+        "Le certificat et son PDF arriveront seuls sur cette écriture. Vérification automatique : toutes les 5 minutes la première demi-heure, puis tous les quarts d’heure, puis toutes les 2 heures.")}
+      ${dep.derniere_verification
+        ? `<br>${__("Dernière vérification : {0}", [heure(dep.derniere_verification)])}` : ""}</div>`;
+  } else {
+    // Le message du dépôt répète souvent le titre (« rien n’a été soumis à TEJ : … ») : on ne
+    // garde que la raison, avec sa majuscule.
+    let raison = (dep.message || "").replace(/^rien n[\u0027\u2019]a été soumis( à TEJ)?\s*:?\s*/i, "");
+    raison = raison.charAt(0).toUpperCase() + raison.slice(1);
+    corps = `<div style="font-size:12.5px;margin-top:4px">${esc(raison)}</div>`;
+    if (dep.statut === "echec" || dep.statut === "refuse") {
+      corps += `<div style="font-size:12.5px;margin-top:4px"><b>${__(
+        "Vous pouvez corriger puis relancer l’émission.")}</b></div>`;
+    }
+  }
+  const actions = [];
+  if (dep.statut === "en_analyse" || dep.statut === "incertain") {
+    actions.push(`<button class="btn btn-xs btn-default" data-verifier>${__("Vérifier maintenant")}</button>`);
+  }
+  if (dep.statut === "incertain") {
+    actions.push(`<button class="btn btn-xs btn-default" data-lever>${__(
+      "J’ai vérifié sur le portail : il n’y a rien")}</button>`);
+  }
+  const $b = $(`<div class="brs-tej-bandeau" style="margin:10px 15px 0;padding:10px 14px;
+      border-radius:8px;border-left:5px solid ${style.bord};background:${style.fond}">
+      <div style="font-weight:600">${style.titre}</div>${corps}
+      ${actions.length ? `<div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">${
+        actions.join("")}</div>` : ""}</div>`);
+  $(frm.layout.wrapper).find(".brs-tej-bandeau").remove();
+  $(frm.layout.wrapper).prepend($b);
+  $b.find("[data-verifier]").on("click", async () => {
+    try {
+      await frappe.call({ method: `${API}.verifier`, args: { journal_entry: frm.doc.name },
+                          freeze: true, freeze_message: __("Lecture du portail TEJ…") });
+    } catch (e) { return; }
+    frm.reload_doc();
+  });
+  $b.find("[data-lever]").on("click", () => {
+    frappe.confirm(
+      __("Confirmez-vous avoir regardé le portail TEJ et n’y avoir trouvé aucun certificat ni dépôt pour cette pièce ? Le programme relit d’abord le portail ; s’il n’y trouve rien non plus, la pièce redevient émettable."),
+      async () => {
+        let r;
+        try {
+          r = (await frappe.call({ method: `${API}.lever_doute`, args: { journal_entry: frm.doc.name },
+                                   freeze: true, freeze_message: __("Relecture du portail TEJ…") })).message;
+        } catch (e) { return; }
+        const res = (r && r.resultat) || {};
+        frappe.show_alert({
+          message: res.statut === "leve" ? __("Doute levé : la pièce peut être émise.")
+            : res.statut === "genere" ? __("Le certificat existe sur TEJ : il a été rattaché.")
+            : __("Le portail connaît encore un dépôt pour cette pièce : le doute reste."),
+          indicator: res.statut === "leve" || res.statut === "genere" ? "green" : "orange" }, 8);
+        frm.reload_doc();
+      });
+  });
+}
+
+function poser_bandeau(frm, etat) {
+  if (!etat.concernee || etat.statut === "Émis" || !etat.depot) return;
+  const dep = etat.depot;
+  if (!BANDEAUX[dep.statut]) return;
+  frm.__brs_tej_statut = dep.statut;
+  dessiner_bandeau(frm, dep, null);
+  if (!["en_envoi", "en_analyse", "incertain"].includes(dep.statut)) return;
+
+  // Le suivi en direct : on INTERROGE, on n’attend pas. Pendant l’envoi, toutes les 5 s (le
+  // serveur lit l’étape du robot) ; ensuite toutes les 30 s (lecture locale : c’est la tâche de
+  // fond qui relit le portail). Dès que l’état change, la fiche se recharge.
+  const nom = frm.doc.name;
+  const tic = async () => {
+    if (cur_frm !== frm || frm.doc.name !== nom || !$(frm.wrapper).is(":visible")) return;
+    let r;
+    try {
+      r = (await frappe.call({ method: `${API}.suivre`, args: { ligne: nom } })).message || {};
+    } catch (e) { return; }
+    if (cur_frm !== frm || frm.doc.name !== nom) return;
+    const d = r.depot;
+    if (r.statut === "Émis" || !d || d.statut !== frm.__brs_tej_statut) {
+      frappe.show_alert({
+        message: r.statut === "Émis" ? __("Certificat émis ✓") : __("L’émission a changé d’état."),
+        indicator: r.statut === "Émis" ? "green" : "blue" }, 6);
+      frm.reload_doc();
+      return;
+    }
+    dessiner_bandeau(frm, d, r.progression);
+    frm.__brs_tej_timer = setTimeout(tic, d.statut === "en_envoi" ? 5000 : 30000);
+  };
+  frm.__brs_tej_timer = setTimeout(tic, dep.statut === "en_envoi" ? 1500 : 30000);
 }
 
 function fenetre(frm, etat) {
@@ -52,6 +194,18 @@ function fenetre(frm, etat) {
         default: etat.numero_facture || "",
         description: __("Ce que le portail attend comme « numéro chez le déclarant »."),
       },
+      { fieldtype: "Section Break" },
+      {
+        fieldtype: "Data", fieldname: "email", options: "Email",
+        label: __("E-mail du fournisseur"), default: etat.email || "",
+        description: __("TEJ l’exige, avec le téléphone, pour un fournisseur déclaré pour la première fois. Enregistré sur sa fiche."),
+      },
+      { fieldtype: "Column Break" },
+      {
+        fieldtype: "Data", fieldname: "telephone",
+        label: __("Téléphone du fournisseur"), default: etat.telephone || "",
+      },
+      { fieldtype: "Section Break" },
       { fieldtype: "HTML", fieldname: "manques" },
       { fieldtype: "HTML", fieldname: "lecture" },
     ],
@@ -62,13 +216,15 @@ function fenetre(frm, etat) {
         e = (await frappe.call({
           method: `${API}.completer`, freeze: true,
           args: { journal_entry: frm.doc.name, supplier: v.supplier || "",
-                  numero_facture: v.numero_facture || "" },
+                  numero_facture: v.numero_facture || "",
+                  email: v.email || "", telephone: v.telephone || "" },
         })).message;
       } catch (err) { return; }
       d.hide();
       fenetre(frm, e);
     },
   });
+  d.__etat = etat;
 
   const info = `<table class="table table-bordered" style="font-size:12.5px;margin-bottom:0">
     <tr><td>${__("Montant TTC")}</td><td class="text-right">${M(etat.montant_ttc)}</td>
@@ -100,8 +256,17 @@ function fenetre(frm, etat) {
   d.fields_dict.resume.$wrapper.html(info);
 
   const manques = etat.manques || [];
+  const bloc = etat.bloque ? etat.depot || {} : null;
   d.fields_dict.manques.$wrapper.html(
-    manques.length
+    bloc
+      ? `<div class="alert alert-${bloc.statut === "incertain" ? "danger" : "info"}" style="margin:10px 0 0">
+           <b>${bloc.statut === "incertain"
+             ? __("Une émission est à vérifier : pas de nouvelle émission tant que le doute n’est pas levé.")
+             : __("Une émission est déjà en cours pour cette pièce.")}</b>
+           <div style="font-size:12px;margin-top:6px">${frappe.utils.escape_html(bloc.message || "")}</div>
+           <div style="font-size:12px;margin-top:6px">${__(
+             "Le bandeau en haut de l’écriture suit l’émission et propose « Vérifier maintenant ».")}</div></div>`
+      : manques.length
       ? `<div class="alert alert-warning" style="margin:10px 0 0">
            <b>${__("Il manque encore :")}</b><ul style="margin:6px 0 0 18px">${
              manques.map((m) => `<li>${frappe.utils.escape_html(m)}</li>`).join("")
@@ -111,14 +276,14 @@ function fenetre(frm, etat) {
            )}</div></div>`
       : etat.statut === "Émis"
         ? `<div class="alert alert-success" style="margin:10px 0 0">${__(
-            "Le certificat est déjà parti. Il se lit chez le fournisseur et chez l-administration ; le réémettre déclarerait deux fois."
+            "Le certificat est déjà parti. Il se lit chez le fournisseur et chez l’administration ; le réémettre déclarerait deux fois."
           )}</div>`
         : `<div class="alert alert-info" style="margin:10px 0 0">${__(
-            "Tout est réuni. Répétez d-abord à blanc : TEJ remplit le formulaire et rend les montants qu-IL calcule, sans rien valider."
+            "Tout est réuni. Répétez d’abord à blanc : TEJ remplit le formulaire et rend les montants qu’IL calcule, sans rien valider."
           )}</div>`
   );
 
-  // 🤖 Lire la facture : le scan est deja attache a l-ecriture, autant lui demander le
+  // 🤖 Lire la facture : le scan est deja attache a l’ecriture, autant lui demander le
   // fournisseur ET son matricule fiscal plutot que de les retaper.
   if (etat.statut !== "Émis" && !etat.supplier) {
     d.fields_dict.lecture.$wrapper.html(
@@ -128,7 +293,7 @@ function fenetre(frm, etat) {
     d.fields_dict.lecture.$wrapper.find("[data-lire]").on("click", () => lire(frm, d));
   }
 
-  if (!manques.length && etat.statut !== "Émis") {
+  if (!manques.length && etat.statut !== "Émis" && !etat.bloque) {
     d.set_secondary_action_label(__("Répéter à blanc"));
     d.set_secondary_action(() => lancer(frm, d, true));
     d.set_primary_action(__("Émettre pour de bon"), () => confirmer(frm, d));
@@ -148,10 +313,10 @@ async function lire(frm, d, fichier) {
                              args: { journal_entry: frm.doc.name, fichier: fichier || null },
                            })).message;
   } catch (e) { $z.empty(); return; }
-  // ⚠️ « LA PREMIERE PIECE JOINTE » N-EST PAS « LA FACTURE ». Une ecriture en porte souvent
-  // plusieurs : des pages d-une meme facture, mais aussi des avis de virement et des bons de
-  // paiement. Le serveur classe et choisit le plus probable — l-ecran montre lequel, et permet
-  // d-en essayer un autre.
+  // ⚠️ « LA PREMIERE PIECE JOINTE » N’EST PAS « LA FACTURE ». Une ecriture en porte souvent
+  // plusieurs : des pages d’une meme facture, mais aussi des avis de virement et des bons de
+  // paiement. Le serveur classe et choisit le plus probable — l’ecran montre lequel, et permet
+  // d’en essayer un autre.
   const autres = (r.pieces || []).filter((p) => p.nom !== r.fichier && p.lisible);
   const choix = autres.length
     ? `<div style="margin-top:6px;font-size:12px">${__("Lu sur")} :
@@ -188,7 +353,7 @@ async function lire(frm, d, fichier) {
         ? `<button class="btn btn-sm btn-primary" data-creer style="margin-top:8px">${__(
             "Créer la fiche fournisseur avec ce matricule")}</button>`
         : `<div style="margin-top:6px">${__(
-            "Sans matricule lu, la fiche ne servirait pas : le portail l-exige. Complétez-le à la main sur la fiche fournisseur."
+            "Sans matricule lu, la fiche ne servirait pas : le portail l’exige. Complétez-le à la main sur la fiche fournisseur."
           )}</div>`}
     </div>`);
   $z.find("[data-piece]").on("click", function () {
@@ -217,13 +382,34 @@ async function lire(frm, d, fichier) {
 
 function confirmer(frm, d) {
   frappe.confirm(
-    __("Déclarer définitivement cette retenue sur TEJ pour {0} ? Un certificat soumis se lit chez le fournisseur et chez l-administration ; l-annuler laisse une trace.",
+    __("Déclarer définitivement cette retenue sur TEJ pour {0} ? Un certificat soumis se lit chez le fournisseur et chez l’administration ; l’annuler laisse une trace.",
        [frm.doc.name]),
     () => lancer(frm, d, false)
   );
 }
 
+// Ce qui a été tapé dans la fenêtre (e-mail, téléphone, n° de facture) s’enregistre AVANT de
+// partir : quand tout est réuni, le bouton principal devient « Émettre », et sans ce passage une
+// coordonnée saisie à l’instant ne serait jamais écrite sur la fiche du fournisseur.
+async function enregistrer_saisie(frm, d) {
+  const v = d.get_values(true) || {};
+  const e = d.__etat || {};
+  const change = (v.email || "") !== (e.email || "") || (v.telephone || "") !== (e.telephone || "")
+    || (v.numero_facture || "") !== (e.numero_facture || "") || (v.supplier || "") !== (e.supplier || "");
+  if (!change) return true;
+  try {
+    d.__etat = (await frappe.call({
+      method: `${API}.completer`, freeze: true,
+      args: { journal_entry: frm.doc.name, supplier: v.supplier || "",
+              numero_facture: v.numero_facture || "",
+              email: v.email || "", telephone: v.telephone || "" },
+    })).message || e;
+  } catch (err) { return false; }
+  return !(d.__etat.manques || []).length;
+}
+
 async function lancer(frm, d, dry_run) {
+  if (!(await enregistrer_saisie(frm, d))) { d.hide(); fenetre(frm, d.__etat || {}); return; }
   let res;
   try {
     res = (await frappe.call({
@@ -233,71 +419,60 @@ async function lancer(frm, d, dry_run) {
     })).message;
   } catch (e) { return; }
   d.hide();
+  res = res || {};
+  const esc = frappe.utils.escape_html;
+  const M = (v) => format_currency(v || 0, "TND");
 
   // ⚠️ LA SOUMISSION NE REND PAS UN RESULTAT, ELLE REND UNE FILE. Le portail se pilote au
   // navigateur : plusieurs minutes, sur un service a worker unique. La requete rend la main
-  // tout de suite et l-ecran INTERROGE — attendre dans la requete bloquait l-ecran puis se
-  // faisait couper par le proxy, la declaration partant sans que personne le sache.
-  if (!dry_run && res && res.statut === "en file") {
-    suivre(frm);
+  // tout de suite, et c’est le BANDEAU de l’ecriture qui suit la suite — sans fenetre a garder
+  // ouverte.
+  if (!dry_run && res.statut === "en file") {
+    frappe.show_alert({ message: __("Émission lancée : le bandeau de l’écriture suit son avancement."),
+                        indicator: "blue" }, 7);
+    frm.reload_doc();
     return;
   }
+  // Rien n’est parti, et on sait pourquoi : la fenetre se rouvre sur ce qui manque, avec les
+  // cases pour le saisir (l’e-mail et le telephone qu’exige TEJ la premiere fois).
+  if (res.statut === "impossible") {
+    fenetre(frm, Object.assign({}, d.__etat || {}, { manques: res.manques || [] }));
+    return;
+  }
+  if (res.statut === "a verifier" || res.statut === "depot en analyse") {
+    frappe.msgprint({
+      title: res.statut === "a verifier" ? __("Une émission est à vérifier") : __("Une émission est déjà en cours"),
+      indicator: "red",
+      message: `${esc((res.depot || {}).message || "")}<p style="margin-top:8px"><b>${__(
+        "Rien n’a été envoyé.")}</b></p>` });
+    frm.reload_doc();
+    return;
+  }
+  if (res.statut === "deja chez tej") {
+    frappe.msgprint({
+      title: __("Ce certificat existe déjà sur TEJ"), indicator: "orange",
+      message: __("Le portail porte déjà un certificat pour ce numéro de facture et ce matricule (référence {0}). Rien n’a été envoyé.",
+                  [esc((res.doublon || {}).reference || "?")]) });
+    frm.reload_doc();
+    return;
+  }
+  // La répétition : ce que TEJ calcule, face à ce que la pièce a retenu.
+  const calc = res.calcule || {};
+  const resume = dry_run && res.statut === "repetition"
+    ? `<table class="table table-bordered" style="font-size:12.5px">
+         <tr><td>${__("Retenue de la pièce")}</td><td class="text-right">${M(res.retenue_facture)}</td></tr>
+         <tr><td>${__("Retenue calculée par TEJ")}</td><td class="text-right"><b>${
+           calc.retenue == null ? "—" : M(calc.retenue)}</b></td></tr>
+         <tr><td>${__("Écart")}</td><td class="text-right" style="color:${
+           res.ecart ? "#dc2626" : "inherit"}">${res.ecart == null ? "—" : M(res.ecart)}</td></tr>
+       </table><p>${__("Rien n’a été validé : c’était une répétition.")}</p>`
+    : "";
   frappe.msgprint({
     title: dry_run ? __("Répétition") : __("Émission"),
-    indicator: res && (res.reference || res.statut === "ok") ? "green" : "orange",
-    message: `<pre style="white-space:pre-wrap;font-size:11.5px">${
-      frappe.utils.escape_html(JSON.stringify(res, null, 2))}</pre>`,
+    indicator: res.reference || res.statut === "repetition" ? "green" : "orange",
+    message: `${resume}<details><summary class="text-muted" style="font-size:12px">${__(
+      "Réponse complète")}</summary><pre style="white-space:pre-wrap;font-size:11.5px">${
+      esc(JSON.stringify(res, null, 2))}</pre></details>`,
   });
   frm.reload_doc();
 }
-
-// Le suivi : une fenetre qui se met a jour toute seule, sans bloquer l-ecran. On peut la
-// fermer — la tache continue, et le bouton de la fiche dira ou elle en est.
-function suivre(frm) {
-  const d = new frappe.ui.Dialog({
-    title: __("Émission en cours — {0}", [frm.doc.name]),
-    fields: [{ fieldtype: "HTML", fieldname: "vue" }],
-    primary_action_label: __("Fermer"),
-    primary_action: () => { arret = true; d.hide(); frm.reload_doc(); },
-  });
-  let arret = false;
-  const $v = () => d.fields_dict.vue.$wrapper;
-  $v().html(`<div class="text-muted">${__("Lancement…")}</div>`);
-  d.show();
-
-  const tic = async () => {
-    if (arret) return;
-    let r;
-    try {
-      r = (await frappe.call({ method: `${API}.suivre`,
-                               args: { ligne: frm.doc.name } })).message;
-    } catch (e) { return; }
-    if (r.statut === "Émis") {
-      arret = true;
-      $v().html(`<div class="alert alert-success" style="margin:0">
-        ${__("Certificat émis")} : <b>${frappe.utils.escape_html(r.certificat || "")}</b></div>`);
-      frm.reload_doc();
-      return;
-    }
-    const p = r.progression || {};
-    const dep = r.depot || {};
-    const barre = p.pct != null
-      ? `<div style="margin:10px 0"><div style="background:var(--gray-200);border-radius:4px;
-           height:8px;overflow:hidden"><div style="background:#2490ef;height:8px;width:${
-             Math.max(0, Math.min(100, p.pct))}%"></div></div>
-         <div class="text-muted" style="font-size:11px;margin-top:4px">${p.pct}% — ${
-           frappe.utils.escape_html(p.step || "")}</div></div>`
-      : "";
-    $v().html(`<div>${__(
-        "Le portail se pilote au navigateur : comptez quelques minutes. Vous pouvez fermer cette fenêtre, la tâche continue."
-      )}</div>${barre}
-      ${dep.statut ? `<div class="text-muted" style="font-size:12px">${__("Dépôt")} :
-        ${frappe.utils.escape_html(dep.statut)}</div>` : ""}
-      ${p.erreur ? `<div style="color:#dc2626">${frappe.utils.escape_html(p.erreur)}</div>` : ""}
-      <p style="margin-top:8px"><b>${__("Ne relancez pas.")}</b></p>`);
-    setTimeout(tic, 5000);
-  };
-  tic();
-}
-
-// ⚠️ DEUX GESTES, JAMAIS UN. La répétition ne déclare rien ; la soumission, si — et elle ne

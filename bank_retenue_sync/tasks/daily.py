@@ -222,6 +222,35 @@ def depots_tej():
     return _safe("depots_tej", _suivre)
 
 
+def depots_tej_recents():
+    """Le verdict d'une emission qu'on vient de lancer, sans attendre le passage regulier.
+
+    Toutes les cinq minutes, et pour rien la plupart du temps : une seule requete locale dit
+    s'il y a un depot soumis depuis moins de deux heures que TEJ n'a pas encore tranche et dont
+    c'est le tour (cinq minutes la premiere demi-heure, un quart d'heure ensuite). S'il y en a
+    un, on relit le portail (lecture seule) — c'est ce qui fait passer le bandeau de l'ecriture
+    de « dépôt en analyse » a « certificat émis » pendant qu'on est encore devant.
+    """
+    from bank_retenue_sync.tej import depot
+
+    if not _enabled() or not depot.recents_a_suivre():
+        return None
+    # Sur la queue `long`, comme tout ce qui pilote le navigateur du service : chaque lecture
+    # peut prendre trois minutes, et le tick du scheduler est tue a 300 s.
+    return _dispatch("depots_tej_recents", timeout=1500)
+
+
+def depots_tej_recents_job():
+    from bank_retenue_sync.tej import emis, emis_journal
+
+    def _suivre():
+        res = emis.verifier_depots_recents()
+        res["rapatries"] = emis_journal.rapatrier_certificats()
+        return res
+
+    return _safe("depots_tej_recents", _suivre)
+
+
 def export_emis():
     """L'export des certificats EMIS, regenere une fois par jour sur le portail.
 

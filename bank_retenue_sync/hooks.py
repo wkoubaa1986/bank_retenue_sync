@@ -70,6 +70,10 @@ scheduler_events = {
         # decalees de la banque (heures pile) et des certificats recus (:20) pour ne pas se
         # disputer le worker unique du service, qui pilote un navigateur.
         "10 10,12,14,16,18 * * *": ["bank_retenue_sync.tasks.daily.depots_tej"],
+        # Suivi RAPPROCHE des depots soumis depuis moins de deux heures (12/12/2026) : le verdict
+        # d'une emission arrive pendant qu'on est encore devant l'ecriture. Une requete locale
+        # quand rien n'attend ; sinon le vrai travail part sur la queue long (`_dispatch`).
+        "*/5 * * * *": ["bank_retenue_sync.tasks.daily.depots_tej_recents"],
         # Export des certificats EMIS regenere une fois par jour (9h50, creux avant les depots
         # de 10h10) : les certificats crees A LA MAIN sur le portail apparaissent dans le recap
         # des retenues d'achat au plus tard le lendemain matin, sans attendre une soumission.
