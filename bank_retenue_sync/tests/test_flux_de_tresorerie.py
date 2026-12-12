@@ -31,16 +31,22 @@ class TestFluxTresorerie(unittest.TestCase):
         lignes, exclus = src.flux_caisse(config, donnees)
         self.assertEqual(exclus, {"EXCLU"})
         self.assertEqual(sum(l.montant for l in lignes), 386122)
-        lignes.extend([mouvement(100000, src.BIAT), mouvement(100000, piece="EXCLU", poste=src.HORS_CARTE)])
-        lignes = list(src.transferts(lignes))
+        lignes.extend([mouvement(100000, src.BIAT), mouvement(100000, piece="EXCLU")])
+        nets = {(DEBUT, src.JOURNAL, piece): -100000 for piece in ("JV1", "EXCLU")}
+        lignes = list(src.transferts(lignes, nets, exclus))
         total = rapport._bilan(lignes, 0)
-        self.assertEqual(total["entrees"], 601123)
+        self.assertEqual(total["entrees"], 501123)
+        self.assertEqual(total["hors_carte"], 100000)
         self.assertEqual(total["sorties"], 15001)
         self.assertEqual(total["transferts"], 0)
         self.assertEqual(total["solde"], 586122)
         self.assertEqual(sum(l.poste == src.TRANSFERT for l in lignes), 2)
         detail = rapport._detail(lignes, rapport.DETAIL)[1]
-        self.assertEqual(sum(r["entree"] or 0 for r in detail), 601.123)
+        self.assertEqual(sum(r["entree"] or 0 for r in detail), 501.123)
+        self.assertEqual(sum(r["hors_carte"] or 0 for r in detail), 100)
+        rows = rapport._transferts(lignes, src.CAISSE)[1]
+        self.assertEqual([(r["piece"], r["statut"]) for r in rows],
+                         [("JV1", "Inclus dans la carte"), ("EXCLU", "Exclu de la carte")])
         self.assertEqual(sum(r["sortie"] or 0 for r in detail), 15.001)
         self.assertEqual(sum(r["transfert"] or 0 for r in detail), 0)
 
@@ -48,9 +54,69 @@ class TestFluxTresorerie(unittest.TestCase):
         lignes = list(src.transferts([mouvement(-600), mouvement(500, src.BIAT)]))
         self.assertEqual(rapport._bilan(lignes, 0)["sorties"], 100)
         self.assertEqual(rapport._bilan([l for l in lignes if l.compte == src.BIAT], 20)["solde"], 520)
+        transfert = rapport._transferts(lignes, src.BIAT)[1]
+        self.assertEqual(len(transfert), 1)
+        self.assertEqual((transfert[0]["origine"], transfert[0]["destination"]), (src.ZITOUNA, src.BIAT))
+        self.assertFalse(rapport._transferts(lignes, src.CAISSE)[1])
         meme_banque = list(src.transferts([mouvement(-400), mouvement(300)]))
         self.assertEqual(rapport._bilan(meme_banque, 0)["entrees"], 300)
         self.assertEqual(rapport._bilan(meme_banque, 0)["sorties"], 400)
+
+    def test_retrait_des_deux_banques_avec_frais_sans_ajout_a_la_carte(self):
+        for banque, type_piece in ((src.BIAT, "Payment Entry"), (src.ZITOUNA, src.JOURNAL)):
+            with self.subTest(banque=banque):
+                retrait = mouvement(-102500, banque)
+                retrait.type_piece = type_piece
+                lignes = list(src.transferts([retrait], {(DEBUT, type_piece, "JV1"): 100000}))
+                bilan = rapport._bilan(lignes, 400000)
+                self.assertEqual((bilan["sorties"], bilan["hors_carte"], bilan["solde"]), (2500, -100000, 297500))
+                self.assertFalse(any(l.compte == src.CAISSE for l in lignes))
+                for compte in (rapport.TOUS, banque, src.CAISSE):
+                    _, rows, _, _, resume = rapport.presenter({}, lignes, DEBUT, FIN, compte, rapport.INTERNES)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual((rows[0]["origine"], rows[0]["destination"], rows[0]["montant"]),
+                                     (banque, src.CAISSE, 100))
+                    self.assertEqual(rows[0]["statut"], "Absent de la carte")
+                    self.assertEqual(sum(r["value"] for r in resume), 100)
+                detail = rapport._detail(lignes, rapport.DETAIL)[1]
+                self.assertEqual(sum(r["sortie"] or 0 for r in detail), 2.5)
+                self.assertEqual(sum(r["hors_carte"] or 0 for r in detail), -100)
+
+    def test_versement_reparti_sur_deux_banques(self):
+        pieces = [mouvement(-60000, src.CAISSE, poste="Versement"),
+                  mouvement(40000, src.ZITOUNA), mouvement(20000, src.BIAT)]
+        lignes = list(src.transferts(pieces, {(DEBUT, src.JOURNAL, "JV1"): -60000}))
+        self.assertEqual(rapport._bilan(lignes, 0)["variation"], 0)
+        self.assertEqual(len(lignes), 4)
+        tous = rapport._transferts(lignes, rapport.TOUS)[1]
+        self.assertEqual([(r["destination"], r["montant"]) for r in tous], [(src.ZITOUNA, 40), (src.BIAT, 20)])
+        self.assertEqual(len(rapport._transferts(lignes, src.BIAT)[1]), 1)
+        self.assertEqual(len(rapport._transferts(lignes, src.CAISSE)[1]), 2)
+
+    def test_operation_mixte_sans_retrait_et_contrepartie_autre_piece(self):
+        pieces = [mouvement(-18000), mouvement(-5000, src.CAISSE), mouvement(-2000, piece="JV2")]
+        nets = {(DEBUT, src.JOURNAL, "JV1"): -5000, (DEBUT, "Payment Entry", "JV2"): 2000,
+                (FIN, src.JOURNAL, "JV2"): 2000}
+        lignes = list(src.transferts(pieces, nets))
+        self.assertEqual(rapport._bilan(lignes, 0)["sorties"], 25000)
+        self.assertFalse(rapport._transferts(lignes, rapport.TOUS)[1])
+
+    def test_releve_retire_les_transferts_confirmes_et_les_depots_clients(self):
+        retrait = mouvement(-50000)
+        lignes = list(src.transferts([retrait], {(DEBUT, src.JOURNAL, "JV1"): 50000}))
+
+        def releve(nom, piece, debit=0, credit=0):
+            return frappe._dict(name=nom, banque=src.ZITOUNA, date=DEBUT, debit=debit, credit=credit,
+                                document_name=piece, document_type=src.JOURNAL if piece else None)
+
+        banque = [releve("confirmé", "JV1", debit=50), releve("client", "JV2", credit=70),
+                  releve("sans pièce", None, credit=60), releve("frais", "JV3", debit=35)]
+        with patch.object(frappe, "has_permission", return_value=True), patch.object(frappe, "get_list", return_value=banque):
+            rows = rapport._a_verifier(lignes, DEBUT, FIN, src.CAISSE)[1]
+            self.assertEqual([(r["releve"], r["montant"]) for r in rows], [("sans pièce", 60), ("frais", 35)])
+        with patch.object(frappe, "has_permission", return_value=False), patch.object(frappe, "get_list") as lecture:
+            self.assertFalse(rapport._a_verifier(lignes, DEBUT, FIN, rapport.TOUS)[1])
+            lecture.assert_not_called()
 
     def test_pret_capital_et_interets_une_seule_echeance(self):
         ligne = mouvement(-120500)

@@ -17,6 +17,8 @@ frappe.query_reports["Flux de tresorerie"] = {
         "Par mois",
         "Par compte",
         "Par bénéficiaire ou contrat",
+        "Transferts internes",
+        "Espèces à vérifier",
         "Tous les mouvements",
         "Salaires",
         "Remboursements véhicules",
@@ -32,7 +34,10 @@ frappe.query_reports["Flux de tresorerie"] = {
     }
     const formatted = default_formatter(value, row, column, data);
     if (!data) return formatted;
-    if (column.fieldname === "variation" && value) {
+    if (column.fieldname === "statut" && ["Exclu de la carte", "Absent de la carte"].includes(value)) {
+      return `<strong class="text-warning">${formatted}</strong>`;
+    }
+    if (["variation", "hors_carte"].includes(column.fieldname) && value) {
       const color = value < 0 ? "text-danger" : "text-success";
       return `<span class="${color}">${formatted}</span>`;
     }

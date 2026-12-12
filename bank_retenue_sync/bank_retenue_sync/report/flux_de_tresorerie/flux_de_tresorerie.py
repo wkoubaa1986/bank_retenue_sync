@@ -10,7 +10,10 @@ from frappe.utils import add_months, getdate
 from bank_retenue_sync.encaissement.pending import COMPANY
 from bank_retenue_sync.install import ROLE_BANQUE
 
-from .sources import COMPTES, HORS_CARTE, POSTES, PRETS, SALAIRES, TRANSFERT, VEHICULES, mouvements
+from .sources import (
+    BANQUE_SEULE, BIAT, CAISSE, COMPTES, HORS_CARTE, POSTES, PRETS, SALAIRES,
+    TRANSFERT, TRANSFERTS, VEHICULES, ZITOUNA, millimes, mouvements,
+)
 
 ORIGINE = date(2026, 1, 1)
 MOIS = ("Janv.", "Févr.", "Mars", "Avr.", "Mai", "Juin", "Juil.", "Août", "Sept.", "Oct.", "Nov.", "Déc.")
@@ -19,6 +22,8 @@ MENSUEL = "Par mois"
 PAR_COMPTE = "Par compte"
 PAR_TIERS = "Par bénéficiaire ou contrat"
 DETAIL = "Tous les mouvements"
+INTERNES = "Transferts internes"
+A_VERIFIER = "Espèces à vérifier"
 
 
 def _col(cle, titre, largeur=120, type_champ="Data", **options):
@@ -38,19 +43,21 @@ def _part(montant, sorties):
 
 
 def _bilan(lignes, ouverture):
-    entrees = sorties = transferts = 0
+    entrees = sorties = transferts = hors_carte = 0
     postes = dict.fromkeys(POSTES, 0)
     for ligne in lignes:
         if ligne.poste == TRANSFERT:
             transferts += ligne.montant
+        elif ligne.poste in BANQUE_SEULE:
+            hors_carte += ligne.montant
         elif ligne.montant > 0:
             entrees += ligne.montant
         else:
             sorties -= ligne.montant
             if ligne.poste in postes:
                 postes[ligne.poste] -= ligne.montant
-    variation = entrees - sorties + transferts
-    return dict(ouverture=ouverture, entrees=entrees, sorties=sorties, transferts=transferts,
+    variation = entrees - sorties + transferts + hors_carte
+    return dict(ouverture=ouverture, entrees=entrees, sorties=sorties, transferts=transferts, hors_carte=hors_carte,
                 variation=variation, solde=ouverture + variation, salaires=postes[SALAIRES],
                 vehicules=postes[VEHICULES], prets=postes[PRETS])
 
@@ -85,6 +92,8 @@ def _synthese(lignes, soldes, debut, fin, par_compte):
                 _argent("sorties", "Sorties")]
     if par_compte or len(soldes) == 1:
         colonnes.append(_argent("transferts", "Transferts nets"))
+    if any(l.poste in BANQUE_SEULE for l in lignes):
+        colonnes.append(_argent("hors_carte", "Hors carte"))
     colonnes.extend([_argent("variation", "Variation"), _argent("solde", "Solde final"),
                      _argent("salaires", "Dont salaires"), _argent("vehicules", "Dont véhicules"),
                      _argent("prets", "Dont prêts")])
@@ -131,6 +140,8 @@ def _detail(lignes, vue):
     colonnes.append(_argent("sortie", "Sortie"))
     if vue == DETAIL:
         colonnes.append(_argent("transfert", "Transfert net"))
+        if any(l.poste in BANQUE_SEULE for l in lignes):
+            colonnes.append(_argent("hors_carte", "Hors carte"))
     if vue == PRETS:
         colonnes.extend([_argent("capital", "Dont capital"), _argent("interets", "Dont intérêts")])
     colonnes.extend([_col("piece", "Pièce", 180, "Dynamic Link", options="type_piece"),
@@ -138,16 +149,108 @@ def _detail(lignes, vue):
                      _col("libelle", "Libellé", 320)])
     tableau = [
         dict(jour=l.jour, compte=l.compte, poste=l.poste, beneficiaire=l.beneficiaire,
-             entree=l.montant / 1000 if l.montant > 0 and l.poste != TRANSFERT else None,
-             sortie=-l.montant / 1000 if l.montant < 0 and l.poste != TRANSFERT else None,
-             transfert=l.montant / 1000 if l.poste == TRANSFERT else None, capital=l.capital / 1000,
-             interets=l.interets / 1000, piece=l.piece, type_piece=l.type_piece, libelle=l.libelle)
+             entree=l.montant / 1000 if l.montant > 0 and l.poste not in TRANSFERTS else None,
+             sortie=-l.montant / 1000 if l.montant < 0 and l.poste not in TRANSFERTS else None,
+             transfert=l.montant / 1000 if l.poste == TRANSFERT else None,
+             hors_carte=l.montant / 1000 if l.poste in BANQUE_SEULE else None,
+             capital=l.capital / 1000, interets=l.interets / 1000,
+             piece=l.piece, type_piece=l.type_piece, libelle=l.libelle)
         for l in lignes if vue == DETAIL or l.poste == vue
     ]
     return colonnes, tableau
 
 
+def _transferts(lignes, compte):
+    """Une seule ligne par transfert, visible depuis chacun des deux comptes."""
+    tableau = []
+    totaux = defaultdict(int)
+    for l in lignes:
+        if l.poste not in TRANSFERTS or (l.poste == TRANSFERT and l.montant > 0):
+            continue
+        origine, destination = (l.compte, l.beneficiaire) if l.montant < 0 else (l.beneficiaire, l.compte)
+        if compte not in (TOUS, origine, destination):
+            continue
+        if CAISSE not in (origine, destination):
+            statut = "Entre banques"
+        elif l.poste == TRANSFERT:
+            statut = "Inclus dans la carte"
+        elif l.poste == HORS_CARTE:
+            statut = "Exclu de la carte"
+        else:
+            statut = "Absent de la carte"
+        totaux[origine, destination] += abs(l.montant)
+        tableau.append(dict(jour=l.jour, origine=origine, destination=destination, montant=abs(l.montant) / 1000,
+                            statut=statut, type_piece=l.type_piece, piece=l.piece, libelle=l.libelle))
+    colonnes = [_col("jour", "Date", 105, "Date"), _col("origine", "De", 155), _col("destination", "Vers", 155),
+                _argent("montant", "Montant"), _col("statut", "Espèce à verser", 180),
+                _col("piece", "Pièce", 180, "Dynamic Link", options="type_piece"),
+                _col("type_piece", "Type de pièce", 120, hidden=1), _col("libelle", "Libellé", 320)]
+    resume = []
+    for a, b in ((CAISSE, ZITOUNA), (CAISSE, BIAT), (ZITOUNA, CAISSE), (BIAT, CAISSE),
+                 (ZITOUNA, BIAT), (BIAT, ZITOUNA)):
+        if compte not in (TOUS, a, b) or (CAISSE not in (a, b) and not totaux[a, b]):
+            continue
+        titre = f"{a} → {b}".replace(CAISSE, "Espèces")
+        resume.append(_indicateur(titre, totaux[a, b], "Orange" if b == CAISSE else "Blue"))
+    note = ("Chaque transfert apparaît une fois. Seule la banque change de solde pour les mouvements exclus "
+            "ou absents de la carte. Les retraits sans entrée en caisse et les versements sans pièce liée "
+            "figurent dans « Espèces à vérifier ».")
+    return colonnes, tableau, note, None, resume
+
+
+def _a_verifier(lignes, debut, fin, compte):
+    """Isoler les indices des relevés bancaires sans les ajouter aux montants comptables."""
+    colonnes = [_col("jour", "Date du relevé", 125, "Date"), _col("compte", "Banque"),
+                _col("sens", "Opération"), _argent("montant", "Montant"), _col("motif", "À vérifier", 315),
+                _col("piece", "Pièce liée", 185, "Dynamic Link", options="type_piece"),
+                _col("type_piece", "Type de pièce", 120, hidden=1),
+                _col("releve", "Mouvement bancaire", 195, "Link", options="BRS Bank Movement")]
+    if not frappe.has_permission("BRS Bank Movement", "read"):
+        return colonnes, [], "La lecture des mouvements bancaires est nécessaire pour ce contrôle.", None, []
+    banques = [compte] if compte in (ZITOUNA, BIAT) else [ZITOUNA, BIAT]
+    releves = frappe.get_list(
+        "BRS Bank Movement",
+        filters={"date": ["between", [debut, fin]], "banque": ["in", banques],
+                 "categorie": "caisse", "ignore_manuel": 0},
+        fields=["name", "date", "banque", "debit", "credit", "document_type", "document_name"],
+        order_by="date asc, name asc", limit_page_length=0)
+    retraits = defaultdict(int)
+    for l in lignes:
+        if l.poste in TRANSFERTS and l.beneficiaire == CAISSE and l.montant < 0:
+            retraits[l.compte, l.type_piece, l.piece] -= l.montant
+    tableau = []
+    for r in releves:
+        debit = millimes(r.debit)
+        if debit:
+            cle = (r.banque, r.document_type, r.document_name)
+            if retraits[cle] >= debit:
+                retraits[cle] -= debit
+                continue
+            if retraits[cle]:
+                motif = "Montant en caisse inférieur au retrait"
+                retraits[cle] = 0
+            elif not r.document_name:
+                motif = "Retrait sans pièce liée"
+            else:
+                motif = "Aucune entrée en caisse liée sur la période"
+        elif r.document_name or not r.credit:
+            continue
+        else:
+            motif = "Versement sans pièce liée"
+        tableau.append(dict(jour=r.date, compte=r.banque, sens="Retrait" if debit else "Versement",
+                            montant=(debit or millimes(r.credit)) / 1000, motif=motif, releve=r.name,
+                            piece=r.document_name, type_piece=r.document_type))
+    note = ("Le libellé du relevé ne prouve pas un passage en caisse. Ces lignes ne modifient aucun solde. "
+            "Les pièces liées gardent leur classement comptable.")
+    resume = [dict(label="Opérations à vérifier", value=len(tableau), datatype="Int", indicator="Orange")]
+    return colonnes, tableau, note, None, resume
+
+
 def presenter(soldes, lignes, debut, fin, compte, vue):
+    if vue == INTERNES:
+        return _transferts(lignes, compte)
+    if vue == A_VERIFIER:
+        return _a_verifier(lignes, debut, fin, compte)
     if compte != TOUS:
         soldes = {compte: soldes[compte]}
         lignes = [l for l in lignes if l.compte == compte]
@@ -186,10 +289,10 @@ def presenter(soldes, lignes, debut, fin, compte, vue):
     note = "Montants en TND. Les entrées et sorties excluent les transferts internes."
     if compte != TOUS:
         note += " La variation du compte inclut ses transferts nets."
-    exclus = sum(l.montant for l in lignes if l.poste == HORS_CARTE)
-    if exclus and vue in (MENSUEL, PAR_COMPTE, DETAIL):
-        montant = f"{exclus / 1000:,.3f}".replace(",", " ").replace(".", ",")
-        note += f" Les entrées incluent {montant} DT reçus en banque et exclus de la carte Espèce à verser."
+    if vue in (MENSUEL, PAR_COMPTE, DETAIL) and any(l.poste in BANQUE_SEULE for l in lignes):
+        montant = f"{bilan['hors_carte'] / 1000:+,.3f}".replace(",", " ").replace(".", ",")
+        note += (f" La variation inclut {montant} DT de transferts hors carte qui affectent uniquement la banque."
+                 " Voir « Transferts internes » pour le détail.")
     if vue == VEHICULES:
         note += " Les échéances de leasing sont comptées au montant payé, hors avances et entretien."
     return colonnes, tableau, note, graphique, resume
@@ -205,7 +308,8 @@ def execute(filters=None):
     vue = filtres.get("vue") or MENSUEL
     if debut < ORIGINE or fin < debut:
         frappe.throw("Choisissez une période valide à partir du 1er janvier 2026.")
-    if compte not in (TOUS, *COMPTES) or vue not in (MENSUEL, PAR_COMPTE, PAR_TIERS, DETAIL, *POSTES):
+    vues = (MENSUEL, PAR_COMPTE, PAR_TIERS, DETAIL, INTERNES, A_VERIFIER, *POSTES)
+    if compte not in (TOUS, *COMPTES) or vue not in vues:
         frappe.throw("Compte ou vue inconnu.")
     soldes, lignes = mouvements(debut, fin)
     return presenter(soldes, lignes, debut, fin, compte, vue)
