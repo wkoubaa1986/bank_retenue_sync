@@ -19,6 +19,7 @@ BIAT = "BIAT"
 CAISSE = "Espèces à verser"
 COMPTES = (ZITOUNA, BIAT, CAISSE)
 SALAIRES = "Salaires"
+COMPTE_LOYER = "Loyer du Bureau - A&S"
 VEHICULES = "Remboursements véhicules"
 PRETS = "Remboursements de prêts"
 POSTES = (SALAIRES, VEHICULES, PRETS)
@@ -48,6 +49,7 @@ class Flux:
     beneficiaire: str = ""
     capital: int = 0
     interets: int = 0
+    loyer: bool | None = False  # None si la pièce ne permet pas d’isoler le loyer.
 
 
 def _lire_caisse(fin):
@@ -124,6 +126,10 @@ def _classer(ligne, debits, contrats, reference, remarque):
     ligne.libelle = texte or ligne.libelle
     if ligne.montant >= 0 or ligne.poste != AUTRES:
         return
+    # Un loyer de leasing ou une taxe sur le loyer ne sont pas le loyer du local.
+    # Garder le poste historique. La simulation seule exploite cette ventilation.
+    if debits.get(COMPTE_LOYER):
+        ligne.loyer = True if debits == {COMPTE_LOYER: -ligne.montant} else None
     if debits.get("Salaire - A&S") or debits.get("Paie à Payer - A&S"):
         ligne.poste = SALAIRES
         nom = re.sub(r"^salaire\s+", "", texte, flags=re.I)
