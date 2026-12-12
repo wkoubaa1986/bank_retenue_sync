@@ -51,3 +51,5 @@ bank_retenue_sync.patches.virement_eges_plus_20261210
 bank_retenue_sync.patches.majoration_carte_commande_04964
 # Certificats de retenue : la regularisation automatique etait eteinte depuis le 30/10/2026 par un enregistrement des reglages (champ a cocher jamais enregistre lu 0) ; rallumee (11/12/2026).
 bank_retenue_sync.patches.ras_regularisation_auto_rallumee
+# Certificats recus : la retenue de TVA d'un organisme public (25 % de la TVA) se lit dans le PDF, pas dans l'export du portail ; releve des PDF deja ranges (12/12/2026).
+bank_retenue_sync.patches.retenue_tva_des_certificats

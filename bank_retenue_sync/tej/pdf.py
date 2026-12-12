@@ -147,6 +147,14 @@ def _pdf_auto() -> bool:
                                            "pdf_auto_apres_rapprochement"))
 
 
+def _relever_retenue_tva(certificat: str) -> None:
+    """Le PDF vient d'etre range : on y lit la retenue de TVA, que l'export du portail ne donne
+    pas (cf. `tej/retenue_tva.py`). Ne leve jamais."""
+    from bank_retenue_sync.tej import retenue_tva
+
+    retenue_tva.relever(certificat)
+
+
 def traiter_un(certificat: str, insert: bool = True) -> dict:
     """Telecharge et range le PDF d'UN certificat. -> {statut, ...}.
 
@@ -175,6 +183,7 @@ def traiter_un(certificat: str, insert: bool = True) -> dict:
         frappe.db.set_value(DOCTYPE, cert.name, {
             "pdf_file": manuel.file_url, "pdf_attached_to_pe": 1,
             "pdf_attache_a": "%s: %s (depose a la main)" % (doctype, nom)}, update_modified=False)
+        _relever_retenue_tva(cert.name)
         frappe.db.commit()
         return {"statut": "justificatif manuel deja present", "reference": cert.reference,
                 "file_url": manuel.file_url, "cible": "%s: %s" % (doctype, nom)}
@@ -187,6 +196,7 @@ def traiter_un(certificat: str, insert: bool = True) -> dict:
         frappe.db.set_value(DOCTYPE, cert.name, {
             "pdf_file": res["file_url"], "pdf_attached_to_pe": 1,
             "pdf_attache_a": res["cible"]}, update_modified=False)
+        _relever_retenue_tva(cert.name)
         frappe.db.commit()
         return {**res, "reference": cert.reference}
     except Exception as e:

@@ -28,6 +28,9 @@
   "column_break_montants",
   "montant_retenue",
   "taux",
+  "retenue_tva",
+  "montant_servi",
+  "pdf_lu",
   "anomalie",
   "anomalie_raison",
   "section_rapprochement",
@@ -202,6 +205,29 @@
    "fieldname": "taux",
    "fieldtype": "Percent",
    "label": "Taux",
+   "read_only": 1
+  },
+  {
+   "description": "Lue dans le PDF du certificat : ce qui manque entre le TTC, la retenue et le montant servi. Un organisme public retient 25 % de la TVA en plus du 1 %. L'export du portail ne la donne pas.",
+   "fieldname": "retenue_tva",
+   "fieldtype": "Currency",
+   "label": "TVA retenue à la source",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "fieldname": "montant_servi",
+   "fieldtype": "Currency",
+   "label": "Montant servi",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "description": "Le total du PDF a été relu et correspond au certificat.",
+   "fieldname": "pdf_lu",
+   "fieldtype": "Check",
+   "label": "PDF relu",
    "read_only": 1
   },
   {
@@ -392,7 +418,7 @@
   }
  ],
  "links": [],
- "modified": "2026-08-12 12:00:00.000000",
+ "modified": "2026-12-12 03:30:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Retenue Certificate",

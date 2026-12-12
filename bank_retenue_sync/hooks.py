@@ -277,6 +277,11 @@ doc_events = {
     "Payment Entry": {
         "before_validate": "bank_retenue_sync.bank.monetique.diriger_paiement_carte",
     },
+    # Un PDF depose sans son extension s'affiche comme du texte (certificat de la RNTA, 22/05/2026) :
+    # on la lui rend — cf. fichiers.py.
+    "File": {
+        "after_insert": "bank_retenue_sync.fichiers.extension_pdf",
+    },
     "Purchase Invoice": {
         "before_validate": "bank_retenue_sync.achat.facture.a_l_enregistrement",
         "before_submit": "bank_retenue_sync.achat.facture.avant_validation",
