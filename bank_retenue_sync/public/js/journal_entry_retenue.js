@@ -206,6 +206,7 @@ function fenetre(frm, etat) {
         label: __("Téléphone du fournisseur"), default: etat.telephone || "",
       },
       { fieldtype: "Section Break" },
+      { fieldtype: "HTML", fieldname: "lecture_coord" },
       { fieldtype: "HTML", fieldname: "manques" },
       { fieldtype: "HTML", fieldname: "lecture" },
     ],
@@ -293,12 +294,44 @@ function fenetre(frm, etat) {
     d.fields_dict.lecture.$wrapper.find("[data-lire]").on("click", () => lire(frm, d));
   }
 
+  // 🤖 L’e-mail et le téléphone sont presque toujours imprimés dans l’en-tête de la facture :
+  // autant les y lire que les faire taper. La lecture remplit les cases, elle n’enregistre rien.
+  if (etat.statut !== "Émis" && etat.supplier && (!etat.email || !etat.telephone)) {
+    d.fields_dict.lecture_coord.$wrapper.html(
+      `<button class="btn btn-sm btn-default" data-coord>🤖 ${__(
+        "Lire l’e-mail et le téléphone sur la facture")}</button>
+       <span data-coord-resultat class="text-muted" style="font-size:12px;margin-left:8px"></span>`);
+    d.fields_dict.lecture_coord.$wrapper.find("[data-coord]").on("click", () => lire_coord(frm, d));
+  }
+
   if (!manques.length && etat.statut !== "Émis" && !etat.bloque) {
     d.set_secondary_action_label(__("Répéter à blanc"));
     d.set_secondary_action(() => lancer(frm, d, true));
     d.set_primary_action(__("Émettre pour de bon"), () => confirmer(frm, d));
   }
   d.show();
+}
+
+// Les coordonnées lues ne remplacent jamais ce qui est déjà saisi : elles ne remplissent que
+// les cases vides, et rien n’est écrit sur la fiche avant « Enregistrer » ou l’émission.
+async function lire_coord(frm, d) {
+  const $z = d.fields_dict.lecture_coord.$wrapper.find("[data-coord-resultat]");
+  $z.text(__("Lecture en cours…"));
+  let r;
+  try {
+    r = (await frappe.call({ method: `${API}.lire_coordonnees`, freeze: true,
+                             freeze_message: __("Lecture de la facture…"),
+                             args: { journal_entry: frm.doc.name } })).message || {};
+  } catch (e) { $z.empty(); return; }
+  if (!r.lu) { $z.text(r.raison || __("Rien de lisible.")); return; }
+  const poses = [];
+  if (r.email && !d.get_value("email")) { d.set_value("email", r.email); poses.push(r.email); }
+  if (r.telephone && !d.get_value("telephone")) {
+    d.set_value("telephone", r.telephone); poses.push(r.telephone);
+  }
+  $z.text(poses.length
+    ? __("Lu sur {0} : {1}. Vérifiez avant d’enregistrer.", [r.fichier || "", poses.join(" · ")])
+    : __("Rien de plus que ce qui est déjà saisi."));
 }
 
 // La lecture PROPOSE, elle ne crée rien : un doublon de fournisseur éparpille ses factures sur

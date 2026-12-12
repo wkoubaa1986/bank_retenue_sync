@@ -879,6 +879,128 @@ def lire_facture(journal_entry: str, fichier: str = None) -> dict:
             "candidat_certain": certain, "candidats": candidats}
 
 
+# ------------------------------------------------------------------ lire les coordonnees
+
+
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+#: Les premiers chiffres d'un numero MOBILE tunisien (8 chiffres). TEJ demande « un numero de
+#: telephone » : celui qu'on decroche est le portable, pas le standard ni le fax.
+_DEBUTS_MOBILE = "2459"
+
+
+def _national(numero) -> str:
+    """Les 8 chiffres nationaux d'un numero tunisien, ou tous ses chiffres. Fonction pure."""
+    chiffres = re.sub(r"\D", "", str(numero or ""))
+    for prefixe in ("00216", "216"):
+        if chiffres.startswith(prefixe) and len(chiffres) == len(prefixe) + 8:
+            return chiffres[len(prefixe):]
+    return chiffres
+
+
+def telephone_prefere(telephones) -> str:
+    """Le numero a donner a TEJ parmi ceux que porte la facture, ou "". Fonction pure.
+
+    `telephones` : [{libelle, numero}] ou [numero]. Le portable d'abord (libelle GSM / mobile,
+    ou numero national commençant par 2, 4, 5 ou 9), sinon le premier numero complet. Un FAX
+    n'est jamais retenu : personne n'y repond.
+    """
+    retenus = []
+    for t in telephones or []:
+        libelle, numero = ((t.get("libelle") or ""), (t.get("numero") or "")) \
+            if isinstance(t, dict) else ("", t)
+        numero = " ".join(str(numero or "").split())
+        if "fax" in str(libelle).lower() or len(_national(numero)) < 8:
+            continue
+        mobile = any(m in str(libelle).lower() for m in ("gsm", "mob", "port")) \
+            or (len(_national(numero)) == 8 and _national(numero)[0] in _DEBUTS_MOBILE)
+        retenus.append((0 if mobile else 1, numero))
+    return sorted(retenus, key=lambda r: r[0])[0][1] if retenus else ""
+
+
+def coordonnees_lues(lu, nos_emails=()) -> dict:
+    """Ce qu'on garde de la reponse du modele. -> {email, telephone}. Fonction pure.
+
+    ⚠️ ON NE CROIT PAS LE MODELE SUR LA FORME. L'e-mail doit en etre un, et ne jamais etre le
+    NOTRE : une facture porte les coordonnees de l'emetteur ET parfois celles du client. Rendre
+    notre adresse comme celle du fournisseur la declarerait a TEJ sous son matricule.
+    """
+    lu = lu if isinstance(lu, dict) else {}
+    nos = {str(e or "").strip().lower() for e in nos_emails or () if e}
+    trouve = _EMAIL.search(str(lu.get("email") or ""))
+    email = trouve.group(0).lower() if trouve else ""
+    if email in nos:
+        email = ""
+    return {"email": email, "telephone": telephone_prefere(lu.get("telephones"))}
+
+
+def _nos_emails() -> list:
+    from customization_app.caisse_depenses import COMPANY
+
+    return [frappe.db.get_value("Company", COMPANY, "email")]
+
+
+def _lire_coordonnees_du_scan(contenu, mime) -> dict:
+    """Demande au modele l'e-mail et les telephones de l'EMETTEUR du document. -> dict brut."""
+    import json
+
+    from customization_app.caisse_depenses import COMPANY, _bloc_document
+
+    from bank_retenue_sync.ai.invoice_extract import _get_client_model_temp
+
+    client, model, _t = _get_client_model_temp()
+    res = client.responses.create(
+        model=model,
+        instructions=(
+            "Tu lis une facture d'achat tunisienne. Réponds STRICTEMENT en JSON : "
+            "{\"email\": <l'adresse e-mail de l'ÉMETTEUR de la facture (le fournisseur : "
+            "en-tête, pied de page ou cachet), telle qu'écrite ; null si absente>, "
+            "\"telephones\": [{\"libelle\": <le mot qui précède le numéro : Tél, GSM, Mobile, "
+            "Fax… ; null s'il n'y en a pas>, \"numero\": <le numéro tel qu'écrit>}]}. "
+            "Tous les numéros de l'émetteur, dans l'ordre du document. N'invente rien : une "
+            "valeur illisible vaut null. Jamais les coordonnées du CLIENT destinataire (%s)."
+            % COMPANY),
+        input=[{"role": "user", "content": [
+            _bloc_document(contenu, mime),
+            {"type": "input_text",
+             "text": "Lis l'e-mail et les numéros de téléphone du fournisseur."}]}])
+    texte = (res.output_text or "").strip().strip("`")
+    if texte.lower().startswith("json"):
+        texte = texte.split("\n", 1)[1]
+    try:
+        return json.loads(texte)
+    except Exception:
+        return {}
+
+
+@frappe.whitelist()
+def lire_coordonnees(journal_entry: str, fichier: str = None) -> dict:
+    """Lit sur la facture jointe l'e-mail et le telephone du fournisseur. NE LES ENREGISTRE PAS.
+
+    TEJ les exige d'un beneficiaire declare pour la premiere fois, et ils sont presque toujours
+    imprimes dans l'en-tete de sa facture (LA TOLERIE MODERNE, FV26354). La lecture PROPOSE :
+    l'ecran remplit les deux cases, l'utilisateur les relit, et c'est `completer` qui les ecrit
+    sur la fiche du fournisseur.
+    """
+    frappe.only_for(["System Manager", "Accounts Manager"])
+    scan = _scan_de(journal_entry, fichier)
+    if not scan:
+        return {"lu": False, "raison": _("aucune pièce jointe sur cette écriture")}
+    if isinstance(scan, dict):
+        return {"lu": False,
+                "raison": _("la pièce jointe est référencée mais son fichier est introuvable "
+                            "sur ce serveur : {0}").format(", ".join(scan["absents"]))}
+    contenu, mime, nom_fichier = scan
+    try:
+        coord = coordonnees_lues(_lire_coordonnees_du_scan(contenu, mime), _nos_emails())
+    except Exception as e:
+        return {"lu": False, "raison": str(e)[:200]}
+    if not coord["email"] and not coord["telephone"]:
+        return {"lu": False, "fichier": nom_fichier,
+                "raison": _("ni e-mail ni téléphone lisibles sur « {0} »").format(nom_fichier)}
+    return {"lu": True, "fichier": nom_fichier, **coord}
+
+
 @frappe.whitelist()
 def creer_fournisseur(journal_entry: str, nom=None, matricule=None) -> dict:
     """Cree (ou retrouve) la fiche fournisseur et la rattache a la ligne.

@@ -213,3 +213,57 @@ class TestDepotAffiche(unittest.TestCase):
         with mock.patch.object(depot, "bloquant", return_value=None), \
              mock.patch.object(depot, "dernier", return_value=None):
             self.assertIsNone(emis_journal._depot_affiche("ACC-JV-TEST"))
+
+
+class TestCoordonneesLuesSurLaFacture(unittest.TestCase):
+    """`emis_journal.telephone_prefere` et `coordonnees_lues` : ce qu'on garde de la lecture.
+
+    L'en-tete de LA TOLERIE MODERNE (FV26354) porte « Tél : +216 31 510 261 - Gsm : +216 56 661
+    061 - E-mail : … » : TEJ veut UN numero, et c'est le portable.
+    """
+
+    ENTETE = [{"libelle": "Tél", "numero": "+216 31 510 261"},
+              {"libelle": "Gsm", "numero": "+216 56 661 061"}]
+
+    def test_le_portable_passe_avant_le_fixe(self):
+        self.assertEqual(emis_journal.telephone_prefere(self.ENTETE), "+216 56 661 061")
+
+    def test_sans_libelle_le_portable_se_reconnait_a_son_premier_chiffre(self):
+        self.assertEqual(emis_journal.telephone_prefere(["71 234 567", "98 765 432"]),
+                         "98 765 432")
+        self.assertEqual(emis_journal.telephone_prefere(["0021671234567", "+21622333444"]),
+                         "+21622333444")
+
+    def test_a_defaut_de_portable_le_fixe(self):
+        self.assertEqual(emis_journal.telephone_prefere(
+            [{"libelle": "Tél", "numero": "71 234 567"}]), "71 234 567")
+
+    def test_un_fax_n_est_jamais_retenu(self):
+        self.assertEqual(emis_journal.telephone_prefere(
+            [{"libelle": "Fax", "numero": "98 765 432"},
+             {"libelle": "Tél", "numero": "71 234 567"}]), "71 234 567")
+        self.assertEqual(emis_journal.telephone_prefere(
+            [{"libelle": "Fax", "numero": "71 234 568"}]), "")
+
+    def test_un_numero_incomplet_est_ecarte(self):
+        self.assertEqual(emis_journal.telephone_prefere(["56 661", None, ""]), "")
+        self.assertEqual(emis_journal.telephone_prefere(None), "")
+
+    def test_la_lecture_de_l_entete(self):
+        self.assertEqual(
+            emis_journal.coordonnees_lues({"email": "E-mail : LaTolerie@Gmail.com",
+                                           "telephones": self.ENTETE}),
+            {"email": "latolerie@gmail.com", "telephone": "+216 56 661 061"})
+
+    def test_notre_adresse_n_est_jamais_celle_du_fournisseur(self):
+        """Une facture porte parfois les coordonnees du client : les declarer a TEJ sous le
+        matricule du fournisseur serait faux."""
+        lu = emis_journal.coordonnees_lues({"email": "Contact@Nous.tn", "telephones": []},
+                                           nos_emails=["contact@nous.tn", None])
+        self.assertEqual(lu, {"email": "", "telephone": ""})
+
+    def test_une_reponse_inexploitable_ne_rend_rien(self):
+        for lu in (None, {}, [], {"email": "pas une adresse", "telephones": "?"},
+                   {"email": None, "telephones": None}):
+            self.assertEqual(emis_journal.coordonnees_lues(lu),
+                             {"email": "", "telephone": ""}, lu)
