@@ -1,0 +1,103 @@
+"""Régressions du rapport Banque, avec des pièces et des montants fictifs."""
+import json
+import unittest
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+import frappe
+
+from bank_retenue_sync import install
+from bank_retenue_sync.bank_retenue_sync.report.flux_de_tresorerie import flux_de_tresorerie as rapport
+from bank_retenue_sync.bank_retenue_sync.report.flux_de_tresorerie import sources as src
+
+DEBUT = date(2026, 1, 1)
+FIN = date(2026, 3, 31)
+
+
+def mouvement(montant, compte=src.ZITOUNA, piece="JV1", poste=src.AUTRES):
+    return src.Flux(DEBUT, compte, montant, src.JOURNAL, piece, poste, "")
+
+
+class TestFluxTresorerie(unittest.TestCase):
+    def test_formule_carte_et_versements_exclus(self):
+        config = {"excluded_versements": [{"versement_ref": "EXCLU"}]}
+        donnees = {
+            "entrees_detail": [dict(date=DEBUT, montant=501.123, erp_name="SI", client="Client")],
+            "sorties_achat": [dict(date=DEBUT, montant=5, invoice_number="PI", supplier="Fournisseur")],
+            "sorties_dep": [dict(date=DEBUT, montant=10.001, journal_entry_number="DEP")],
+            "versements": [dict(date=DEBUT, montant=100, journal_entry_number=ref) for ref in ("JV1", "EXCLU")],
+        }
+        lignes, exclus = src.flux_caisse(config, donnees)
+        self.assertEqual(exclus, {"EXCLU"})
+        self.assertEqual(sum(l.montant for l in lignes), 386122)
+        lignes.extend([mouvement(100000, src.BIAT), mouvement(100000, piece="EXCLU", poste=src.HORS_CARTE)])
+        lignes = list(src.transferts(lignes))
+        total = rapport._bilan(lignes, 0)
+        self.assertEqual(total["entrees"], 601123)
+        self.assertEqual(total["sorties"], 15001)
+        self.assertEqual(total["transferts"], 0)
+        self.assertEqual(total["solde"], 586122)
+        self.assertEqual(sum(l.poste == src.TRANSFERT for l in lignes), 2)
+        detail = rapport._detail(lignes, rapport.DETAIL)[1]
+        self.assertEqual(sum(r["entree"] or 0 for r in detail), 601.123)
+        self.assertEqual(sum(r["sortie"] or 0 for r in detail), 15.001)
+        self.assertEqual(sum(r["transfert"] or 0 for r in detail), 0)
+
+    def test_transfert_partiel_et_deux_sens_sur_une_meme_banque(self):
+        lignes = list(src.transferts([mouvement(-600), mouvement(500, src.BIAT)]))
+        self.assertEqual(rapport._bilan(lignes, 0)["sorties"], 100)
+        self.assertEqual(rapport._bilan([l for l in lignes if l.compte == src.BIAT], 20)["solde"], 520)
+        meme_banque = list(src.transferts([mouvement(-400), mouvement(300)]))
+        self.assertEqual(rapport._bilan(meme_banque, 0)["entrees"], 300)
+        self.assertEqual(rapport._bilan(meme_banque, 0)["sorties"], 400)
+
+    def test_pret_capital_et_interets_une_seule_echeance(self):
+        ligne = mouvement(-120500)
+        src._classer(ligne, {"Prêts garantis - A&S": 100000, "Frais bancaire Emprunt - A&S": 20500},
+                     [], "Remboursement 3/10 Prêt A", "")
+        self.assertEqual((ligne.poste, ligne.beneficiaire), (src.PRETS, "Prêt A"))
+        self.assertEqual(rapport._bilan([ligne], 0)["prets"], 120500)
+        tiers = rapport._beneficiaires([ligne], 241000)[1][0]
+        self.assertEqual((tiers["capital"], tiers["interets"], tiers["poids"]), (100, 20.5, 50))
+        frais = mouvement(-2000)
+        src._classer(frais, {"Frais bancaire Emprunt - A&S": 2000}, [], "Frais de mise en place de prêt", "")
+        self.assertEqual(frais.poste, src.AUTRES)
+
+    def test_leasing_ttc_reel_sans_avances_ni_entretien(self):
+        contrats = [{"reference_bancaire": "REF1", "libelle": "Leasing Fourgon"}]
+        debits = {"Charges remboursement véhicules - A&S": 887368}
+        mensualite = mouvement(-680232)
+        src._classer(mensualite, debits, contrats, "", "REF1\nFourgon")
+        self.assertEqual(mensualite.beneficiaire, "Leasing Fourgon")
+        reparation = mouvement(-50000)
+        src._classer(reparation, debits, contrats, "Réparation véhicule", "")
+        avance = mouvement(-500000)
+        src._classer(avance, {**debits, "Amortissement Cumulé - A&S": 300000},
+                     contrats, "Paiement avance", "REF1")
+        self.assertEqual(rapport._bilan([mensualite, reparation, avance], 0)["vehicules"], 680232)
+
+    def test_salaire_et_report_sur_mois_sans_flux(self):
+        salaire = mouvement(-1200000)
+        src._classer(salaire, {"Salaire - A&S": 1200000}, [], "Salaire Test 01-2026", "")
+        self.assertEqual(salaire.beneficiaire, "Test")
+        soldes = {src.ZITOUNA: 2200500, src.BIAT: 4000, src.CAISSE: 0}
+        _, lignes, _, graphique, _ = rapport.presenter(soldes, [salaire], DEBUT, FIN, src.ZITOUNA, rapport.MENSUEL)
+        self.assertEqual(lignes[0]["salaires"], 1200)
+        self.assertEqual(lignes[1]["ouverture"], 1000.5)
+        self.assertEqual(lignes[-1]["solde"], 1000.5)
+        self.assertEqual(len(graphique["data"]["labels"]), 3)
+
+    def test_acces_banque_et_raccourci(self):
+        with patch.object(frappe, "only_for", side_effect=frappe.PermissionError) as acces:
+            with self.assertRaises(frappe.PermissionError):
+                rapport.execute({})
+            acces.assert_called_once_with("Banque")
+        module = Path(rapport.__file__).parents[2]
+        doc = json.loads(Path(rapport.__file__).with_suffix(".json").read_text())
+        ws = json.loads((module / "workspace/banque/banque.json").read_text())
+        self.assertEqual(doc["roles"], [{"role": "Banque"}])
+        self.assertEqual(doc["name"], install.REPORT_FLUX)
+        self.assertEqual(sum(s["link_to"] == doc["name"] for s in ws["shortcuts"]), 1)
+        self.assertEqual(sum(b["data"].get("shortcut_name") == install.LABEL_FLUX
+                             for b in json.loads(ws["content"])), 1)

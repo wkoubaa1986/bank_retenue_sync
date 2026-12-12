@@ -30,6 +30,8 @@ REPORT_A_VENIR = "Paiements a venir"
 # bloc par son `shortcut_name`, qui est le LIBELLE. Un accent de trop et le migrate ajouterait un
 # second bloc pointant un raccourci inexistant.
 LABEL_A_VENIR = REPORT_A_VENIR
+REPORT_FLUX = "Flux de tresorerie"
+LABEL_FLUX = "Flux de trésorerie"
 CARTE = "Trésorerie A&S"
 
 # L'espace « Banque » appartient a cette app : c'est la que vivent deja l'identification
@@ -109,6 +111,23 @@ def _ajouter_raccourci_a_venir():
         ws.save()
         frappe.db.commit()
     return LABEL_A_VENIR
+
+
+def _ajouter_raccourci_flux():
+    """Compléter aussi les espaces Banque personnalisés dont Frappe saute l’import."""
+    if not frappe.db.exists("Workspace", WORKSPACE_BANQUE) or not frappe.db.exists("Report", REPORT_FLUX):
+        return
+    ws = frappe.get_doc("Workspace", WORKSPACE_BANQUE)
+    raccourci = next((s for s in ws.shortcuts if s.link_to == REPORT_FLUX), None)
+    if not raccourci:
+        ws.append("shortcuts", {"type": "Report", "link_to": REPORT_FLUX, "label": LABEL_FLUX,
+                                "report_ref_doctype": "Journal Entry", "color": "Green"})
+    label = raccourci.label if raccourci else LABEL_FLUX
+    ajoute = _ajouter_bloc(ws, "shortcut", label, col=4)
+    if ajoute:
+        _positionner_apres(ws, label, LABEL_A_VENIR)
+    if ajoute or not raccourci:
+        ws.save(ignore_permissions=True)
 
 
 def _ajouter_raccourci_partenaire():
@@ -205,6 +224,7 @@ def after_migrate():
     _restreindre_onglet_banque()
     _ajouter_raccourci_paiements()
     _ajouter_raccourci_a_venir()
+    _ajouter_raccourci_flux()
     _ajouter_carte_tresorerie()
     _ajouter_raccourci_cloture()
     _ajouter_raccourci_partenaire()
