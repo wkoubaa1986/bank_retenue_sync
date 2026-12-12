@@ -154,6 +154,46 @@ class TestFluxTresorerie(unittest.TestCase):
         self.assertEqual(lignes[-1]["solde"], 1000.5)
         self.assertEqual(len(graphique["data"]["labels"]), 3)
 
+    def test_journalier_solde_reporte_jours_vides_et_transferts(self):
+        debut, fin = date(2028, 2, 28), date(2028, 3, 1)
+        soldes = {src.ZITOUNA: 100000, src.BIAT: 0, src.CAISSE: 50000}
+        depot = mouvement(50000, src.ZITOUNA, poste=src.TRANSFERT)
+        caisse = mouvement(-50000, src.CAISSE, poste=src.TRANSFERT)
+        entree = mouvement(30000)
+        depot.jour = caisse.jour = entree.jour = debut
+        salaire = mouvement(-75000, poste=src.SALAIRES)
+        exclu = mouvement(20000, poste=src.HORS_CARTE)
+        salaire.jour = exclu.jour = fin
+        flux = [entree, depot, caisse, salaire, exclu]
+        _, jours, _, graphique, resume = rapport.presenter(soldes, flux, debut, fin, rapport.TOUS, rapport.JOURNALIER)
+        self.assertEqual([j["groupe"] for j in jours], ["2028-02-28", "2028-02-29", "2028-03-01", "Total période"])
+        self.assertEqual([j["variation"] for j in jours], [30, 0, -55, -25])
+        self.assertEqual([j["ouverture"] for j in jours], [150, 180, 180, 150])
+        self.assertEqual([j["solde"] for j in jours], [180, 180, 125, 125])
+        self.assertEqual(resume[-1]["value"], 125)
+        self.assertEqual(graphique["data"]["labels"], ["28/02/2028", "29/02/2028", "01/03/2028"])
+        self.assertEqual([s["values"] for s in graphique["data"]["datasets"]], [[30, 0, 0], [0, 0, -55]])
+        mois = rapport.presenter(soldes, flux, debut, fin, rapport.TOUS, rapport.MENSUEL)[1]
+        self.assertEqual(mois[-1], jours[-1])
+        banque = rapport.presenter(soldes, flux, debut, fin, src.ZITOUNA, rapport.JOURNALIER)[1]
+        self.assertEqual((banque[0]["transferts"], banque[0]["variation"]), (50, 80))
+        self.assertEqual((banque[2]["hors_carte"], banque[2]["salaires"]), (20, 75))
+
+    def test_une_journee_et_choix_des_graphiques(self):
+        soldes = {src.ZITOUNA: 105000}
+        salaire = mouvement(-50125, poste=src.SALAIRES)
+        for graphique, valeurs in ((rapport.VARIATION, [0, -50.125]), (rapport.SOLDE, [54.875]),
+                                    (rapport.ENTREES_SORTIES, [0, 50.125]), (rapport.CHARGES, [50.125, 0, 0])):
+            with self.subTest(graphique=graphique):
+                _, rows, _, chart, _ = rapport.presenter(soldes, [salaire], DEBUT, DEBUT, rapport.TOUS,
+                                                         rapport.JOURNALIER, graphique)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["solde"], 54.875)
+                self.assertEqual(chart["data"]["labels"], ["01/01/2026"])
+                self.assertEqual([s["values"][0] for s in chart["data"]["datasets"]], valeurs)
+        vide = rapport.presenter(soldes, [], DEBUT, DEBUT, rapport.TOUS, rapport.JOURNALIER)[1]
+        self.assertEqual((vide[0]["variation"], vide[0]["solde"]), (0, 105))
+
     def test_acces_banque_et_raccourci(self):
         with patch.object(frappe, "only_for", side_effect=frappe.PermissionError) as acces:
             with self.assertRaises(frappe.PermissionError):

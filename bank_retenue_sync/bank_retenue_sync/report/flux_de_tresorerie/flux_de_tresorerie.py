@@ -1,8 +1,8 @@
-"""Flux de trésorerie en TND, par mois, par compte et par bénéficiaire."""
+"""Flux de trésorerie en TND, par jour, par mois, par compte et par bénéficiaire."""
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 
 import frappe
 from frappe.utils import add_months, getdate
@@ -19,11 +19,18 @@ ORIGINE = date(2026, 1, 1)
 MOIS = ("Janv.", "Févr.", "Mars", "Avr.", "Mai", "Juin", "Juil.", "Août", "Sept.", "Oct.", "Nov.", "Déc.")
 TOUS = "Tous les comptes"
 MENSUEL = "Par mois"
+JOURNALIER = "Par jour"
 PAR_COMPTE = "Par compte"
 PAR_TIERS = "Par bénéficiaire ou contrat"
 DETAIL = "Tous les mouvements"
 INTERNES = "Transferts internes"
 A_VERIFIER = "Espèces à vérifier"
+SYNTHESES = (MENSUEL, JOURNALIER, PAR_COMPTE)
+VARIATION = "Variation"
+SOLDE = "Solde final"
+ENTREES_SORTIES = "Entrées et sorties"
+CHARGES = "Salaires, véhicules et prêts"
+GRAPHIQUES = (VARIATION, SOLDE, ENTREES_SORTIES, CHARGES)
 
 
 def _col(cle, titre, largeur=120, type_champ="Data", **options):
@@ -62,14 +69,52 @@ def _bilan(lignes, ouverture):
                 vehicules=postes[VEHICULES], prets=postes[PRETS])
 
 
-def _synthese(lignes, soldes, debut, fin, par_compte):
+def _graphique(tableau, graphique, vue):
+    # Frappe additionne les séries empilées. Une variation ne figure que dans
+    # l'une des deux séries pour conserver son signe et sa hauteur exacte.
+    labels = [r["groupe"] for r in tableau]
+    if vue == JOURNALIER:
+        labels = [getdate(jour).strftime("%d/%m/%Y") for jour in labels]
+    options = {"type": "bar", "height": 260, "fieldtype": "Currency", "truncateLegends": 0,
+               "disableEntryAnimation": 1, "axisOptions": {"xIsSeries": 1}}
+    if graphique == VARIATION:
+        options.update(colors=["#138361", "#cf404b"], barOptions={"stacked": 1, "spaceRatio": 0.25})
+        variations = [r["variation"] for r in tableau]
+        titres = {JOURNALIER: "Variation par jour", MENSUEL: "Variation par mois", PAR_COMPTE: "Variation par compte"}
+        options["title"] = f"{titres[vue]} (DT)" if any(variations) else "Aucune variation sur la période"
+        series = [{"name": "Hausse", "values": [max(v, 0) for v in variations]},
+                  {"name": "Baisse", "values": [min(v, 0) for v in variations]}]
+    elif graphique == SOLDE:
+        if vue != PAR_COMPTE and len(tableau) > 1:
+            options.update(type="line", lineOptions={"hideDots": int(len(tableau) > 45)})
+        options.update(colors=["#24759a"], title=SOLDE)
+        series = [{"name": SOLDE, "values": [r["solde"] for r in tableau]}]
+    elif graphique == ENTREES_SORTIES:
+        options.update(colors=["#138361", "#cf404b"])
+        series = [{"name": "Entrées", "values": [r["entrees"] for r in tableau]},
+                  {"name": "Sorties", "values": [r["sorties"] for r in tableau]}]
+    else:
+        options.update(colors=["#24759a", "#d18324", "#6958a7"], barOptions={"stacked": 1})
+        series = [{"name": titre, "values": [r[cle] for r in tableau]}
+                  for cle, titre in (("salaires", SALAIRES), ("vehicules", "Véhicules"), ("prets", "Prêts"))]
+    return {**options, "data": {"labels": labels, "datasets": series}}
+
+
+def _synthese(lignes, soldes, debut, fin, vue, graphique):
     groupes = defaultdict(list)
     for ligne in lignes:
-        groupe = ligne.compte if par_compte else ligne.jour.replace(day=1)
+        if vue == PAR_COMPTE:
+            groupe = ligne.compte
+        elif vue == JOURNALIER:
+            groupe = ligne.jour
+        else:
+            groupe = ligne.jour.replace(day=1)
         groupes[groupe].append(ligne)
     ouverture = sum(soldes.values())
-    if par_compte:
+    if vue == PAR_COMPTE:
         periodes = soldes
+    elif vue == JOURNALIER:
+        periodes = (debut + timedelta(days=i) for i in range((fin - debut).days + 1))
     else:
         periodes = []
         mois = debut.replace(day=1)
@@ -78,36 +123,34 @@ def _synthese(lignes, soldes, debut, fin, par_compte):
             mois = add_months(mois, 1)
     tableau = []
     for groupe in periodes:
-        if par_compte:
+        if vue == PAR_COMPTE:
             ouverture = soldes[groupe]
             nom = groupe
+        elif vue == JOURNALIER:
+            # La clé ISO garde le tri chronologique dans la grille et les exports.
+            nom = groupe.isoformat()
         else:
             nom = f"{MOIS[groupe.month - 1]} {groupe.year}"
         bilan = _bilan(groupes[groupe], ouverture)
         ouverture = bilan["solde"]
         tableau.append(dict(groupe=nom, **{k: v / 1000 for k, v in bilan.items()}))
 
-    colonnes = [_col("groupe", "Compte" if par_compte else "Mois", 160 if par_compte else 110),
+    titre = {PAR_COMPTE: "Compte", JOURNALIER: "Jour", MENSUEL: "Mois"}[vue]
+    colonnes = [_col("groupe", titre, 160 if vue == PAR_COMPTE else 120),
                 _argent("ouverture", "Solde initial"), _argent("entrees", "Entrées"),
                 _argent("sorties", "Sorties")]
-    if par_compte or len(soldes) == 1:
+    if vue == PAR_COMPTE or len(soldes) == 1:
         colonnes.append(_argent("transferts", "Transferts nets"))
     if any(l.poste in BANQUE_SEULE for l in lignes):
         colonnes.append(_argent("hors_carte", "Hors carte"))
     colonnes.extend([_argent("variation", "Variation"), _argent("solde", "Solde final"),
                      _argent("salaires", "Dont salaires"), _argent("vehicules", "Dont véhicules"),
                      _argent("prets", "Dont prêts")])
-    series = [("salaires", SALAIRES), ("vehicules", "Échéances véhicules"), ("prets", "Échéances de prêts")]
-    graphique = {
-        "type": "bar", "height": 220, "fieldtype": "Currency", "colors": ["#24759a", "#d18324", "#6958a7"],
-        "barOptions": {"stacked": 1},
-        "data": {"labels": [r["groupe"] for r in tableau],
-                 "datasets": [{"name": titre, "values": [r[cle] for r in tableau]} for cle, titre in series]},
-    }
+    courbe = _graphique(tableau, graphique, vue)
     if len(tableau) > 1:
         total = _bilan(lignes, sum(soldes.values()))
         tableau.append(dict(groupe="Total période", **{k: v / 1000 for k, v in total.items()}))
-    return colonnes, tableau, graphique
+    return colonnes, tableau, courbe
 
 
 def _beneficiaires(lignes, sorties):
@@ -246,7 +289,7 @@ def _a_verifier(lignes, debut, fin, compte):
     return colonnes, tableau, note, None, resume
 
 
-def presenter(soldes, lignes, debut, fin, compte, vue):
+def presenter(soldes, lignes, debut, fin, compte, vue, type_graphique=VARIATION):
     if vue == INTERNES:
         return _transferts(lignes, compte)
     if vue == A_VERIFIER:
@@ -256,8 +299,8 @@ def presenter(soldes, lignes, debut, fin, compte, vue):
         lignes = [l for l in lignes if l.compte == compte]
     bilan = _bilan(lignes, sum(soldes.values()))
     graphique = None
-    if vue in (MENSUEL, PAR_COMPTE):
-        colonnes, tableau, graphique = _synthese(lignes, soldes, debut, fin, vue == PAR_COMPTE)
+    if vue in SYNTHESES:
+        colonnes, tableau, graphique = _synthese(lignes, soldes, debut, fin, vue, type_graphique)
     elif vue == PAR_TIERS:
         colonnes, tableau = _beneficiaires(lignes, bilan["sorties"])
     else:
@@ -287,9 +330,13 @@ def presenter(soldes, lignes, debut, fin, compte, vue):
                   _indicateur("Variation", bilan["variation"], "Green" if bilan["variation"] >= 0 else "Red"),
                   _indicateur("Solde final", bilan["solde"])]
     note = "Montants en TND. Les entrées et sorties excluent les transferts internes."
+    if vue in SYNTHESES:
+        note += " La variation est la différence entre le solde final et le solde initial."
+    if vue == JOURNALIER:
+        note += " Cliquez sur une date pour consulter les mouvements du jour."
     if compte != TOUS:
         note += " La variation du compte inclut ses transferts nets."
-    if vue in (MENSUEL, PAR_COMPTE, DETAIL) and any(l.poste in BANQUE_SEULE for l in lignes):
+    if vue in (*SYNTHESES, DETAIL) and any(l.poste in BANQUE_SEULE for l in lignes):
         montant = f"{bilan['hors_carte'] / 1000:+,.3f}".replace(",", " ").replace(".", ",")
         note += (f" La variation inclut {montant} DT de transferts hors carte qui affectent uniquement la banque."
                  " Voir « Transferts internes » pour le détail.")
@@ -306,10 +353,13 @@ def execute(filters=None):
     fin = getdate(filtres.get("au") or frappe.utils.today())
     compte = filtres.get("compte") or TOUS
     vue = filtres.get("vue") or MENSUEL
+    graphique = filtres.get("graphique") or VARIATION
     if debut < ORIGINE or fin < debut:
         frappe.throw("Choisissez une période valide à partir du 1er janvier 2026.")
-    vues = (MENSUEL, PAR_COMPTE, PAR_TIERS, DETAIL, INTERNES, A_VERIFIER, *POSTES)
+    vues = (*SYNTHESES, PAR_TIERS, DETAIL, INTERNES, A_VERIFIER, *POSTES)
     if compte not in (TOUS, *COMPTES) or vue not in vues:
         frappe.throw("Compte ou vue inconnu.")
+    if graphique not in GRAPHIQUES:
+        frappe.throw("Graphique inconnu.")
     soldes, lignes = mouvements(debut, fin)
-    return presenter(soldes, lignes, debut, fin, compte, vue)
+    return presenter(soldes, lignes, debut, fin, compte, vue, graphique)
