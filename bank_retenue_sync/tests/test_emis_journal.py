@@ -196,6 +196,56 @@ class TestSuiviPourLeBandeau(unittest.TestCase):
         self.assertTrue(res["termine"])
 
 
+class TestVerifierMaintenant(unittest.TestCase):
+    """`emis_journal.verifier` : un clic relit TOUS les doutes de la piece, dans la limite prevue.
+
+    ACC-JV-2026-01182 portait deux depots « a verifier » : n'importe lequel bloque, et un clic
+    qui n'en relisait qu'un laissait l'ecran inchange.
+    """
+
+    def _verifier(self, file_des_bloquants, issue="echec"):
+        suivis = []
+        bloquants = list(file_des_bloquants)
+
+        def bloquant(*a, **k):
+            return bloquants[0] if bloquants else None
+
+        def suivre(ligne):
+            suivis.append(ligne["name"])
+            if issue == "echec" and bloquants and bloquants[0]["name"] == ligne["name"]:
+                bloquants.pop(0)                      # le doute est leve : le suivant bloque
+            return {"depot": ligne["name"], "statut": issue}
+
+        with mock.patch.object(frappe, "only_for"), \
+             mock.patch.object(depot, "bloquant", side_effect=bloquant), \
+             mock.patch.object(emis, "suivre_depot", side_effect=suivre), \
+             mock.patch.object(frappe.db, "commit"), \
+             mock.patch.object(emis_journal, "rapatrier_certificats"), \
+             mock.patch.object(emis_journal, "etat", return_value={"ok": True}):
+            emis_journal.verifier("ACC-JV-TEST")
+        return suivis
+
+    def test_les_deux_doutes_sont_relus_d_un_seul_clic(self):
+        suivis = self._verifier([_depot("incertain", "DEP-B"), _depot("incertain", "DEP-A")])
+        self.assertEqual(suivis, ["DEP-B", "DEP-A"])
+
+    def test_un_doute_qui_reste_n_est_pas_relu_en_boucle(self):
+        suivis = self._verifier([_depot("incertain", "DEP-B"), _depot("incertain", "DEP-A")],
+                                issue="incertain")
+        self.assertEqual(suivis, ["DEP-B"])
+
+    def test_le_nombre_de_passages_sur_le_portail_est_borne(self):
+        suivis = self._verifier([_depot("incertain", "DEP-%d" % i) for i in range(6)])
+        self.assertEqual(len(suivis), emis_journal.MAX_SUIVIS_PAR_CLIC)
+
+    def test_un_depot_en_envoi_n_est_pas_interroge(self):
+        self.assertEqual(self._verifier([_depot("en_envoi")]), [])
+
+    def test_un_depot_en_analyse_est_relu_une_fois(self):
+        suivis = self._verifier([_depot("en_analyse")], issue="en_analyse")
+        self.assertEqual(suivis, ["DEP-TEST-1"])
+
+
 class TestDepotAffiche(unittest.TestCase):
     """`emis_journal._depot_affiche` : le depot qui bloque passe avant le dernier."""
 

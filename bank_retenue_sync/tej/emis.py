@@ -1526,9 +1526,18 @@ def suivre_depot(ligne, lire_export=None) -> dict:
     rien trouve qu'on relit le job de creation : arrete a l'etape du beneficiaire, il n'a rien pu
     declarer, et la ligne passe « rien n'a ete soumis » au lieu de bloquer la piece a vie
     (DEP-2026-02304 et -02312, ACC-JV-2026-01182).
+
+    ⚠️ UN SUIVI QUI ECHOUE N'EST PAS UN DOUTE DE PLUS. Le 12/12/2026, la route de statut a rendu
+    « 5 certificats portent ce numero » : le filtre du portail ne s'etait pas applique, et le
+    robot lisait les cinq premieres lignes de la liste. La ligne restait `incertain` avec ce
+    message, alors que le job de creation prouvait toujours l'arret avant « Valider ». La preuve
+    porte sur CE depot et ne depend pas de ce que le portail montre ce jour-la : elle se lit
+    aussi quand le suivi rend « erreur ». L'export, lui, a deja ete consulte par `_suivre_depot`.
     """
     res = _suivre_depot(ligne, lire_export)
-    if (res or {}).get("statut") != M_depot.INCERTAIN:
+    rendu = (res or {}).get("statut")
+    en_doute = (ligne.get("statut") if isinstance(ligne, dict) else ligne.statut) == M_depot.INCERTAIN
+    if rendu != M_depot.INCERTAIN and not (rendu == "erreur" and en_doute):
         return res
     nom = ligne["name"] if isinstance(ligne, dict) else ligne.name
     job = (ligne.get("job_creation") if isinstance(ligne, dict) else ligne.job_creation) \

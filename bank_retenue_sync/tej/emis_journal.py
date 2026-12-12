@@ -537,6 +537,10 @@ def _depot_affiche(journal_entry):
     return M_depot.dernier(journal_entry, piece_type="Journal Entry")
 
 
+#: « Vérifier maintenant » : au plus tant de depots relus sur le portail par clic.
+MAX_SUIVIS_PAR_CLIC = 3
+
+
 @frappe.whitelist()
 def verifier(journal_entry: str) -> dict:
     """« Vérifier maintenant » : relit le portail pour le depot qui bloque cette ecriture."""
@@ -546,11 +550,23 @@ def verifier(journal_entry: str) -> dict:
     depot = M_depot.bloquant(journal_entry, piece_type="Journal Entry")
     if not depot:
         return etat(journal_entry)
-    if depot.get("statut") != M_depot.EN_ENVOI:
-        # Rien a demander au portail tant que la tache de fond n'a pas fini : il n'y a pas
-        # encore de depot a suivre.
+    # ⚠️ TOUS LES DOUTES DE LA PIECE, PAS SEULEMENT LE PLUS RECENT. N'importe lequel bloque
+    # (`depot.incertains_de`) : ACC-JV-2026-01182 en portait deux, et un clic qui n'en levait
+    # qu'un laissait l'ecran dire « à vérifier » sans que rien n'ait change a l'oeil. Borne :
+    # chaque suivi est un passage du robot sur le portail.
+    vus = set()
+    for _tour in range(MAX_SUIVIS_PAR_CLIC):
+        nom = depot.get("name")
+        if nom in vus or depot.get("statut") == M_depot.EN_ENVOI:
+            # Rien a demander au portail tant que la tache de fond n'a pas fini : il n'y a pas
+            # encore de depot a suivre.
+            break
+        vus.add(nom)
         E.suivre_depot(depot if isinstance(depot, dict) else depot.as_dict())
         frappe.db.commit()
+        depot = M_depot.bloquant(journal_entry, piece_type="Journal Entry")
+        if not depot or depot.get("statut") != M_depot.INCERTAIN:
+            break
     rapatrier_certificats()
     return etat(journal_entry)
 

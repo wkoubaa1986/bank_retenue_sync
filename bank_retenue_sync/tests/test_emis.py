@@ -1428,6 +1428,40 @@ class TestDouteQuiNEnEtaitPasUn(unittest.TestCase):
         self.assertEqual(res["statut"], depot.INCERTAIN)
         self.assertEqual(poses, [])
 
+    def test_un_suivi_en_erreur_n_empeche_pas_de_lire_la_preuve(self):
+        """12/12/2026 : la route de statut a rendu « 5 certificats portent ce numero » (filtre du
+        portail non applique). Le suivi etait « erreur », la piece restait bloquee, alors que le
+        job de creation prouvait toujours l'arret avant « Valider »."""
+        res, poses, _ = self._suivre(
+            {"depot": "DEP-TEST-2", "statut": "erreur",
+             "erreur": "job jb_x failed : CertCreateError: Numero 'FV26354' ambigu"},
+            {"status": "failed", "progress": {"step": "beneficiaire", "pct": 30},
+             "error": "CertCreateError: Beneficiaire '1486928W' non resolu par TEJ"})
+        self.assertEqual(res["statut"], depot.ECHEC)
+        self.assertEqual(poses[0][:2], ("DEP-TEST-2", depot.ECHEC))
+
+    def test_un_suivi_en_erreur_sans_preuve_reste_une_erreur(self):
+        rendu = {"depot": "DEP-TEST-2", "statut": "erreur", "erreur": "service injoignable"}
+        res, poses, _ = self._suivre(
+            rendu, {"status": "failed", "progress": {"step": "soumission", "pct": 95}})
+        self.assertEqual(res, rendu)
+        self.assertEqual(poses, [])
+
+    def test_un_suivi_en_erreur_d_un_depot_en_analyse_ne_relit_pas_le_job(self):
+        """Un depot `en_analyse` est PARTI : son job n'a rien a prouver, et une panne du suivi
+        ne doit jamais le faire passer pour « rien n'a ete soumis »."""
+        from unittest import mock
+
+        from bank_retenue_sync.tej import emis
+        rendu = {"depot": "DEP-TEST-2", "statut": "erreur", "erreur": "service injoignable"}
+        with mock.patch.object(emis, "_suivre_depot", return_value=rendu), \
+             mock.patch.object(emis, "lire_job") as lire, \
+             mock.patch.object(depot, "marquer") as marquer:
+            res = emis.suivre_depot(dict(self.LIGNE, statut="en_analyse"))
+        self.assertEqual(res, rendu)
+        lire.assert_not_called()
+        marquer.assert_not_called()
+
 
 class TestCoordonneesExigeesAvantLeRobot(unittest.TestCase):
     """`emis.coordonnees_exigees` : dire au clic ce que TEJ refusera, sans session sur le portail."""
