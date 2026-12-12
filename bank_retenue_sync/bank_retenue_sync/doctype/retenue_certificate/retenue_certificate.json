@@ -31,6 +31,8 @@
   "retenue_tva",
   "montant_servi",
   "pdf_lu",
+  "ecriture_tva",
+  "ecriture_tva_note",
   "anomalie",
   "anomalie_raison",
   "section_rapprochement",
@@ -231,6 +233,20 @@
    "read_only": 1
   },
   {
+   "description": "L'écriture de journal qui diminue la facture de la TVA retenue et débite la TVA collectée.",
+   "fieldname": "ecriture_tva",
+   "fieldtype": "Link",
+   "label": "Écriture de la TVA retenue",
+   "options": "Journal Entry",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ecriture_tva_note",
+   "fieldtype": "Small Text",
+   "label": "TVA retenue : pourquoi pas d'écriture",
+   "read_only": 1
+  },
+  {
    "default": "0",
    "description": "Le certificat est lisible mais invraisemblable : ingere et affiche, jamais rapproche automatiquement.",
    "fieldname": "anomalie",
@@ -418,7 +434,7 @@
   }
  ],
  "links": [],
- "modified": "2026-12-12 03:30:00.000000",
+ "modified": "2026-12-12 03:50:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Retenue Certificate",

@@ -242,6 +242,9 @@ doctype_js = {
     # journal, pas une facture. Le bouton y ouvre la meme emission TEJ, par l'adaptateur de
     # `tej/emis_journal` (demande utilisateur 04/09/2026).
     "Journal Entry": "public/js/journal_entry_retenue.js",
+    # Pastille « TVA retenue — entreprise publique » : la facture soldee par une retenue de TVA
+    # (tej/retenue_tva.py, decision du 12/12/2026).
+    "Sales Invoice": "public/js/sales_invoice_retenue_tva.js",
 }
 
 # Boutons « Écarts Aramex » (perte / ajustement / avoir) sur le brouillon d'encaissement.

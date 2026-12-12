@@ -1285,6 +1285,12 @@ def run_certificats_ras(refresh=0, insert=1, pdf=1, limite_pdf=20, use_ai=0):
         except Exception as e:
             out["regularisation_auto"] = {"statut": "erreur", "detail": str(e)[:160]}
 
+        # La TVA retenue par un organisme public (lue dans le PDF du certificat) : ecriture de journal
+        # qui diminue la facture et la dette d'autant — decision du 12/12/2026. Ne leve jamais.
+        from bank_retenue_sync.tej import retenue_tva
+
+        out["tva_retenue"] = retenue_tva.passer_en_attente(insert=bool(insert))
+
     # La trace des factures qu'une meme retenue couvre (17/11/2026, tej/couverture.py) : sur les certificats que le
     # rapprochement vient de designer, et dans l'historique des factures quand la retenue est enregistree — y
     # compris par la regularisation automatique ci-dessus. Ne leve jamais.
