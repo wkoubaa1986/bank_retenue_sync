@@ -256,10 +256,13 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
             out["groupe"] = "virement:" + vu["numero"]
         return classer_sortie(ligne, out, montant, contexte, "virement émis")
     if not vu["regle"]:
-        proposition = (contexte.get("bascules") or {}).get(out["cle"])
-        if sens == "Debit" and proposition:
-            # Un debit que rien ne reconnait, mais qu'une piece saisie sur Zitouna pourrait porter.
-            return _proposer(out, proposition)
+        if sens == "Debit":
+            # Un debit que rien ne reconnait — un paiement par CARTE depuis la BIAT, dont le libelle n'a encore
+            # jamais paru au releve (16/12/2026) : il cherche sa piece comme un virement emis (reference citee,
+            # montant unique a ±7 j, piece saisie sur Zitouna). Comme Zitouna rapproche la carte par montant + date.
+            trouve = classer_sortie(ligne, dict(out), montant, contexte, "débit au libellé inconnu")
+            if trouve["statut"] != STATUT_ORPHELIN:
+                return trouve
         out["raison"] = "libellé BIAT inconnu : à classer (aucune règle ne le reconnaît)"
         return out
     numero = vu["numero"]

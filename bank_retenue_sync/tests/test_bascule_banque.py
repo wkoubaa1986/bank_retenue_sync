@@ -203,6 +203,23 @@ class TestBiat(unittest.TestCase):
         self.assertIn("prochain passage", out["raison"])
         self.assertFalse(out["raison"].startswith("Saisie sur l’autre banque ?"))      # pas de bouton : c'est automatique
 
+    def test_carte_biat_au_libelle_inconnu_retrouve_sa_piece(self):
+        # La caisse pose désormais une carte « Payé depuis : BIAT » au crédit de la BIAT : son débit, au libellé encore
+        # jamais vu, la retrouve par le montant ; sans pièce, il reste « à classer » (A verifier, jamais Orphelin).
+        carte = "ACHAT TPE STATION TOTAL 1234"
+        sorties = [{"doctype": "Journal Entry", "name": "ACC-JV-CARTE", "montant": 85.5, "date": "2026-12-14",
+                    "docstatus": 1, "texte": "RÉGLÉ PAR CARTE BANCAIRE\nPAYÉ DEPUIS : BIAT", "correction": None,
+                    "citee": False}]
+        out = biat.classer_ligne(ligne_biat(carte, 85.5, reference=""), {"sorties": sorties})
+        self.assertEqual((out["statut"], out["document_name"]), (biat.STATUT_IDENTIFIE, "ACC-JV-CARTE"))
+        self.assertIn("par le montant", out["raison"])
+        rien = biat.classer_ligne(ligne_biat(carte, 85.5, reference=""), {"sorties": []})
+        self.assertEqual((rien["statut"], rien["document_name"]), (biat.STATUT_A_VERIFIER, None))
+        self.assertIn("libellé BIAT inconnu", rien["raison"])
+        # Un crédit inconnu ne cherche jamais de sortie.
+        credit = dict(ligne_biat(carte, 85.5, reference=""), sens="Credit", debit=0.0, credit=85.5)
+        self.assertIsNone(biat.classer_ligne(credit, {"sorties": sorties})["document_name"])
+
     def test_virement_orphelin(self):
         out = biat.classer_ligne(ligne_biat(VIREMENT, 1667.0), {"sorties": []})
         self.assertEqual(out["statut"], biat.STATUT_ORPHELIN)
