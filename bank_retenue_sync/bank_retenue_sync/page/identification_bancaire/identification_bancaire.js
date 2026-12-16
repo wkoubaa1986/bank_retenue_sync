@@ -255,6 +255,8 @@ class IdentificationBancaire {
     this.$root.on("click", "[data-detacher]", (e) =>
       this._detacher($(e.currentTarget).attr("data-detacher"))
     );
+    this.$root.on("click", "[data-basculer]", (e) =>
+      this._basculer($(e.currentTarget).attr("data-basculer"), $(e.currentTarget).attr("data-piece")));
     this.$root.on("click", "[data-sans-piece]", (e) =>
       this._ecriture_sans_piece($(e.currentTarget).attr("data-sans-piece")));
     this.$root.on("click", '[data-action="historique-solde"]', () => this._historique_solde());
@@ -2060,6 +2062,14 @@ class IdentificationBancaire {
           __("Choisir le compte en face : l'écriture banque / compte est créée, validée, et rattachée à ce mouvement")
         )}">✍️ Créer l'écriture</button>`);
       }
+      // Dépense saisie sur l'autre banque (16/12/2026) : une pièce de l'autre banque a le montant de ce débit et
+      // n'est jamais sortie de sa banque. Le bouton déplace son paiement ici par une écriture de correction.
+      if (r.statut === "A verifier" && r.sens === "Debit" && r.document_name
+          && String(r.raison || "").startsWith("Saisie sur l’autre banque ?")) {
+        b.push(`<button data-basculer="${esc(r.cle)}" data-piece="${esc(r.document_name)}" title="${esc(
+          __("C'est bien cette dépense : déplacer son paiement sur cette banque (la dépense reste intacte)")
+        )}">🔁 Basculer</button>`);
+      }
       // Virement client reçu que le libellé ne permet pas d'identifier : l'opérateur désigne la
       // dette qu'il solde, l'encaissement est construit et soumis (30/10/2026).
       if (r.statut === "Orphelin" && r.sens === "Credit" && r.regle === "vir_client") {
@@ -2361,6 +2371,34 @@ class IdentificationBancaire {
     });
     rendre_total();
     d.show();
+  }
+
+  /** 🔁 Dépense saisie sur l'autre banque (16/12/2026) : confirmation qui montre la pièce, le montant et les deux
+      banques, puis l'écriture de correction est créée par le serveur et les deux banques sont reclassées. */
+  _basculer(cle, piece) {
+    const esc = frappe.utils.escape_html;
+    const r = ((this._data || {}).rows || []).find((x) => x.cle === cle) || {};
+    const ici = this._banque() || "cette banque";
+    const money = (v) => format_number(flt(v || 0, 3), null, 3);
+    frappe.confirm(
+      __("La dépense {0} a été saisie sur l'autre banque, mais les {1} sont sortis de {2} le {3}.<br><br>"
+        + "Une écriture de correction déplace son paiement sur {2}. La dépense elle-même ne change pas.<br><br>"
+        + "C'est bien elle ?",
+        [`<a href="/app/${frappe.router.slug(r.document_type || "Journal Entry")}/${encodeURIComponent(piece)}" target="_blank">${esc(piece)}</a>`,
+         `<b>${money(r.montant)}</b>`, `<b>${esc(ici)}</b>`, esc(r.date ? frappe.datetime.str_to_user(r.date) : "?")]),
+      async () => {
+        const res = await frappe.call({ method: this._m("basculer_banque"), args: { cle, piece }, freeze: true,
+          freeze_message: __("Correction et reclassement…") });
+        const y = res.message || {};
+        frappe.show_alert({
+          message: __("Écriture {0} : paiement de {1} déplacé de {2} vers {3} — mouvement {4}.",
+            [`<a href="/app/journal-entry/${encodeURIComponent(y.je)}" target="_blank">${esc(y.je)}</a>`,
+             esc(y.piece), esc(y.de), esc(y.vers), IB_STATUT_LABEL[y.statut] || y.statut]),
+          indicator: y.statut === "Identifie" ? "green" : "orange",
+        }, 12);
+        this.load();
+        this._load_solde();
+      });
   }
 
   /** ✍️ Mouvement que rien n'identifie (10/12/2026), reçu ou payé : l'opérateur choisit la contrepartie (les

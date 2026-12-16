@@ -28,6 +28,13 @@ Le virement emis apparait au releve en **`VIR TN AUTRE BQ`**, sans nom de benefi
 salaires. Le MONTANT est le seul discriminant. On ne se contente donc pas de lui : le rapprochement
 exige un montant exact, un debit posterieur a la facture, et il REFUSE de trancher des qu'il y a
 plusieurs candidats d'un cote ou de l'autre (cf. `apparier`).
+
+LES DEUX BANQUES (16/12/2026)
+-----------------------------
+Une dette peut etre payee depuis la BIAT : le passage BIAT (`bank/biat.regler_dettes`) passe ses virements
+emis avec `compte_banque` = le compte BIAT, et l'ecriture reglee est recreee au credit de CETTE banque —
+jamais Zitouna par defaut. La BIAT suffixe ses references (« FT26349000409028\\TN1 ») : on compare et on
+cite la reference sans ce suffixe (`reference_sans_suffixe`), comme les pieces l'ecrivent.
 """
 from __future__ import annotations
 
@@ -109,14 +116,22 @@ def pieces_en_attente(cyc: dict, company: str = None) -> list:
     return out
 
 
+def reference_sans_suffixe(reference) -> str:
+    """« FT26349000409028\\TN1 » (BIAT) -> « FT26349000409028 » ; une reference Zitouna est rendue telle quelle
+    (casse comprise). Pur."""
+    texte = str(reference or "").strip()
+    return re.split(r"[\\/\s]", texte, maxsplit=1)[0] if texte else ""
+
+
 def virements_emis(movements: list) -> list:
-    """Debits bancaires susceptibles d'etre un virement emis (le libelle ne nomme personne)."""
+    """Debits bancaires susceptibles d'etre un virement emis (le libelle ne nomme personne). Une COMMISSION de
+    virement (« COM VIR … », « Com TVA Virement REF … ») n'en est jamais un : elle porte « VIR » elle aussi."""
     out = []
     for m in movements or []:
         if not flt(m.get("debit"), 3):
             continue
         op = (m.get("operation") or "").upper()
-        if "VIR" not in op:
+        if "VIR" not in op or op.lstrip().startswith("COM"):
             continue
         out.append(m)
     return out
@@ -132,7 +147,7 @@ def apparier(factures: list, mouvements: list, consommes: set = None,
     """
     consommes = {str(r).strip().upper() for r in (consommes or set())}
     candidats = [m for m in virements_emis(mouvements)
-                 if (m.get("reference") or "").strip().upper() not in consommes]
+                 if reference_sans_suffixe(m.get("reference")).upper() not in consommes]
     paires, diag = [], []
 
     for f in factures:
@@ -213,7 +228,7 @@ def _remarque_reglee(ancienne: str, reference: str) -> str:
     return ("%s | Réf de paiement : %s" % (ancienne, reference)).strip(" |")
 
 
-def lignes_de_reglement(lignes_anciennes, montant: float, cyc: dict) -> list:
+def lignes_de_reglement(lignes_anciennes, montant: float, cyc: dict, compte_banque: str = None) -> list:
     """Les lignes de l'ecriture RECREEE sur la banque, a partir de celles de l'anticipee.
 
     SEULE LA CONTREPARTIE CHANGE : le compte d'attente devient la banque. Tout le reste de
@@ -239,7 +254,7 @@ def lignes_de_reglement(lignes_anciennes, montant: float, cyc: dict) -> list:
             return False
         return not cyc.get("party") or _valeur(a, "party") == cyc["party"]
 
-    out = [{"account": BANK_ACCOUNT, "credit": flt(montant, 3)}]
+    out = [{"account": compte_banque or BANK_ACCOUNT, "credit": flt(montant, 3)}]
     for a in lignes_anciennes or []:
         debit = flt(_valeur(a, "debit_in_account_currency"), 3)
         credit = flt(_valeur(a, "credit_in_account_currency"), 3)
@@ -268,11 +283,12 @@ def regler(facture: dict, mouvement: dict, insert: bool = True,
     La date de comptabilisation de l'ancienne est REPRISE telle quelle : c'est l'invariant.
     """
     ancienne = frappe.get_doc("Journal Entry", facture["name"])
-    reference = (mouvement.get("reference") or "").strip()
+    reference = reference_sans_suffixe(mouvement.get("reference"))
     company = ancienne.company
     montant = facture["montant"]
 
-    lignes = lignes_de_reglement(ancienne.accounts, montant, cycle(cle))
+    lignes = lignes_de_reglement(ancienne.accounts, montant, cycle(cle),
+                                 compte_banque=mouvement.get("compte_banque"))
 
     nouvelle = journal.build_journal_entry(
         company, ancienne.posting_date, lignes,

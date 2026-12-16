@@ -95,6 +95,17 @@ REGLES = (
     # Demande du 27/11/2026 : « lorsqu'il y a une ref TVA en frais il faut bien l'ajouter dans les frais bancaires ».
     ("tva_com", "Debit", re.compile(r"^TVA\s+SUR\s+COM\w*\b(?:\s+REF\b\s*:?\s*(\d{4,12}))?"), "frais_bancaires", "tva",
      "TVA sur commission"),
+    # VIREMENT EMIS ET SA COMMISSION — libelles vus le 15/12/2026, MEME reference bancaire sur les deux lignes
+    # (« FT26349000409028\\TN1 ») et meme numero MYBT :
+    #   « Virement tunisie autre banque MYBT709744859900 »   1 667,000   le virement
+    #   « Com TVA Virement REF : MYBT709744859900 »               1,785   sa commission, TVA comprise sur UNE ligne
+    # Cles de regle et categories de Zitouna (`com_virement`, `virement_emis`). La commission est un frais du mois ;
+    # prelevee TVA comprise sur une seule ligne, elle reste entiere en frais, comme celle du terminal (cf. plus bas).
+    # Le virement se rapproche d'une piece de la BIAT, sinon d'une piece saisie a tort sur Zitouna (`bank/bascule`).
+    ("com_virement", "Debit", re.compile(r"^COM\w*\s+(?:TVA\s+)?VIREMENT\b(?:.*?\b(MYBT\d{6,}))?"), "frais_bancaires",
+     "commission", "Commission de virement"),
+    ("virement_emis", "Debit", re.compile(r"^VIREMENT\b(?:.*?\b(MYBT\d{6,}))?"), "virement_emis", "",
+     "Virement émis"),
     # Virement recu d'un client : meme mot entier que le flux Zitouna (`matching.is_virement_credit`), Aramex
     # exclu (son reversement a son propre circuit). Place APRES les regles precises : il ne prend que le reste.
     ("vir_recu", "Credit", re.compile(r"^(?!.*ARAMEX).*\bVIR(?:EMENT|T)?\b"), "encaissement", "virement",
@@ -213,9 +224,13 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
         else:
             out.update(statut=STATUT_ORPHELIN, raison=f"{quoi} : frais bancaires à comptabiliser")
         return out
-    if vu["regle"] in ("abo_tpe", "abo_mybiat", "tva_com"):
+    if vu["regle"] in ("abo_tpe", "abo_mybiat", "tva_com", "com_virement"):
         # FRAIS SANS PIECE A RAPPROCHER : ils rejoignent l'ecriture des frais de leur mois, comme les commissions.
-        if vu["regle"] == "abo_tpe":
+        if vu["regle"] == "com_virement":
+            quoi = "commission du virement" + (f" {vu['numero']}" if vu["numero"] else "")
+            if vu["numero"]:
+                out["groupe"] = "virement:" + vu["numero"]
+        elif vu["regle"] == "abo_tpe":
             quoi = "abonnement du terminal de paiement (cartes)"
         elif vu["regle"] == "abo_mybiat":
             quoi = "abonnement MyBIAT Corporate"
@@ -236,7 +251,15 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
         else:
             out.update(statut=STATUT_ORPHELIN, raison=f"{quoi} : frais bancaires à comptabiliser")
         return out
+    if vu["regle"] == "virement_emis":
+        if vu["numero"]:
+            out["groupe"] = "virement:" + vu["numero"]
+        return classer_sortie(ligne, out, montant, contexte, "virement émis")
     if not vu["regle"]:
+        proposition = (contexte.get("bascules") or {}).get(out["cle"])
+        if sens == "Debit" and proposition:
+            # Un debit que rien ne reconnait, mais qu'une piece saisie sur Zitouna pourrait porter.
+            return _proposer(out, proposition)
         out["raison"] = "libellé BIAT inconnu : à classer (aucune règle ne le reconnaît)"
         return out
     numero = vu["numero"]
@@ -356,6 +379,90 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
                    "(" + ", ".join(e["name"] for e in ecritures[:4]) + ") — à trancher")
     else:
         out.update(statut=STATUT_ORPHELIN, raison="versement d’espèces : aucune écriture caisse → BIAT du même montant")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Sorties : virements emis — pur
+# ---------------------------------------------------------------------------
+# Demande du 16/12/2026 : « les dépenses sont vérifiées sur les deux comptes … la vérification se fait comme pour
+# zitouna ». Comme `classify._resoudre_journal` : d'abord la piece qui cite la reference bancaire, puis la piece du
+# meme montant ; a defaut, une piece saisie sur Zitouna par erreur (`bank/bascule`), sinon l'orphelin.
+
+#: Fenetre d'un rapprochement par le seul montant (jours), comme `lookup.apparier_payment_entry`.
+FENETRE_SORTIE = 7
+
+
+def _proposer(out: dict, proposition: dict) -> dict:
+    """La ligne attend un arbitrage : une piece de l'autre banque a son montant (`bank/bascule`) — ou, bascule
+    SURE, la cite deja : l'ecriture de correction se fait au prochain passage de la BIAT. Pur."""
+    from bank_retenue_sync.bank import bascule
+
+    if proposition.get("mode") == "sure":
+        piece = proposition["piece"]
+        out.update(statut=STATUT_A_VERIFIER, document_type=piece["doctype"], document_name=piece["name"],
+                   montant_document=piece["montant"],
+                   raison=f"payé par la BIAT mais saisi sur {piece['banque']} ({piece['name']}, même référence et "
+                          "même montant) : l’écriture de correction se fait au prochain passage de la BIAT")
+        return out
+    candidats = proposition.get("candidats") or []
+    out.update(statut=STATUT_A_VERIFIER, raison=bascule.texte_proposition(proposition))
+    if len(candidats) == 1:
+        out.update(document_type=candidats[0]["doctype"], document_name=candidats[0]["name"],
+                   montant_document=candidats[0]["montant"])
+    return out
+
+
+def classer_sortie(ligne: dict, out: dict, montant: float, contexte: dict, quoi: str) -> dict:
+    """Une sortie de la BIAT (virement emis) face aux pieces d'ERPNext. `contexte["sorties"]` : les sorties du
+    compte BIAT [{doctype, name, montant, date, docstatus, texte, correction}] ; `contexte["bascules"]` :
+    {cle: bascule sure ou proposition} (`bascule.detecter`). Pur."""
+    from bank_retenue_sync.bank import bascule
+
+    ref = bascule.reference_normalisee(ligne.get("reference"))
+    sorties = contexte.get("sorties") or []
+    citants = [s for s in sorties if len(ref) >= bascule.MIN_REF and ref in s["texte"]]
+    if citants:
+        total = _m(sum(_m(s["montant"]) for s in citants))
+        if len(citants) > 1 and abs(total - montant) > 0.005:
+            out.update(raison=f"{quoi} : {len(citants)} pièces citent sa référence ("
+                       + ", ".join(s["name"] for s in citants[:4]) + f") pour {total:.3f} — à trancher")
+            return out
+        s = citants[0]
+        brouillon = any(int(x.get("docstatus") or 0) == 0 for x in citants)
+        out.update(statut=STATUT_BROUILLON if brouillon else STATUT_IDENTIFIE, document_type=s["doctype"],
+                   document_name=s["name"], montant_document=total, ecart=_m(montant - total))
+        if s.get("correction"):
+            out["raison"] = (f"{quoi} : la dépense {s['correction']} avait été saisie sur Zitouna ; {s['name']} "
+                             "déplace son paiement sur la BIAT")
+        else:
+            out["raison"] = f"{quoi} : " + (" + ".join(x["name"] for x in citants)) + " cite(nt) sa référence"
+        if abs(out["ecart"]) > 0.0005:
+            out["raison"] += f" — écart de {out['ecart']:.3f} avec le débit de la banque"
+        return out
+    proposition = (contexte.get("bascules") or {}).get(out["cle"])
+    if proposition and proposition.get("mode") == "sure":
+        # Une piece de Zitouna cite sa reference au meme montant : elle prime sur un appariement par le montant.
+        return _proposer(out, proposition)
+    jour = getdate(ligne["date"]) if ligne.get("date") else None
+    meme_montant = [s for s in sorties if abs(_m(s["montant"]) - montant) <= 0.005 and jour and s.get("date")
+                    and abs((getdate(s["date"]) - jour).days) <= FENETRE_SORTIE and not s.get("citee")]
+    if len(meme_montant) == 1:
+        s = meme_montant[0]
+        out.update(statut=STATUT_BROUILLON if int(s.get("docstatus") or 0) == 0 else STATUT_IDENTIFIE,
+                   document_type=s["doctype"], document_name=s["name"], montant_document=_m(s["montant"]),
+                   raison=f"{quoi} : apparié à {s['name']} par le montant — la pièce ne cite pas la référence "
+                          f"bancaire ({ref or 'aucune'})")
+        return out
+    if proposition:
+        return _proposer(out, proposition)
+    if meme_montant:
+        out.update(raison=f"{quoi} : {len(meme_montant)} pièces de la BIAT ont ce montant ("
+                   + ", ".join(s["name"] for s in meme_montant[:4]) + ") — à trancher")
+        return out
+    out.update(statut=STATUT_ORPHELIN,
+               raison=f"{quoi} : aucune pièce de la BIAT ne cite sa référence ({ref or 'aucune'}) ni n’a son montant, "
+                      "et rien de tel sur Zitouna — saisir la dépense en choisissant la BIAT, ou « ✍️ Créer l’écriture »")
     return out
 
 
@@ -700,7 +807,7 @@ def charger_contexte(lignes: list) -> dict:
     for ligne in lignes:
         sens = ligne.get("sens") or ("Debit" if flt(ligne.get("debit")) else "Credit")
         vu = detecter(ligne.get("operation"), sens)
-        if vu["numero"]:
+        if vu["numero"] and vu["regle"] not in ("virement_emis", "com_virement"):
             numeros.add(vu["numero"])
             if vu["regle"] == "enc_cheque":
                 remises[vu["numero"]] = flt(ligne.get("credit") or ligne.get("montant"), 3)
@@ -791,7 +898,18 @@ def charger_contexte(lignes: list) -> dict:
         if not decision["faire"]:
             refus[numero] = decision["raison"]
     tpe = _remises_tpe(lignes)
-    return {"tpe": tpe, "prelevements_tpe": _prelevements_tpe(lignes, tpe),
+    sorties = _sorties(le_compte, lignes)
+    try:
+        from bank_retenue_sync.bank import bascule
+
+        mouvements = bascule.charger_mouvements()
+        bascules = {d["mouvement"]["cle"]: d for d in bascule.detecter(mouvements, bascule.charger_pieces(mouvements))
+                    if d["mouvement"]["banque"] == BANQUE}
+    except Exception:
+        # Une proposition de bascule ne doit jamais empecher le classement de la BIAT.
+        frappe.log_error(title="BIAT : propositions de bascule", message=frappe.get_traceback())
+        bascules = {}
+    return {"tpe": tpe, "prelevements_tpe": _prelevements_tpe(lignes, tpe), "sorties": sorties, "bascules": bascules,
             "paiements_par_bordereau": paiements, "ecritures_par_reference": par_reference,
             "ecritures_versement": versements, "remises": remises, "frais_mensuels": mensuelles,
             "frais_par_reference": frais_par_reference(lignes),
@@ -884,6 +1002,61 @@ def _comptabiliser_cartes() -> dict:
         return {"ecritures": [], "refus": {}, "rapatries": [], "erreurs": [{"erreur": str(e)[:200]}]}
 
 
+def _sorties(le_compte: str, lignes: list) -> list:
+    """Les SORTIES du compte BIAT dans ERPNext (Journal Entry et Payment Entry validees), sans le cumul mensuel
+    des frais : il cite les references de tout le mois, il n'est la piece d'aucun virement. Une ecriture de
+    correction de banque (`bank/bascule`) en fait partie, avec la piece qu'elle corrige. `citee` : la sortie
+    cite deja la reference d'un debit du releve, elle n'est donc plus libre pour un rapprochement par montant."""
+    from bank_retenue_sync.bank import bascule
+
+    rows = frappe.db.sql(
+        """select gl.voucher_type, gl.voucher_no, min(gl.posting_date) as date, sum(gl.credit) - sum(gl.debit) as montant
+           from `tabGL Entry` gl
+           where gl.is_cancelled = 0 and gl.account = %s and gl.voucher_type in ('Journal Entry', 'Payment Entry')
+           group by gl.voucher_type, gl.voucher_no having montant > 0""", (le_compte,), as_dict=True)
+    textes = {}
+    noms = [r.voucher_no for r in rows if r.voucher_type == "Journal Entry"]
+    for e in (frappe.get_all("Journal Entry", filters={"name": ["in", noms]},
+                             fields=["name", "cheque_no", "user_remark", "remark"]) if noms else []):
+        textes[e.name] = (e.cheque_no or "", " ".join(str(e.get(k) or "") for k in ("cheque_no", "user_remark", "remark")))
+    noms = [r.voucher_no for r in rows if r.voucher_type == "Payment Entry"]
+    for e in (frappe.get_all("Payment Entry", filters={"name": ["in", noms]},
+                             fields=["name", "reference_no", "remarks"]) if noms else []):
+        textes[e.name] = ("", " ".join(str(e.get(k) or "") for k in ("reference_no", "remarks")))
+    refs = {bascule.reference_normalisee(ligne.get("reference")) for ligne in lignes
+            if flt(ligne.get("debit")) > 0}
+    refs = {r for r in refs if len(r) >= bascule.MIN_REF}
+    out = []
+    for r in rows:
+        cheque_no, texte = textes.get(r.voucher_no, ("", ""))
+        if cheque_no.startswith(PREFIXE_FRAIS):
+            continue
+        texte = texte.upper()
+        out.append({"doctype": r.voucher_type, "name": r.voucher_no, "montant": flt(r.montant, 3), "date": r.date,
+                    "docstatus": 1, "texte": texte, "citee": any(ref in texte for ref in refs),
+                    "correction": cheque_no[len(bascule.PREFIXE):] if cheque_no.startswith(bascule.PREFIXE) else None})
+    return out
+
+
+def _etape(nom: str, fn):
+    """Une etape du passage qui ne doit pas emporter le classement avec elle."""
+    try:
+        return fn()
+    except Exception:
+        frappe.log_error(title=f"BIAT : {nom}", message=frappe.get_traceback())
+        return [{"statut": "erreur"}]
+
+
+def regler_dettes(insert: bool = True) -> list:
+    """Les dettes Aramex et les notes d'honoraire payees DEPUIS LA BIAT (demande du 16/12/2026) : meme
+    reglement que pour Zitouna (`expenses/reglement`), l'ecriture reglee est recreee sur le compte BIAT."""
+    from bank_retenue_sync.expenses import reglement
+    from bank_retenue_sync.orchestrator import _movements_geres
+
+    mouvements = [dict(m, compte_banque=compte()) for m in registry.registry_as_movements(banque=BANQUE)]
+    return reglement.process_reglements(_movements_geres(mouvements), insert=insert)
+
+
 def classer_registre(persist: bool = True, _frais: bool = True) -> dict:
     """Reclasse toutes les lignes BIAT du registre. Un arbitrage humain (ignore, lien manuel) n'est
     jamais ecrase : `apply_classifications` saute les lignes ignorees, et une ligne rattachee a la
@@ -912,11 +1085,19 @@ def classer_registre(persist: bool = True, _frais: bool = True) -> dict:
             monetique.noter_credits(contexte["tpe"], lignes)   # chaque fiche de remise dit si elle est creditee
             monetique.noter_frais(contexte.get("prelevements_tpe"), lignes)
         if _frais:
+            # Les dettes payees depuis la BIAT, puis les depenses saisies sur la mauvaise banque (16/12/2026) :
+            # AVANT les frais, pour que le reclassement qui suit voie leurs ecritures.
+            from bank_retenue_sync.bank import bascule
+
+            out["reglements"] = _etape("règlement des dettes", regler_dettes)
+            out["bascules"] = _etape("correction de banque", bascule.basculer)
             # Les frais reconnus rejoignent l'ecriture de leur mois ; on reclasse ensuite, une fois, pour que
             # chaque commission designe cette ecriture — et chaque remise carte creditee, la sienne.
             out["frais"] = sync_frais()
             out["cartes_compta"] = _comptabiliser_cartes()
             if any(f.get("statut") in ("cree", "remplacee", "soumise") for f in out["frais"]) \
+                    or any(r.get("status") == "regle" for r in out["reglements"]) \
+                    or any(b.get("je") for b in out["bascules"]) \
                     or out["cartes_compta"].get("ecritures") or out["cartes_compta"].get("refus"):
                 suite = classer_registre(persist=True, _frais=False)
                 out.update(kpi=suite["kpi"], maj=suite.get("maj"))

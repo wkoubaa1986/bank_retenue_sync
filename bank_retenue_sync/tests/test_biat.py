@@ -368,8 +368,9 @@ class TestVirementRecu(unittest.TestCase):
                         "Virement reçu\nSTE EXEMPLE"):
             self.assertEqual(biat.detecter(libelle, "Credit")["regle"], "vir_recu", libelle)
         self.assertEqual(biat.detecter("Virement Recu STE EXEMPLE", "Credit")["categorie"], "encaissement")
-        # Ni un virement EMIS, ni le reversement d'Aramex, ni un mot qui contient « VIR ».
-        self.assertEqual(biat.detecter("Virement emis FOURNISSEUR", "Debit")["regle"], "")
+        # Ni un virement EMIS (un debit : depuis le 16/12/2026, la regle `virement_emis`), ni le reversement
+        # d'Aramex, ni un mot qui contient « VIR ».
+        self.assertEqual(biat.detecter("Virement emis FOURNISSEUR", "Debit")["regle"], "virement_emis")
         self.assertEqual(biat.detecter("Virement Recu ARAMEX TUNISIE", "Credit")["regle"], "")
         self.assertEqual(biat.detecter("Credit Divers ENVIRONNEMENT", "Credit")["regle"], "")
         # Les regles precises gardent la main.

@@ -649,6 +649,24 @@ def creer_ecriture_sans_piece(cle: str, compte: str, motif: str = "", party: str
             "statut": row.statut, "raison": row.raison, "document": row.document_name}
 
 
+@frappe.whitelist()
+def basculer_banque(cle: str, piece: str) -> dict:
+    """« 🔁 Basculer » (16/12/2026) : la depense `piece` a ete saisie sur l'autre banque, et c'est bien elle
+    qui est sortie ici. L'ecriture de correction (`bank/bascule.corriger`) deplace son paiement sur la banque
+    du mouvement, la piece d'origine reste intacte ; puis les deux banques sont reclassees."""
+    _guard(write=True)
+    frappe.only_for("Accounts Manager")
+    from bank_retenue_sync.bank import bascule, biat
+
+    res = bascule.basculer_manuel(cle, piece, par=frappe.session.user)
+    frappe.db.commit()
+    C.run(persist=True)
+    biat.classer_registre(persist=True, _frais=False)
+    frappe.db.commit()
+    row = frappe.db.get_value(DOCTYPE, cle, ["statut", "raison", "document_name"], as_dict=True)
+    return dict(res, statut=row.statut, raison=row.raison, document=row.document_name)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════════════════
 # DEUX ARBITRAGES A LA MAIN, DEPUIS LA LIGNE (demande utilisateur 30/10/2026)
 # ═══════════════════════════════════════════════════════════════════════════════════════════

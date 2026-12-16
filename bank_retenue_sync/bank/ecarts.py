@@ -341,11 +341,28 @@ def rapprochement(date_from=None, date_to=None, compte: str = None) -> dict:
     except Exception:
         piece_alignement = None
 
+    # Depense saisie sur la mauvaise banque (16/12/2026, `bank/bascule`) : elle et son ecriture de correction se
+    # compensent sur ce compte, et c'est sur l'AUTRE banque que le paiement est rapproche. Ni l'une ni l'autre
+    # n'attend de mouvement ici.
+    try:
+        from bank_retenue_sync.bank import bascule
+
+        corrigees = bascule.corrections_existantes()
+    except Exception:
+        corrigees = {}
+    corrections = {je: piece for piece, je in corrigees.items()}
+
     # ---- cote ERPNext : la piece est-elle reliee au releve ?
     restants_pieces, liees = [], {}
     for p in pieces:
         if piece_alignement and p["voucher_no"] == piece_alignement:
             liees[p["voucher_no"]] = "ecriture d'alignement du residu (Reglages)"
+            continue
+        if p["voucher_no"] in corrigees:
+            liees[p["voucher_no"]] = "saisie sur la mauvaise banque, corrigee par %s" % corrigees[p["voucher_no"]]
+            continue
+        if p["voucher_no"] in corrections:
+            liees[p["voucher_no"]] = "correction de banque de %s" % corrections[p["voucher_no"]]
             continue
         if p["voucher_no"] in cites:
             liees[p["voucher_no"]] = "citee par le registre"

@@ -153,6 +153,29 @@ class LinkContext:
     # {cle du mouvement -> {role, date, montant, numero, redebit}} : les debits de cheque emis
     # que la banque a ANNULES par un credit, et ces credits. Calcule par `apparier_annulations`.
     annulations: dict = field(default_factory=dict)
+    # DEPENSE SAISIE SUR LA MAUVAISE BANQUE (16/12/2026, `bank/bascule`) :
+    #   `corrections` {ecriture de correction -> piece corrigee} : une sortie de Zitouna qu'une depense saisie
+    #     sur la BIAT portait, deplacee ici par une correction ; c'est la correction qui l'identifie ;
+    #   `bascules` {cle du mouvement -> detection} : la piece de l'autre banque qui porte ce debit, sure (la
+    #     correction se fera au prochain passage BIAT) ou par le seul montant (proposition, bouton « Basculer »).
+    corrections: dict = field(default_factory=dict)
+    bascules: dict = field(default_factory=dict)
+
+
+def _bascules_zitouna() -> tuple:
+    """(corrections, bascules) pour la classification de Zitouna. Jamais bloquant."""
+    try:
+        from bank_retenue_sync.bank import bascule
+
+        mouvements = bascule.charger_mouvements()
+        pieces = bascule.charger_pieces(mouvements)
+        corrections = {je: piece for piece, je in bascule.corrections_existantes().items()}
+        bascules = {d["mouvement"]["cle"]: d for d in bascule.detecter(mouvements, pieces)
+                    if d["mouvement"]["banque"] == bascule.ZITOUNA}
+        return corrections, bascules
+    except Exception:
+        frappe.log_error(title="Zitouna : corrections de banque", message=frappe.get_traceback())
+        return {}, {}
 
 
 def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
@@ -191,7 +214,10 @@ def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
 
     cheque_index = lookup.cheque_no_index(pieces_from, date_to)
     _impayes = pending.impayes_par_cle_bancaire()
+    corrections, bascules = _bascules_zitouna()
     return LinkContext(
+        corrections=corrections,
+        bascules=bascules,
         consumed=pending.consumed_bank_keys(),
         booked=pending.bank_refs_already_booked(refs),
         je_par_reference=_sans_ecritures_de_frais(
@@ -573,6 +599,25 @@ def _resoudre_journal(rule, m, ctx: Classification, context: LinkContext, absent
 
     ref = (m.get("reference") or "").strip().upper()
     noms = context.je_par_reference.get(ref) or []
+    correction = next((n for n in noms if n in (context.corrections or {})), None)
+    if correction:
+        # Depense saisie sur la BIAT, payee par Zitouna : la correction de banque porte ce debit.
+        ctx.statut = STATUT_IDENTIFIE
+        ctx.document_type = "Journal Entry"
+        ctx.document_name = correction
+        ctx.raison = ("la dépense %s avait été saisie sur la BIAT ; %s déplace son paiement sur Zitouna"
+                      % (context.corrections[correction], correction))
+        return
+    bascule = (context.bascules or {}).get(ctx.cle)
+    if bascule and bascule["mode"] == "sure":
+        # Une piece de la BIAT cite la reference de ce debit de Zitouna : elle est sur la mauvaise banque.
+        piece = bascule["piece"]
+        ctx.statut = STATUT_A_VERIFIER
+        ctx.document_type = piece["doctype"]
+        ctx.document_name = piece["name"]
+        ctx.raison = ("payé par Zitouna mais saisi sur la %s (%s) : l’écriture de correction se fait au "
+                      "prochain passage de la BIAT" % (piece["banque"], piece["name"]))
+        return
     if noms:
         ctx.statut = STATUT_IDENTIFIE
         ctx.document_type = "Journal Entry"
@@ -617,6 +662,18 @@ def _resoudre_journal(rule, m, ctx: Classification, context: LinkContext, absent
         qui = ", ".join(filter(None, (p.get("party") for p in pieces))) or ""
         ctx.raison = "reference deja portee par une Payment Entry" + \
             ((" — " + qui) if qui else "")
+        return
+
+    if bascule and bascule["mode"] == "montant":
+        # Rien sur Zitouna, mais une piece de la BIAT a ce montant et n'est jamais sortie de la BIAT.
+        from bank_retenue_sync.bank import bascule as B
+
+        candidats = bascule.get("candidats") or []
+        ctx.statut = STATUT_A_VERIFIER
+        ctx.raison = B.texte_proposition(bascule)
+        if len(candidats) == 1:
+            ctx.document_type = candidats[0]["doctype"]
+            ctx.document_name = candidats[0]["name"]
         return
 
     ctx.statut = STATUT_ORPHELIN
