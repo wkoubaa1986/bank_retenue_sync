@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import deque
 
 import frappe
 
@@ -832,10 +833,13 @@ def run_identification(refresh=False, date_from=None, date_to=None):
         diag = []
         _ensure_fresh_bank_data(diag)
         out["refresh"] = diag or "ok"
-        try:
-            out.update(registry.upsert_movements(fetch_latest_movements()))
-        except Exception as e:
-            out["refresh"] = f"export illisible : {str(e)[:120]}"
+        # La classification qui suit valide aussi l'import. Ne jamais lui laisser
+        # les premières lignes d'un export dont l'insertion a échoué.
+        importe = _etape_isolee("import", lambda: registry.upsert_movements(fetch_latest_movements()))
+        if importe.get("erreur"):
+            out["refresh"] = f"export illisible : {importe['erreur'][:120]}"
+        else:
+            out.update(importe)
     out.update(classify.run(date_from=date_from, date_to=date_to, persist=True))
     return out
 
@@ -872,6 +876,55 @@ def run_audit_depenses(date_from=None, date_to=None):
     return {"resume": audit.resume(rapport), "detail": rapport}
 
 
+def _raison_echec(exc):
+    return (" ".join(str(exc).split()) or type(exc).__name__)[:200]
+
+
+def _etape_isolee(cle, action):
+    """Annuler les écritures de l'étape avant de rendre la main au passage.
+
+    Seules des clés internes servent de noms SQL. La classification, l'archivage
+    du solde, les brouillons, les espèces, les dépenses récurrentes, les contrats
+    et la carte font un commit en fin de traitement. S'il a déjà eu lieu, le
+    point n'existe plus et seule la nouvelle transaction reste à annuler.
+    """
+    point = "brs_" + cle
+    frappe.db.savepoint(point)
+    valide = False
+
+    def apres_commit():
+        nonlocal valide
+        valide = True
+
+    frappe.db.after_commit.add(apres_commit)
+    try:
+        return action()
+    except Exception as exc:
+        if valide:
+            frappe.db.rollback()
+        else:
+            frappe.db.rollback(save_point=point)
+            # Un rollback SQL partiel ne vide pas les rappels Frappe. En particulier
+            # delete_doc a pu planifier delete_dynamic_links sur un paiement qu'on
+            # vient de restaurer. Le CallbackManager de Frappe 15 n'expose que
+            # reset() pour toute la file. Retirer seulement la fin depuis le repère.
+            rappels = getattr(frappe.db.after_commit, "_functions", None)
+            if isinstance(rappels, deque) and apres_commit in rappels:
+                while rappels.pop() is not apres_commit:
+                    pass
+        if _est_kill_scheduler(exc):
+            raise
+        return {"erreur": _raison_echec(exc)}
+
+
+def _soumettre_si_possible(nom):
+    bloquants = frappe.db.count("BRS Ecart Encaissement",
+                                {"encaissement": nom, "bloquant": 1, "statut": "À traiter"})
+    if not bloquants:
+        frappe.get_doc("Encaissement Paiement", nom).submit()
+    return {"bloquants": bloquants}
+
+
 @frappe.whitelist()
 def _auto_submit_encaissement(resultat):
     """Soumission automatique du brouillon cree par la verification (decision utilisateur
@@ -889,25 +942,40 @@ def _auto_submit_encaissement(resultat):
     # Un brouillon par bordereau : celui qui porte un ecart bloquant attend l'humain, les
     # autres partent. Bloquer toute la fournee pour un seul bordereau ferait dormir des
     # encaissements sains.
-    soumis, bloques = [], []
-    for nom in noms:
-        bloquants = frappe.db.count("BRS Ecart Encaissement",
-                                    {"encaissement": nom, "bloquant": 1, "statut": "À traiter"})
-        if bloquants:
-            bloques.append("{0} ({1} écart(s))".format(nom, bloquants))
-            continue
-        frappe.get_doc("Encaissement Paiement", nom).submit()
-        soumis.append(nom)
+    soumis, bloques, echecs = 0, [], []
+    for index, nom in enumerate(noms):
+        # Le Server Script annule puis remplace plusieurs paiements. Toute la
+        # remise doit revenir en brouillon si même le dernier remplacement échoue.
+        bilan = _etape_isolee(f"bordereau_{index}", lambda: _soumettre_si_possible(nom))
+        if bilan.get("erreur"):
+            echecs.append(f"{nom} ({bilan['erreur']})")
+        elif bilan["bloquants"]:
+            bloques.append(f"{nom} ({bilan['bloquants']} écart(s))")
+        else:
+            soumis += 1
     parts = []
-    if soumis:
-        parts.append("{0} soumis automatiquement".format(len(soumis)))
+    if soumis or echecs:
+        parts.append(f"{soumis} soumis automatiquement")
+    if echecs:
+        parts.append("échec : " + ", ".join(echecs))
+        # tasks.passages.resume lit cette clé pour le statut Partial et error_log.
+        res["erreur"] = " · ".join(parts)
     if bloques:
         parts.append("bloqué(s) : {0}".format(", ".join(bloques)))
     return " · ".join(parts) or "rien à soumettre"
 
 
+def _soumettre_brouillons(resultat):
+    resultat["soumission"] = _auto_submit_encaissement(resultat)
+    return resultat
+
+
+def _reclasser():
+    return {"revus": run_identification(refresh=False).get("revus")}
+
+
 def run_verification_bancaire(capture_solde=True, ecritures=True):
-    """UN passage de verification bancaire, tel qu'il tourne cinq fois par jour.
+    """Un passage de vérification bancaire.
 
     L'ENCHAINEMENT, ET POURQUOI IL EST DANS CET ORDRE
     -------------------------------------------------
@@ -917,16 +985,13 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
          n'a de sens qu'apres l'import, pour etre comparee au meme instant ;
       3. **identification** : classification de TOUT le registre, pas seulement des nouveautes —
          une piece saisie entre deux passages rapproche des mouvements deja connus ;
-      4. **creations declenchees par le releve** (seulement si du nouveau a ete importe) :
-         brouillons d'encaissement (soumission humaine), versements d'especes, declaration
+      4. **creations declenchees par le releve** (même sans nouvel import) :
+         brouillons d'encaissement (soumission automatique en option), versements d'especes, declaration
          fiscale et CNSS (avec verification par l'email du comptable), depenses recurrentes
          actives, echeances de contrats, reglement des dettes Aramex/honoraire au virement
          emis — puis une reclassification pour lier les pieces creees ;
       5. **ecritures** : les frais bancaires et les ecarts de paiement du mois sont recalcules
          depuis zero et l'ecriture mensuelle est refaite si le total a bouge.
-
-    L'etape 4 ne part QUE si de nouveaux mouvements sont apparus : sans releve neuf, il n'y a par
-    construction aucun frais nouveau, et refaire l'ecriture serait une annulation pour rien.
 
     Rien n'est cree pour un frais isole : l'ecriture est MENSUELLE et cumulative, recalculee a
     chaque passage. Rejouer la tache dix fois dans la journee laisse donc une seule ecriture,
@@ -941,11 +1006,8 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
     out = run_identification(refresh=True)
 
     if frappe.utils.cint(capture_solde):
-        try:
-            out["solde"] = S.capturer_solde()
-        except Exception as e:
-            if _est_kill_scheduler(e):
-                raise
+        out["solde"] = _etape_isolee("solde", S.capturer_solde)
+        if out["solde"].get("erreur"):
             # Un solde illisible ne doit jamais faire perdre l'import ni la classification :
             # ce sont eux qui portent le travail de la journee. Et capture en panne n'est pas
             # solde perdu : si l'export des mouvements est passe, le solde du jour se DEDUIT de
@@ -955,7 +1017,7 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
                 derive = S.solde_derive()
             except Exception:
                 pass
-            out["solde"] = {"erreur": str(e)[:200], "derive": derive}
+            out["solde"]["derive"] = derive
 
     # Decision utilisateur 2026-08-18 : la verification enchaine elle-meme les creations
     # declenchees par le releve — brouillons d'ENCAISSEMENT (cheques/traites/aramex/virements),
@@ -968,21 +1030,18 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
     # orphelin alors que la dette existait. Le registre fait foi : chaque passage tente les
     # creations, et l'idempotence (cles bancaires consommees — brouillons compris —, idempotence
     # par reference, appariement d'echeances) garantit qu'un passage sans nouveaute ne cree rien.
-    # La SOUMISSION des encaissements reste humaine — before_submit bloque tant que des ecarts
-    # sont a resoudre. `refresh=False` partout : le refresh vient d'etre tente ci-dessus, et son
+    # La soumission automatique est optionnelle et réservée aux brouillons sans
+    # écart bloquant. `refresh=False` partout : le refresh vient d'etre tente ci-dessus, et son
     # echec n'est pas une raison de laisser dormir le registre.
     # Chaque etape est isolee : son echec n'empeche ni les suivantes ni l'ecriture de frais.
     out["encaissements"] = out["depenses"] = out["contrats"] = out["especes"] = None
     out["declarations"] = out["cnss"] = out["reglements"] = None
     if frappe.db.count("BRS Bank Movement", {"banque": "Zitouna"}):     # registre vide = rien a creer, pas d'exception
-        try:
-            out["encaissements"] = process_encaissements(insert=True, refresh=False)
-            # Decision utilisateur 2026-08-18 (2e volet) : si l'option « validation automatique »
-            # est cochee, un brouillon SANS ecart bloquant est soumis dans la foulee ; avec
-            # ecarts, il reste en brouillon jusqu'a resolution humaine.
-            out["encaissements"]["soumission"] = _auto_submit_encaissement(out["encaissements"])
-        except Exception as e:
-            out["encaissements"] = {"erreur": str(e)[:200]}
+        enc = _etape_isolee("encaissements", lambda: process_encaissements(insert=True, refresh=False))
+        # process_encaissements a validé les brouillons. Nouveau point après le
+        # commit pour la soumission, puis un point par bordereau dans la boucle.
+        out["encaissements"] = enc if enc.get("erreur") else _etape_isolee(
+            "soumissions", lambda: _soumettre_brouillons(enc))
         # Versements d'especes (decision utilisateur 2026-08-19) : meme declencheur que les
         # encaissements. L'ecriture creee suit `auto_submit_journal_entries` (cf. especes.py) ;
         # les cas douteux (ambiguite, reglement client au guichet) ne creent jamais rien.
@@ -1027,18 +1086,11 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
                         # rejouable a chaque passage. N'etait atteignable que par run_all().
                         ("reglements", lambda: reglement.process_reglements(
                             _movements_geres(registry.registry_as_movements()), insert=True))):
-            try:
-                out[cle] = fn()
-            except Exception as e:
-                out[cle] = {"erreur": str(e)[:200]}
+            out[cle] = _etape_isolee(cle, fn)
         # Les pieces creees a l'instant doivent apparaitre LIEES sur la page identification
         # (document, montant comptabilise, mention brouillon) sans attendre le passage suivant :
         # une passe de reclassification, sans nouvel export.
-        try:
-            reclass = run_identification(refresh=False)
-            out["reclassification"] = {k: reclass.get(k) for k in ("revus",)}
-        except Exception as e:
-            out["reclassification"] = {"erreur": str(e)[:200]}
+        out["reclassification"] = _etape_isolee("reclassification", _reclasser)
 
     # Decision utilisateur 2026-08-21 : un CHARGEMENT de la carte technologique detecte au
     # releve declenche IMMEDIATEMENT la mise a jour de la carte (releve carte + ecritures de
@@ -1048,12 +1100,7 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
     # releve carte n'a pas encore bouge et le passage ne cree rien.
     out["carte"] = None
     if _recharge_carte_importee(debut_run):
-        try:
-            out["carte"] = run_cartes(insert=True, refresh=True)
-        except Exception as e:
-            if _est_kill_scheduler(e):
-                raise
-            out["carte"] = {"erreur": str(e)[:200]}
+        out["carte"] = _etape_isolee("carte", lambda: run_cartes(insert=True, refresh=True))
 
     # Meme logique que l'etape 4 : l'ecriture mensuelle est un CUMUL recalcule depuis le
     # registre et refaite seulement si son total a change — la rejouer sans mouvement neuf ne
@@ -1061,10 +1108,8 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
     # sans ecriture jusqu'au prochain run « chanceux ».
     out["ecritures"] = None
     if frappe.utils.cint(ecritures) and frappe.db.count("BRS Bank Movement", {"banque": "Zitouna"}):
-        try:
-            out["ecritures"] = fees.process_fees(registry.registry_as_movements(), insert=True)
-        except Exception as e:
-            out["ecritures"] = {"erreur": str(e)[:200]}
+        out["ecritures"] = _etape_isolee("ecritures", lambda: fees.process_fees(
+            registry.registry_as_movements(), insert=True))
         # ⚠️ L'IDENTIFICATION (etape 3) EST PASSEE AVANT CETTE ECRITURE. La page affichait donc
         # l'ecriture de frais telle qu'elle etait AU DEBUT du passage — « Identifie non
         # comptabilise / ecriture en brouillon, a soumettre » alors qu'elle venait d'etre creee
@@ -1076,11 +1121,7 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
         # Conditionnee au fait que l'ecriture ait REELLEMENT bouge — un passage qui ne trouve
         # rien de neuf ne paie pas une classification de plus.
         if _ecriture_de_frais_a_bouge(out.get("ecritures")):
-            try:
-                reclass = run_identification(refresh=False)
-                out["reclassification_frais"] = {k: reclass.get(k) for k in ("revus",)}
-            except Exception as e:
-                out["reclassification_frais"] = {"erreur": str(e)[:200]}
+            out["reclassification_frais"] = _etape_isolee("reclassification_frais", _reclasser)
 
     _marquer_synchro(refresh_ok=_export_mouvements_ok(out.get("refresh")))
     frappe.db.commit()
@@ -1138,7 +1179,7 @@ def _marquer_synchro(refresh_ok: bool):
         il se re-arme au premier succes).
     Jamais bloquant : une erreur ici ne doit pas faire echouer la verification elle-meme.
     """
-    try:
+    def marquer():
         if refresh_ok:
             frappe.db.set_single_value("Bank Retenue Sync Settings", {
                 "derniere_synchro_bancaire": frappe.utils.now_datetime(),
@@ -1168,8 +1209,10 @@ def _marquer_synchro(refresh_ok: bool):
             }).insert(ignore_permissions=True)
         frappe.db.set_single_value(
             "Bank Retenue Sync Settings", "alerte_synchro_envoyee", 1)
-    except Exception as e:
-        frappe.log_error(f"marquage synchro bancaire echoue\n{e}", "brs refresh")
+
+    bilan = _etape_isolee("synchro", marquer)
+    if bilan:
+        frappe.log_error(f"marquage synchro bancaire echoue\n{bilan['erreur']}", "brs refresh")
 
 
 def _system_managers() -> list:
