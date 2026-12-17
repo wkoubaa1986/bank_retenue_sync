@@ -1,0 +1,29 @@
+{% extends "templates/web.html" %}
+
+{% block title %}Dossier de facturation{% endblock %}
+
+{% block page_content %}
+<div style="max-width:560px;margin:48px auto;padding:32px;border:1px solid #e3e6ea;border-radius:12px;font-size:15px;line-height:1.5">
+  <div style="color:#6b7280;font-size:13px;margin-bottom:6px">{{ societe | e }}</div>
+  {% if not raison %}
+    <h2 style="margin:0 0 16px">Dossier de facturation — {{ libelle | e }}</h2>
+    <p style="margin:0 0 4px">Factures de vente (PDF), liste des charges et justificatifs, identification bancaire, caisse.</p>
+    <p style="color:#6b7280;font-size:13px;margin:0 0 24px">
+      Fichier : {{ nom_fichier | e }} · {{ taille | e }}<br>
+      Constitué le {{ constitue_le | e }} · lien valable jusqu’au {{ expire_le | e }}
+    </p>
+    <form method="POST" action="{{ action }}">
+      <input type="hidden" name="cle" value="{{ cle | e }}">
+      <button type="submit" style="background:#1f6feb;color:#fff;border:0;padding:12px 22px;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer">
+        Télécharger le dossier
+      </button>
+    </form>
+  {% elif raison == "expire" %}
+    <h2 style="margin:0 0 12px">Ce lien a expiré</h2>
+    <p>Répondez à l’e-mail reçu : un nouveau lien vous sera envoyé.</p>
+  {% else %}
+    <h2 style="margin:0 0 12px">Ce lien n’est plus valable</h2>
+    <p>Répondez à l’e-mail reçu : un nouveau lien vous sera envoyé.</p>
+  {% endif %}
+</div>
+{% endblock %}

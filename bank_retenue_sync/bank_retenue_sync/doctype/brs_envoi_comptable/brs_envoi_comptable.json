@@ -1,0 +1,294 @@
+{
+ "actions": [],
+ "creation": "2026-12-17 11:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "mois",
+  "libelle",
+  "statut",
+  "destinataires",
+  "copie",
+  "column_break_envoi",
+  "envoye_le",
+  "envoye_par",
+  "sujet",
+  "message_id",
+  "email_queue",
+  "erreur",
+  "section_archive",
+  "fichier",
+  "nom_fichier",
+  "taille",
+  "column_break_archive",
+  "constitue_le",
+  "empreinte_zip",
+  "section_lien",
+  "expire_le",
+  "lien_revoque",
+  "column_break_lien",
+  "revoque_le",
+  "revoque_par",
+  "cle_hash",
+  "section_telechargements",
+  "nb_telechargements",
+  "premier_telechargement",
+  "dernier_telechargement",
+  "telechargements",
+  "section_message",
+  "message"
+ ],
+ "fields": [
+  {
+   "fieldname": "mois",
+   "fieldtype": "Data",
+   "label": "Mois",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "reqd": 1,
+   "read_only": 1,
+   "description": "Mois du dossier envoyé, AAAA-MM."
+  },
+  {
+   "fieldname": "libelle",
+   "fieldtype": "Data",
+   "label": "Libellé",
+   "read_only": 1
+  },
+  {
+   "fieldname": "statut",
+   "fieldtype": "Select",
+   "label": "Statut",
+   "options": "En cours\nEnvoyé\nSimulé\nÉchec",
+   "default": "En cours",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "read_only": 1,
+   "description": "Envoyé = le serveur d'e-mail a accepté le message. Simulé = site de développement, aucun e-mail n'est parti. Échec = refusé ; rien n'est marqué envoyé."
+  },
+  {
+   "fieldname": "destinataires",
+   "fieldtype": "Small Text",
+   "label": "Destinataires",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "copie",
+   "fieldtype": "Small Text",
+   "label": "Copie",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_envoi",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "envoye_le",
+   "fieldtype": "Datetime",
+   "label": "Envoyé le",
+   "read_only": 1,
+   "in_list_view": 1,
+   "description": "Instant où le serveur d'e-mail a accepté le message (ou de la simulation)."
+  },
+  {
+   "fieldname": "envoye_par",
+   "fieldtype": "Link",
+   "label": "Envoyé par",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "sujet",
+   "fieldtype": "Data",
+   "label": "Sujet",
+   "read_only": 1
+  },
+  {
+   "fieldname": "message_id",
+   "fieldtype": "Data",
+   "label": "Identifiant du message",
+   "read_only": 1
+  },
+  {
+   "fieldname": "email_queue",
+   "fieldtype": "Link",
+   "label": "File d'e-mail",
+   "options": "Email Queue",
+   "read_only": 1
+  },
+  {
+   "fieldname": "erreur",
+   "fieldtype": "Small Text",
+   "label": "Erreur",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_archive",
+   "fieldtype": "Section Break",
+   "label": "Archive envoyée"
+  },
+  {
+   "fieldname": "fichier",
+   "fieldtype": "Link",
+   "label": "Archive",
+   "options": "File",
+   "read_only": 1
+  },
+  {
+   "fieldname": "nom_fichier",
+   "fieldtype": "Data",
+   "label": "Nom du fichier",
+   "read_only": 1
+  },
+  {
+   "fieldname": "taille",
+   "fieldtype": "Int",
+   "label": "Taille (octets)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_archive",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "constitue_le",
+   "fieldtype": "Datetime",
+   "label": "Constituée le",
+   "read_only": 1,
+   "description": "Date de constitution du ZIP : tout ce qui a été saisi avant y est."
+  },
+  {
+   "fieldname": "empreinte_zip",
+   "fieldtype": "Data",
+   "label": "Empreinte SHA-256 du ZIP",
+   "read_only": 1,
+   "description": "Le ZIP servi au téléchargement doit avoir cette empreinte ; sinon il est refusé."
+  },
+  {
+   "fieldname": "section_lien",
+   "fieldtype": "Section Break",
+   "label": "Lien de téléchargement"
+  },
+  {
+   "fieldname": "expire_le",
+   "fieldtype": "Datetime",
+   "label": "Lien valable jusqu'au",
+   "read_only": 1
+  },
+  {
+   "fieldname": "lien_revoque",
+   "fieldtype": "Check",
+   "label": "Lien révoqué",
+   "read_only": 1,
+   "default": "0"
+  },
+  {
+   "fieldname": "column_break_lien",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "revoque_le",
+   "fieldtype": "Datetime",
+   "label": "Révoqué le",
+   "read_only": 1
+  },
+  {
+   "fieldname": "revoque_par",
+   "fieldtype": "Link",
+   "label": "Révoqué par",
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "cle_hash",
+   "fieldtype": "Data",
+   "label": "Empreinte de la clé",
+   "read_only": 1,
+   "hidden": 1,
+   "unique": 1,
+   "description": "SHA-256 de la clé du lien. La clé elle-même n'est jamais conservée."
+  },
+  {
+   "fieldname": "section_telechargements",
+   "fieldtype": "Section Break",
+   "label": "Téléchargements"
+  },
+  {
+   "fieldname": "nb_telechargements",
+   "fieldtype": "Int",
+   "label": "Téléchargements",
+   "read_only": 1,
+   "default": "0",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "premier_telechargement",
+   "fieldtype": "Datetime",
+   "label": "Premier téléchargement",
+   "read_only": 1
+  },
+  {
+   "fieldname": "dernier_telechargement",
+   "fieldtype": "Datetime",
+   "label": "Dernier téléchargement",
+   "read_only": 1
+  },
+  {
+   "fieldname": "telechargements",
+   "fieldtype": "Table",
+   "label": "Détail",
+   "options": "BRS Envoi Telechargement",
+   "read_only": 1
+  },
+  {
+   "fieldname": "section_message",
+   "fieldtype": "Section Break",
+   "label": "Message envoyé",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "message",
+   "fieldtype": "Text Editor",
+   "label": "Message",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-17 11:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Bank Retenue Sync",
+ "name": "BRS Envoi Comptable",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "read": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1,
+   "role": "System Manager"
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1,
+   "role": "Accounts Manager"
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "export": 1,
+   "print": 1,
+   "role": "Accounts User"
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "libelle",
+ "track_changes": 0,
+ "description": "Journal des envois du dossier mensuel au comptable : qui, quand, quelle archive (empreinte), lien expirant, téléchargements. Écrit seulement par la page Facturation mensuelle.",
+ "naming_rule": "By script"
+}

@@ -95,6 +95,9 @@ LIBELLES = {
 # Le sous-dossier ou la constitution range les justificatifs des charges, et le prefixe des
 # sous-dossiers de retardataires — dont les pieces appartiennent a un AUTRE mois.
 SOUS_DOSSIER_PIECES = "Dépenses"
+# Le sous-dossier des PDF de factures de vente — le meme nom que `dossier.DOSSIER_PDF`, que ce
+# module pur ne peut pas importer.
+DOSSIER_PDF_FACTURES = "Chiffre D'affaire Facturé"
 PREFIXE_SOUS_RETARDS = "Retards "
 
 # « facture.pdf » oui, « Exempté : note de frais » non. La colonne « Justificatifs » porte tantot
@@ -187,21 +190,48 @@ def entrees_des_retards(retardataires: list | None) -> list[dict]:
 # ------------------------------------------------------------------ le manifeste
 
 
+def entrees_des_factures(donnees_factures: dict | None) -> list[dict]:
+    """Les factures de vente du dossier, reduites a ce qui les identifie. Fonction pure.
+
+    `nom` est le nom du PDF dans le ZIP (« FAC-10-2026-02468 ») : c'est sous lui que le comptable
+    la connait, et un numero change apres l'envoi doit ressortir.
+    """
+    out = []
+    for f in (donnees_factures or {}).get("factures") or []:
+        out.append({
+            "document_type": "Sales Invoice",
+            "document_name": _texte(f.get("facture")),
+            "nom": _texte(f.get("nom_dossier")),
+            "date": _jour(f.get("date")),
+            "tiers": _texte(f.get("client_nom") or f.get("client")),
+            "ttc": _montant(f.get("ttc")),
+        })
+    return out
+
+
 def manifeste(mois: str, donnees_charges: dict, retardataires: list | None = None,
-              genere_le=None) -> dict:
+              genere_le=None, donnees_factures: dict | None = None) -> dict:
     """Le contenu de « <mois>/manifeste.json » : ce que cette archive embarque. Fonction pure.
 
     ⚠️ LES RETARDS SONT A PART, COMME PARTOUT AILLEURS. Une piece de juin partie avec le dossier
     d'aout est dans le ZIP d'aout mais n'est pas une charge d'aout : la fondre dans `charges`
     ferait ressortir tout juin en « disparue » a la premiere comparaison.
+
+    ⚠️ ET LES FACTURES DE VENTE DEPUIS LE 17/12/2026. Avant, seuls leurs PDF disaient qu'elles
+    etaient parties — sans leur montant : une facture refaite au meme numero passait inapercue.
+    La cle est ajoutee sans changer de version : un lecteur d'avant l'ignore, et
+    `defaut_du_manifeste` ne l'exige pas (les archives d'avant n'en ont pas).
     """
-    return {
+    donnees = {
         "version": VERSION,
         "mois": mois or "",
         "genere_le": _texte(genere_le),
         "charges": entrees_des_blocs(donnees_charges),
         "retards": entrees_des_retards(retardataires),
     }
+    if donnees_factures is not None:
+        donnees["factures"] = entrees_des_factures(donnees_factures)
+    return donnees
 
 
 def serialiser(donnees: dict) -> bytes:
@@ -267,6 +297,18 @@ def defaut_du_manifeste(donnees, mois: str | None = None) -> str | None:
 # ------------------------------------------------------------------ lecture d'une archive
 
 
+def _source(octets_ou_chemin):
+    """Ce que `zipfile` sait ouvrir : des octets en memoire, ou le chemin du fichier.
+
+    ⚠️ UNE ARCHIVE PESE 50 MO. La charger en memoire pour n'en lire que la table des membres et un
+    JSON de quelques Ko, c'est 50 Mo par archive et par ouverture de page : le bilan des envois en
+    lit plusieurs. Par le chemin, `zipfile` ne lit que ce qu'on lui demande.
+    """
+    if isinstance(octets_ou_chemin, (bytes, bytearray)):
+        return io.BytesIO(octets_ou_chemin)
+    return octets_ou_chemin
+
+
 def _membre(noms: list, predicat) -> str | None:
     for nom in noms:
         if predicat(nom):
@@ -284,7 +326,7 @@ def lire_manifeste(octets: bytes) -> dict | None:
     `defaut_du_manifeste` qui dit s'il est exploitable, et l'appelant qui decide alors de retomber
     sur le classeur. Un `{"version": 1}` passe donc ici sans bruit — et se fait refuser la.
     """
-    with zipfile.ZipFile(io.BytesIO(octets)) as zf:
+    with zipfile.ZipFile(_source(octets)) as zf:
         nom = _membre(zf.namelist(),
                       lambda n: n.rsplit("/", 1)[-1] == NOM_MANIFESTE)
         if not nom:
@@ -308,7 +350,7 @@ def pieces_de_l_archive(octets: bytes) -> set:
 
     Seule la liste des membres est lue — rien n'est decompresse.
     """
-    with zipfile.ZipFile(io.BytesIO(octets)) as zf:
+    with zipfile.ZipFile(_source(octets)) as zf:
         noms = zf.namelist()
 
     out = set()
@@ -320,6 +362,22 @@ def pieces_de_l_archive(octets: bytes) -> set:
         if any(d.startswith(PREFIXE_SOUS_RETARDS) for d in dossiers):
             continue
         out.add(fichier)
+    return out
+
+
+def pdf_des_factures(octets_ou_chemin) -> set:
+    """Les noms des PDF de factures du ZIP (« FAC-10-2026-02468 - Client.pdf »), sans dossier.
+
+    C'est ce qui prouve qu'une facture est partie quand le manifeste ne les nomme pas encore
+    (archives d'avant le 17/12/2026). Seule la table des membres est lue.
+    """
+    with zipfile.ZipFile(_source(octets_ou_chemin)) as zf:
+        noms = zf.namelist()
+    out = set()
+    for chemin in noms:
+        segments = chemin.split("/")
+        if len(segments) >= 2 and segments[-2] == DOSSIER_PDF_FACTURES and segments[-1]:
+            out.add(segments[-1])
     return out
 
 
@@ -345,7 +403,7 @@ def lire_classeur_charges(octets: bytes) -> list[dict] | None:
     """
     import openpyxl
 
-    with zipfile.ZipFile(io.BytesIO(octets)) as zf:
+    with zipfile.ZipFile(_source(octets)) as zf:
         nom = _membre(zf.namelist(),
                       lambda n: n.endswith(".xlsx")
                       and n.rsplit("/", 1)[-1].startswith(PREFIXE_CLASSEUR_CHARGES))

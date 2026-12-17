@@ -1,0 +1,46 @@
+{
+ "actions": [],
+ "creation": "2026-12-17 11:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 0,
+ "engine": "InnoDB",
+ "field_order": [
+  "telecharge_le",
+  "adresse_ip",
+  "navigateur"
+ ],
+ "fields": [
+  {
+   "fieldname": "telecharge_le",
+   "fieldtype": "Datetime",
+   "label": "Téléchargé le",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "adresse_ip",
+   "fieldtype": "Data",
+   "label": "Adresse IP",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "navigateur",
+   "fieldtype": "Small Text",
+   "label": "Navigateur",
+   "in_list_view": 1,
+   "read_only": 1
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-17 11:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Bank Retenue Sync",
+ "name": "BRS Envoi Telechargement",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

@@ -86,7 +86,12 @@
   "compte_ecart_cartes_produit",
   "majoration_carte_taux",
   "majoration_carte_arrondi",
-  "majoration_carte_arrondi_sens"
+  "majoration_carte_arrondi_sens",
+  "section_envoi_comptable",
+  "comptable_email",
+  "comptable_copie",
+  "column_break_envoi_comptable",
+  "envoi_lien_jours"
  ],
  "fields": [
   {
@@ -625,11 +630,40 @@
    "label": "Sens de l’arrondi de la majoration",
    "default": "Supérieur",
    "description": "Supérieur : toujours vers le haut (7,301 → 7,400). Au plus proche : 7,301 → 7,300 ; 7,350 → 7,400."
+  },
+  {
+   "fieldname": "section_envoi_comptable",
+   "fieldtype": "Section Break",
+   "label": "Envoi au comptable",
+   "collapsible": 1,
+   "description": "Le bouton « Envoyer au comptable » de la page Facturation mensuelle envoie un e-mail avec un lien personnel vers le ZIP du mois, puis marque le mois « Envoyé »."
+  },
+  {
+   "fieldname": "comptable_email",
+   "fieldtype": "Small Text",
+   "label": "E-mail du comptable",
+   "description": "Une adresse par ligne (ou séparées par des virgules). Proposée à chaque envoi, modifiable dans la fenêtre."
+  },
+  {
+   "fieldname": "comptable_copie",
+   "fieldtype": "Small Text",
+   "label": "En copie",
+   "description": "Facultatif : qui reçoit une copie de l'e-mail (vous, par exemple)."
+  },
+  {
+   "fieldname": "column_break_envoi_comptable",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "envoi_lien_jours",
+   "fieldtype": "Int",
+   "label": "Validité du lien (jours)",
+   "description": "Vide ou 0 = 30 jours. Au-delà, le lien ne marche plus ; on peut toujours renvoyer."
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-11-20 21:00:00.000000",
+ "modified": "2026-12-17 11:00:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Bank Retenue Sync Settings",

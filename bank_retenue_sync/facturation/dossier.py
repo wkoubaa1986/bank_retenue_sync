@@ -36,7 +36,7 @@ FORMAT_IMPRESSION = "Aqua World Facture"
 ENTETE = "Official"
 LANGUE = "fr"
 
-DOSSIER_PDF = "Chiffre D'affaire Facturé"
+DOSSIER_PDF = M_archive.DOSSIER_PDF_FACTURES
 DUREE_ETAT = 6 * 3600
 
 
@@ -590,7 +590,8 @@ def _constituer(mois: str, avec_pdf: bool, avec_releve: bool) -> dict:
         # d'approchee. Quelques Ko, un fichier de plus dans l'archive remise.
         archive.writestr(M_archive.chemin_manifeste(racine),
                          M_archive.serialiser(M_archive.manifeste(
-                             mois, donnees_charges, retardataires, genere_le=debut)))
+                             mois, donnees_charges, retardataires, genere_le=debut,
+                             donnees_factures=donnees_factures)))
 
         _poser_etat(mois, etape="justificatifs des charges", avancement=28)
         for chemin, octets in _justificatifs_du_mois(donnees_charges, retardataires):

@@ -66,6 +66,7 @@ class FacturationMensuelle {
     this._periode(ctx);
     this._charger(this.onglet);
     if (this.onglet !== "dossier") this._amorcer_pastille();
+    this._charger_bandeau();
   }
 
   /** La pastille de retards vit sur l'onglet Dossier : on la remplit sans forcer l'ouverture. */
@@ -142,6 +143,18 @@ class FacturationMensuelle {
 
     // --- envoi au comptable & rattrapage des retards -----------------------------
     this.$root.on("click", '[data-action="marquer-envoye"]', () => this._marquer_envoye());
+    // --- envoi au comptable PAR E-MAIL, et bandeau « tout est-il parti ? » -------
+    this.$root.on("click", '[data-action="envoyer-comptable"]', () => this._envoyer_au_comptable());
+    this.$root.on("click", '[data-action="revoquer-lien"]',
+      (e) => this._revoquer_lien($(e.currentTarget).attr("data-envoi")));
+    this.$root.on("click", '[data-action="bandeau-detail"]', () => {
+      this._bandeau_ouvert = !this._bandeau_ouvert;
+      if (this._bilan) this.$root.find('[data-role="envois-bandeau"]').html(this._rendu_bandeau(this._bilan));
+    });
+    this.$root.on("click", '[data-action="bandeau-mois"]', (e) => {
+      e.preventDefault();
+      this._aller_au_mois($(e.currentTarget).attr("data-mois"));
+    });
     this.$root.on("click", '[data-action="annuler-envoi"]', () => this._annuler_envoi());
     this.$root.on("change", 'input[data-action="rattacher"]', (e) => this._rattacher(e));
     this.$root.on("click", '[data-action="facturation-auto"]', () => frappe.set_route("facturation-auto"));
@@ -1160,15 +1173,19 @@ class FacturationMensuelle {
     this._mensuel = d;
     $b.html(this._rendu_mensuel(d));
     this._maj_pastille(d.nb_candidats);
+    this._charger_envois();
   }
 
   _rendu_mensuel(d) {
     const e = d.envoi || {};
     const envoye = e.statut === "Envoyé";
+    // Le geste principal est l’e-mail : il prouve ce qui est parti (archive, empreinte, date) et
+    // marque le mois tout seul. « Marquer comme envoyé » reste pour un envoi fait hors ERPNext.
     const bouton = d.peut_envoyer
-      ? (envoye
+      ? `<button class="principal" data-action="envoyer-comptable">📧 ${envoye
+          ? "Renvoyer au comptable" : "Envoyer au comptable"}</button>` + (envoye
         ? '<button data-action="annuler-envoi">Annuler l’envoi</button>'
-        : '<button data-action="marquer-envoye">Marquer comme envoyé</button>')
+        : '<button data-action="marquer-envoye" title="Pour un dossier déjà envoyé hors ERPNext">Marquer comme envoyé</button>')
       : '<span class="muted" style="font-size:12px;">Envoi réservé aux gestionnaires comptables.</span>';
 
     const quand = e.date_envoi_libelle
@@ -1215,6 +1232,7 @@ class FacturationMensuelle {
 
     return `<div class="fm-dossier">
         <div class="tete"><b>Envoi au comptable</b>${bouton}</div>${banniere}
+        <div data-role="envois-historique"></div>
       </div>
       <div class="fm-dossier">
         <div class="tete"><b>À rattraper</b>
@@ -1228,6 +1246,281 @@ class FacturationMensuelle {
         ${consigne}
         ${table}
       </div>`;
+  }
+
+  // ------------------------------------------------ envoi au comptable par e-mail
+
+  /** Le bandeau du haut : un verdict sur tout ce qui est parti depuis juillet 2026. */
+  async _charger_bandeau() {
+    const $b = this.$root.find('[data-role="envois-bandeau"]');
+    if (!$b.length) return;
+    let d;
+    try {
+      d = (await frappe.call({
+        method: "bank_retenue_sync.api.envoi_comptable.etat_des_envois",
+      })).message || {};
+    } catch (e) {
+      // Le bandeau est un rappel : son échec ne doit pas empêcher de travailler sur le mois.
+      $b.html("");
+      return;
+    }
+    this._bilan = d;
+    $b.html(this._rendu_bandeau(d));
+  }
+
+  _rendu_bandeau(d) {
+    const pluriel = (n, un, plusieurs) => `${n} ${n > 1 ? plusieurs : un}`;
+    const a_envoyer = (d.libelles_a_envoyer || []).length
+      ? ` · <b>À envoyer :</b> ${this._esc(d.libelles_a_envoyer.join(", "))}` : "";
+    const borne = `vérifié pièce par pièce depuis ${this._esc(d.libelle_debut || "")}, d’après le contenu des ZIP envoyés`;
+    const simulation = d.mode === "simulation"
+      ? ' <span class="fm-badge warn">site de développement : envois simulés</span>' : "";
+
+    let verdict;
+    if (d.vert) {
+      verdict = d.libelle_tout_parti && !d.nb_prevues
+        ? `✅ Tout est parti chez le comptable jusqu’à ${this._esc(d.libelle_tout_parti)}`
+        : "✅ Rien à régulariser";
+    } else {
+      const morceaux = [];
+      if (d.nb_a_regulariser) morceaux.push(pluriel(d.nb_a_regulariser, "pièce jamais partie ou changée", "pièces jamais parties ou changées"));
+      if ((d.mois_a_verifier || []).length) morceaux.push(pluriel(d.mois_a_verifier.length, "mois sans preuve d’envoi", "mois sans preuve d’envoi"));
+      verdict = `⚠️ À régulariser : ${morceaux.join(" · ")}`;
+    }
+    const prevues = (d.nb_prevues
+      ? ` · ${pluriel(d.nb_prevues, "pièce en retard prévue", "pièces en retard prévues")} avec le prochain dossier` : "")
+      + (d.nb_refaites
+        ? ` · ${pluriel(d.nb_refaites, "écriture refaite", "écritures refaites")} après l’envoi (le comptable a l’ancienne)` : "");
+
+    const detail = this._bandeau_ouvert ? this._detail_bandeau(d) : "";
+    return `<div class="fm-bandeau ${d.vert ? "vert" : "orange"}">
+      <div class="ligne"><span class="verdict">${verdict}</span>${simulation}
+        <span class="spacer"></span>
+        <button data-action="bandeau-detail">${this._bandeau_ouvert ? "Masquer le détail ▴" : "Voir le détail ▾"}</button>
+      </div>
+      <div class="sous">${borne}${a_envoyer}${prevues}</div>
+      ${detail}
+    </div>`;
+  }
+
+  _detail_bandeau(d) {
+    const STATUT = {
+      parti: '<span class="fm-badge ok">parti, complet</span>',
+      en_attente: '<span class="fm-badge ok">parti</span> <span class="fm-badge warn">retards prévus</span>',
+      a_regulariser: '<span class="fm-badge bad">parti, incomplet</span>',
+      a_envoyer: '<span class="fm-badge warn">à envoyer</span>',
+      sans_preuve: '<span class="fm-badge bad">aucune preuve d’envoi</span>',
+      archive_perdue: '<span class="fm-badge bad">marqué envoyé, archive introuvable</span>',
+    };
+    const PREUVE = { email: "par e-mail", marque: "marqué à la main", simulation: "simulation (dev)" };
+    const FAMILLE = { charge: "Charge", certificat: "Certificat de retenue", facture: "Facture de vente" };
+    const ETAT = {
+      manquante: '<span class="fm-badge bad">jamais partie</span>',
+      modifiee: '<span class="fm-badge bad">montant changé</span>',
+      disparue: '<span class="fm-badge warn">partie, puis supprimée ou annulée</span>',
+      prevue: '<span class="fm-badge ok">prévue</span>',
+      refaite: '<span class="fm-badge ok">refaite après l’envoi</span>',
+      hors_dossier: '<span class="fm-badge">sortie du dossier depuis</span>',
+    };
+    const blocs = (d.mois || []).slice().reverse().map((m) => {
+      const preuve = m.preuve ? (m.preuve.split("+").map((p) => PREUVE[p] || p).join(" + ")) : "";
+      const methode = m.methode === "empreinte"
+        ? ' <span class="muted" title="Archive d’avant le manifeste : rapprochement par date, tiers et montant">(comparaison approchée)</span>' : "";
+      let conseil = "";
+      if (m.statut === "sans_preuve") {
+        conseil = "S’il est parti hors ERPNext, ouvrez-le et cliquez « Marquer comme envoyé » ; sinon, envoyez-le.";
+      } else if (m.statut === "a_envoyer") {
+        conseil = "Constituez le dossier (onglet Dossier), puis « Envoyer au comptable ».";
+      } else if (m.statut === "archive_perdue") {
+        conseil = "Le ZIP envoyé a été supprimé : on ne peut plus dire ce qu’il contenait. Refaites le dossier et renvoyez-le.";
+      } else if (m.statut === "a_regulariser") {
+        const manquent = (m.lignes || []).filter((l) => l.etat === "manquante" || l.etat === "modifiee");
+        const fam = new Set(manquent.map((l) => l.famille));
+        const morceaux = [];
+        if (fam.has("charge")) morceaux.push("les charges jamais parties se joignent au prochain dossier (onglet Dossier du mois suivant, « À rattraper »)");
+        if (fam.has("certificat") || fam.has("facture")) morceaux.push(`les certificats et factures : refaites le dossier de ${this._esc(m.libelle)} et renvoyez-le (version complétée)`);
+        if ((m.lignes || []).some((l) => l.etat === "disparue")) morceaux.push("une pièce envoyée puis supprimée : le comptable l’a encore, prévenez-le");
+        conseil = morceaux.join(" ; ") + ".";
+      } else if (m.statut === "en_attente") {
+        conseil = "Des pièces en retard partiront avec le prochain dossier : rien d’autre à faire.";
+      }
+      const lignes = (m.lignes || []).map((l) => `<tr>
+          <td>${ETAT[l.etat] || this._esc(l.etat)}${l.etat === "prevue" && l.libelle_dossier
+            ? ` <span class="muted">avec ${this._esc(l.libelle_dossier)}</span>` : ""}${l.etat === "modifiee"
+            ? ` <span class="muted">envoyé ${this._m(l.ttc_envoye)}</span>` : ""}${l.etat === "refaite" && l.remplace
+            ? ` <span class="muted">le comptable a l’ancienne : ${this._lien(l.document_type, l.remplace)}</span>` : ""}</td>
+          <td>${FAMILLE[l.famille] || this._esc(l.famille)}</td>
+          <td style="white-space:nowrap;">${this._esc(l.date || "")}</td>
+          <td>${this._esc(l.tiers || "")}</td>
+          <td>${this._esc(l.reference || "")}</td>
+          <td class="num">${this._m(l.ttc)}</td>
+          <td>${l.document_name ? this._lien(l.document_type, l.document_name) : ""}</td>
+        </tr>`).join("");
+      return `<div>
+        <div class="mois-l"><a data-action="bandeau-mois" data-mois="${this._esc(m.mois)}">${this._esc(m.libelle)}</a>
+          ${STATUT[m.statut] || ""}
+          <span class="muted" style="font-size:12px;">${preuve ? this._esc(preuve) : ""}${m.archive_du_libelle
+            ? ` · ZIP constitué le ${this._esc(m.archive_du_libelle)}` : ""}${methode}</span></div>
+        ${conseil ? `<div class="conseil">${conseil}</div>` : ""}
+        ${lignes ? `<div class="fm-scroll"><table class="fm-tbl"><thead><tr><th>État</th><th>Type</th>
+          <th>Date</th><th>Tiers</th><th>Référence</th><th class="num">TTC</th><th>Pièce</th></tr></thead>
+          <tbody>${lignes}</tbody></table></div>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="detail">${blocs}</div>`;
+  }
+
+  /** Clic sur un mois du bandeau : on l’ouvre, onglet Dossier, là où se fait l’envoi. */
+  _aller_au_mois(mois) {
+    if (!mois) return;
+    const $sel = this.$root.find('[data-f="mois"]');
+    if (!$sel.find(`option[value="${mois}"]`).length) return;
+    this.$root.find(".fm-tab").removeClass("actif");
+    this.$root.find('.fm-tab[data-onglet="dossier"]').addClass("actif");
+    this.$root.find(".fm-panneau").removeClass("actif");
+    this.$root.find('[data-panneau="dossier"]').addClass("actif");
+    this.onglet = "dossier";
+    $sel.val(mois).trigger("change");
+  }
+
+  async _charger_envois() {
+    const $b = this.$root.find('[data-role="envois-historique"]');
+    if (!$b.length) return;
+    let d;
+    try {
+      d = (await frappe.call({
+        method: "bank_retenue_sync.api.envoi_comptable.get_envois",
+        args: { mois: this.mois },
+      })).message || {};
+    } catch (e) {
+      $b.html(this._erreur(e));
+      return;
+    }
+    if (this.mois !== d.mois) return;
+    this._envois = d;
+    $b.html(this._rendu_envois(d));
+  }
+
+  _rendu_envois(d) {
+    const envois = d.envois || [];
+    if (!envois.length) {
+      return '<div class="muted" style="font-size:12px;">Aucun envoi par e-mail pour ce mois.</div>';
+    }
+    const BADGE = {
+      "Envoyé": '<span class="fm-badge ok">✅ envoyé</span>',
+      "Simulé": '<span class="fm-badge warn">simulation (dev)</span>',
+      "Échec": '<span class="fm-badge bad">échec</span>',
+      "En cours": '<span class="fm-badge warn">en cours</span>',
+    };
+    const lignes = envois.map((e) => {
+      const lien = e.lien_revoque
+        ? '<span class="fm-badge bad">lien révoqué</span>'
+        : (e.lien_actif ? `lien valable jusqu’au ${this._esc(e.expire_le || "")}`
+          : '<span class="muted">lien expiré</span>');
+      const tele = e.nb_telechargements
+        ? `<b>téléchargé ${e.nb_telechargements} fois</b> (dernier : ${this._esc(e.dernier_telechargement || "")})`
+        : '<span class="muted">pas encore téléchargé</span>';
+      const revoquer = e.lien_actif && d.peut_envoyer
+        ? `<button data-action="revoquer-lien" data-envoi="${this._esc(e.name)}">Révoquer le lien</button>` : "";
+      return `<div class="fm-envoi">
+        <div class="tete">${BADGE[e.statut] || this._esc(e.statut)}
+          <span>${this._esc(e.envoye_le || "")} → ${this._esc((e.destinataires || []).join(", "))}${
+            (e.copie || []).length ? ` <span class="muted">(copie ${this._esc(e.copie.join(", "))})</span>` : ""}</span>
+          <span style="flex:1"></span>${revoquer}</div>
+        <div class="muted">Archive ${this._esc(e.nom_fichier || "")} · ${this._esc(e.taille || "")} ·
+          constituée le ${this._esc(e.constitue_le || "")} · empreinte ${this._esc(e.empreinte || "")}…</div>
+        <div>${lien} · ${tele}${e.envoye_par ? ` · <span class="muted">par ${this._esc(e.envoye_par)}</span>` : ""}</div>
+        ${e.statut === "Échec" && e.erreur ? `<div class="fm-note alerte" style="margin:0;">${this._esc(e.erreur)}</div>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="fm-envois"><b style="font-size:12px;">Envois par e-mail</b>${lignes}</div>`;
+  }
+
+  async _envoyer_au_comptable() {
+    let d;
+    try {
+      d = (await frappe.call({
+        method: "bank_retenue_sync.api.envoi_comptable.get_envois",
+        args: { mois: this.mois },
+      })).message || {};
+    } catch (e) {
+      frappe.msgprint({ title: __("Envoi impossible"), message: String(e), indicator: "red" });
+      return;
+    }
+    if (!d.archive) {
+      frappe.msgprint({ title: __("Pas encore de dossier"), indicator: "orange",
+        message: __("Constituez d’abord le dossier de {0} (bouton « Constituer le dossier » ci-dessous) : c’est ce ZIP que le comptable recevra.", [d.libelle]) });
+      return;
+    }
+    const r = d.reglages || {};
+    const intro = `<div style="font-size:13px;line-height:1.5;">
+      ${d.mode === "simulation" ? `<div class="fm-note alerte" style="margin-bottom:8px;"><b>Site de développement :
+        simulation.</b> Aucun e-mail ne partira ; le mois sera marqué envoyé et le lien marchera sur ce site.</div>` : ""}
+      ${d.mode === "coupe" ? `<div class="fm-note alerte" style="margin-bottom:8px;"><b>Les e-mails sont coupés sur ce site</b> :
+        l’envoi sera refusé.</div>` : ""}
+      ${d.deja_envoye ? `<div class="fm-note" style="margin-bottom:8px;">${this._esc(d.libelle)} est déjà marqué envoyé :
+        ce sera un <b>renvoi</b> (« version complétée »).</div>` : ""}
+      Le comptable recevra un e-mail avec un <b>lien personnel</b> vers le dossier de <b>${this._esc(d.libelle)}</b> :
+      ${this._esc(d.archive.nom_fichier)} · ${this._esc(d.archive.taille)} · constitué le ${this._esc(d.archive.creation)}.
+      Le mois sera marqué « Envoyé » dès que le serveur d’e-mail aura accepté le message.
+    </div>`;
+    const dlg = new frappe.ui.Dialog({
+      title: __("Envoyer au comptable — {0}", [d.libelle]),
+      fields: [
+        { fieldtype: "HTML", fieldname: "intro", options: intro },
+        { fieldtype: "Small Text", fieldname: "destinataires", label: __("E-mail du comptable"), reqd: 1,
+          default: (r.destinataires || []).join("\n"),
+          description: __("Une adresse par ligne.") },
+        { fieldtype: "Small Text", fieldname: "copie", label: __("En copie (facultatif)"),
+          default: (r.copie || []).join("\n") },
+        { fieldtype: "Check", fieldname: "memoriser", label: __("Retenir ces adresses pour les prochains envois"),
+          default: (r.destinataires || []).length ? 0 : 1 },
+        { fieldtype: "Int", fieldname: "jours", label: __("Lien valable (jours)"), default: r.jours || 30 },
+        { fieldtype: "Small Text", fieldname: "note", label: __("Mot pour le comptable (facultatif)") },
+      ],
+      primary_action_label: d.mode === "simulation" ? __("Simuler l’envoi") : __("Envoyer"),
+      primary_action: async (v) => {
+        dlg.get_primary_btn().prop("disabled", true);
+        try {
+          const res = (await frappe.call({
+            method: "bank_retenue_sync.api.envoi_comptable.envoyer_au_comptable",
+            args: { mois: this.mois, fichier: d.archive.name, destinataires: v.destinataires,
+                    copie: v.copie || "", jours: v.jours, note: v.note || "",
+                    memoriser: v.memoriser ? 1 : 0 },
+            freeze: true, freeze_message: __("Envoi en cours…"),
+          })).message || {};
+          dlg.hide();
+          const e = res.envoi || {};
+          const ok = e.statut === "Envoyé" || e.statut === "Simulé";
+          frappe.msgprint({
+            title: ok ? __("Dossier envoyé") : __("E-mail non parti"),
+            indicator: ok ? "green" : "red",
+            message: this._esc(res.message || "") + (res.lien_essai
+              ? `<br><br><a href="${this._esc(res.lien_essai)}" target="_blank" rel="noopener">Ouvrir le lien comme le comptable ↗</a>`
+              : ""),
+          });
+          this._charger_mensuel();
+          this._charger_bandeau();
+        } catch (e) {
+          dlg.get_primary_btn().prop("disabled", false);
+        }
+      },
+    });
+    dlg.show();
+  }
+
+  async _revoquer_lien(envoi) {
+    const ok = await new Promise((r) => frappe.confirm(
+      "Révoquer ce lien ? Le comptable ne pourra plus télécharger le dossier par cet e-mail. Le mois reste « Envoyé ».",
+      () => r(true), () => r(false)));
+    if (!ok) return;
+    try {
+      await frappe.call({ method: "bank_retenue_sync.api.envoi_comptable.revoquer_lien", args: { envoi } });
+      frappe.show_alert({ message: __("Lien révoqué."), indicator: "orange" });
+      this._charger_envois();
+    } catch (e) {
+      frappe.msgprint({ title: __("Révocation impossible"), message: String(e), indicator: "red" });
+    }
   }
 
   /** Écriture refaite après l’envoi : la charge est déjà partie sous l’ancienne pièce. */
@@ -1266,6 +1559,7 @@ class FacturationMensuelle {
       const r = (await frappe.call({ method: "bank_retenue_sync.api.cloture.marquer_envoye",
         args: { mois: this.mois } })).message || {};
       frappe.show_alert({ message: __("Mois marqué comme envoyé."), indicator: "green" });
+      this._charger_bandeau();
       // L’envoi est daté de la dernière archive constituée : ce qui a été saisi ou rattaché APRÈS
       // elle n’est pas chez le comptable, et repart avec le prochain dossier.
       if (r.date_archive) {
@@ -1294,6 +1588,7 @@ class FacturationMensuelle {
       const r = (await frappe.call({ method: "bank_retenue_sync.api.cloture.annuler_envoi",
         args: { mois: this.mois } })).message || {};
       frappe.show_alert({ message: __("Envoi annulé."), indicator: "orange" });
+      this._charger_bandeau();
       // Annuler l’envoi ne rappelle pas ce qui est déjà chez le comptable : si des charges de ce
       // mois sont parties avec un dossier postérieur, on le dit plutôt que de laisser croire que
       // le mois repart d’une page blanche.

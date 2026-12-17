@@ -197,6 +197,33 @@
   .fm-dossier [data-role="anterieures"] .fm-scroll { max-height: 460px; overflow-y: auto; }
   .fm-dossier [data-role="anterieures"] .fm-tbl th { position: sticky; top: 0; z-index: 1;
                                                      background: var(--fg-color, #fff); }
+
+  /* --- bandeau : tout est-il parti chez le comptable ? -------------------- */
+  .fm-bandeau { border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 14px;
+                margin-bottom: 14px; font-size: 13px; }
+  .fm-bandeau.vert { border-color: rgba(40,167,69,.45); background: rgba(40,167,69,.07); }
+  .fm-bandeau.orange { border-color: rgba(214,137,16,.5); background: rgba(214,137,16,.08); }
+  .fm-bandeau .ligne { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .fm-bandeau .verdict { font-weight: 600; font-size: 14px; }
+  .fm-bandeau .sous { font-size: 12px; color: var(--text-muted); }
+  .fm-bandeau .spacer { flex: 1; }
+  .fm-bandeau button { font-size: 12px; padding: 3px 10px; border-radius: 6px; cursor: pointer;
+                       border: 1px solid var(--border-color); background: var(--control-bg);
+                       color: var(--text-color); }
+  .fm-bandeau .detail { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+  .fm-bandeau .mois-l { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .fm-bandeau .mois-l a { font-weight: 600; cursor: pointer; }
+  .fm-bandeau .conseil { font-size: 12px; color: var(--text-muted); }
+  .fm-bandeau .fm-scroll { max-height: 320px; overflow-y: auto; background: var(--fg-color, #fff); }
+
+  /* --- envoi au comptable : bouton principal et historique ----------------- */
+  .fm-dossier button.principal { background: var(--primary, #2490ef); color: #fff;
+                                 border-color: var(--primary, #2490ef); font-weight: 600; }
+  .fm-envois { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+  .fm-envoi { border: 1px solid var(--border-color); border-radius: 6px; padding: 8px 10px;
+              display: flex; flex-direction: column; gap: 3px; }
+  .fm-envoi .tete { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .fm-envoi .muted { color: var(--text-muted); }
 </style>
 
 <div class="fm-wrap">
@@ -211,6 +238,8 @@
     <button class="btn btn-default btn-sm" data-action="facturation-auto"
             title="Générer les factures du mois précédent (paiements Zitouna, BIAT et cartes, PASSAGER)">Facturation Auto ↗</button>
   </div>
+
+  <div data-role="envois-bandeau"></div>
 
   <div class="fm-tabs" data-role="onglets">
     <button class="fm-tab actif" data-onglet="caisse">Caisse espèces</button>

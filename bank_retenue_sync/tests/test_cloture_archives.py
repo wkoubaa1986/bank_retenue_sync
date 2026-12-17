@@ -46,12 +46,19 @@ def _nu(fn):
 
 
 class FauxDb:
-    def __init__(self):
+    def __init__(self, envoyees=()):
         self.commits = 0
+        # Les archives qu'un e-mail « Envoyer au comptable » a fait partir (BRS Envoi Comptable).
+        self.envoyees = set(envoyees)
 
     def get_value(self, doctype, name, champs, as_dict=False):
         row = FICHIERS.get(name)
         return frappe._dict(row) if row else None
+
+    def exists(self, doctype, filtres=None):
+        if doctype == "BRS Envoi Comptable" and isinstance(filtres, dict):
+            return "ENV-1" if filtres.get("fichier") in self.envoyees else None
+        return None
 
     def commit(self):
         self.commits += 1
@@ -60,9 +67,9 @@ class FauxDb:
 class FauxFrappe:
     """Juste ce que `supprimer_dossier` touche : les roles, la base, la suppression."""
 
-    def __init__(self, roles):
+    def __init__(self, roles, envoyees=()):
         self.roles = set(roles)
-        self.db = FauxDb()
+        self.db = FauxDb(envoyees)
         self.supprimes = []
 
     def only_for(self, roles):
@@ -101,8 +108,8 @@ class TestVerbesHttp(unittest.TestCase):
 class TestSuppressionDUneArchive(unittest.TestCase):
     """Qui peut supprimer, et QUOI. Un refus doit laisser le disque intact."""
 
-    def _supprimer(self, roles, fichier, mois="2026-07"):
-        faux = FauxFrappe(roles)
+    def _supprimer(self, roles, fichier, mois="2026-07", envoyees=()):
+        faux = FauxFrappe(roles, envoyees)
         with mock.patch.object(cloture, "frappe", faux), \
                 mock.patch.object(cloture, "_", lambda texte: texte):
             try:
@@ -155,6 +162,14 @@ class TestSuppressionDUneArchive(unittest.TestCase):
             faux, erreur = self._supprimer(["Accounts Manager"], fichier)
             self.assertIsInstance(erreur, ValueError, "fichier %r" % (fichier,))
             self.assertEqual(faux.supprimes, [])
+
+    def test_une_archive_envoyee_par_e_mail_ne_se_supprime_pas(self):
+        # Elle est la preuve de ce que le comptable a recu, et son lien peut encore servir.
+        faux, erreur = self._supprimer(["Accounts Manager"], "F-DOSSIER", envoyees=["F-DOSSIER"])
+        self.assertIsInstance(erreur, ValueError)
+        self.assertIn("envoyée au comptable", str(erreur))
+        self.assertEqual(faux.supprimes, [])
+        self.assertEqual(faux.db.commits, 0)
 
     def test_les_roles_d_ecriture_excluent_le_simple_utilisateur_comptable(self):
         self.assertNotIn("Accounts User", cloture.ROLES_ECRITURE)

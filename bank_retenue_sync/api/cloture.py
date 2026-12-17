@@ -344,6 +344,13 @@ def supprimer_dossier(mois=None, fichier=None) -> dict:
     _guard(ecriture=True)
     mois = periode.normaliser(mois)
     doc = _archive_du_mois(mois, fichier)
+    # ⚠️ UNE ARCHIVE ENVOYEE PAR E-MAIL EST UNE PREUVE (17/12/2026). C'est son contenu qui dit ce que
+    # le comptable a recu, et son lien peut encore servir : la supprimer ferait passer le mois en
+    # « archive perdue » et casserait le lien du comptable. On refuse ; revoquer le lien suffit.
+    if frappe.db.exists("BRS Envoi Comptable", {"fichier": doc.name,
+                                                "statut": ["in", ["Envoyé", "Simulé"]]}):
+        frappe.throw(_("Cette archive a été envoyée au comptable : elle est la preuve de ce qu'il a "
+                       "reçu et ne se supprime pas."))
     nom = doc.file_name
     frappe.delete_doc("File", doc.name, ignore_permissions=True)
     frappe.db.commit()
@@ -714,33 +721,53 @@ def marquer_envoye(mois=None) -> dict:
     _guard(ecriture=True)
     mois = periode.normaliser(mois)
     _refuser_mois_en_cours(mois)
+    return enregistrer_envoi(mois)
+
+
+def enregistrer_envoi(mois: str, constitue_le=None) -> dict:
+    """Passe le mois a « Envoyé », date a la constitution de l'archive partie. Sans controle de role :
+    l'appelant l'a fait (`marquer_envoye`, ou l'envoi par e-mail de `api/envoi_comptable.py`).
+
+    `constitue_le` : la creation de l'archive REELLEMENT partie (envoi par e-mail). Absent, c'est la
+    derniere archive du mois (« Marquer envoyé » a la main), et sans archive l'instant du clic.
+
+    ⚠️ UN RENVOI PLUS RECENT AVANCE LA DATE (17/12/2026). Un mois deja envoye peut etre refait et
+    renvoye — pour y joindre des pieces arrivees apres (certificats d'aout crees le 22/10). Tout ce
+    qui a ete saisi avant la nouvelle archive y est : la date d'envoi avance donc jusqu'a elle,
+    sinon ces pieces resteraient « retardataires » et repartiraient une seconde fois avec le
+    dossier suivant. Une archive plus ANCIENNE ne recule jamais la date.
+    """
     doc = _dossier_doc(mois, creer=True)
-    reportees, constitue_le = [], None
-    if (doc.statut or "Brouillon") != "Envoyé":
-        # ⚠️ CE QUI EST PARTI, C'EST L'ARCHIVE — PAS L'INSTANT DU CLIC (27/11/2026). Le dossier d'octobre a
-        # ete constitue le 10/11 et n'etait toujours pas marque envoye le 27 : dater l'envoi du clic
-        # aurait declare « dans le dossier » dix-sept jours de pieces que le ZIP ne contient pas. La
-        # date d'envoi est donc celle de la derniere archive constituee ; sans archive, celle du clic.
+    reportees = []
+    deja = (doc.statut or "Brouillon") == "Envoyé"
+    if deja and not (constitue_le and doc.date_envoi
+                     and frappe.utils.get_datetime(constitue_le) > frappe.utils.get_datetime(doc.date_envoi)):
+        return {"mois": mois, "envoi": _etat_envoi(doc), "reportees": [], "date_archive": False}
+    # ⚠️ CE QUI EST PARTI, C'EST L'ARCHIVE — PAS L'INSTANT DU CLIC (27/11/2026). Le dossier d'octobre a
+    # ete constitue le 10/11 et n'etait toujours pas marque envoye le 27 : dater l'envoi du clic
+    # aurait declare « dans le dossier » dix-sept jours de pieces que le ZIP ne contient pas. La
+    # date d'envoi est donc celle de la derniere archive constituee ; sans archive, celle du clic.
+    if not constitue_le:
         archives = M_dossier.archives(mois)
         constitue_le = archives[0].creation if archives else None
-        if constitue_le:
-            # Meme raison : une retardataire rattachee APRES cette archive n'y est pas. La figer ici
-            # la ferait disparaitre sans qu'elle soit jamais transmise ; detachee, elle repart d'elle-meme
-            # avec le prochain dossier (`rattacher_auto`).
-            # ⚠️ `rattachee_le`, PAS `creation` : Frappe recopie sur chaque ligne enfant la date de creation
-            # du dossier. Une ligne d'avant ce champ n'a pas de date : on ne la deplace pas.
-            for r in list(doc.retardataires):
-                if r.get("rattachee_le") and frappe.utils.get_datetime(r.rattachee_le) > frappe.utils.get_datetime(constitue_le):
-                    reportees.append({"document_type": r.document_type, "document_name": r.document_name})
-                    doc.remove(r)
-        doc.statut = "Envoyé"
-        doc.date_envoi = constitue_le or frappe.utils.now_datetime()
-        doc.envoye_par = frappe.session.user
-        doc.libelle = periode.libelle(mois)
-        doc.save(ignore_permissions=True)
-        frappe.db.commit()
-        if reportees:
-            rattacher_auto(force=True)
+    if constitue_le:
+        # Meme raison : une retardataire rattachee APRES cette archive n'y est pas. La figer ici
+        # la ferait disparaitre sans qu'elle soit jamais transmise ; detachee, elle repart d'elle-meme
+        # avec le prochain dossier (`rattacher_auto`).
+        # ⚠️ `rattachee_le`, PAS `creation` : Frappe recopie sur chaque ligne enfant la date de creation
+        # du dossier. Une ligne d'avant ce champ n'a pas de date : on ne la deplace pas.
+        for r in list(doc.retardataires):
+            if r.get("rattachee_le") and frappe.utils.get_datetime(r.rattachee_le) > frappe.utils.get_datetime(constitue_le):
+                reportees.append({"document_type": r.document_type, "document_name": r.document_name})
+                doc.remove(r)
+    doc.statut = "Envoyé"
+    doc.date_envoi = constitue_le or frappe.utils.now_datetime()
+    doc.envoye_par = frappe.session.user
+    doc.libelle = periode.libelle(mois)
+    doc.save(ignore_permissions=True)
+    frappe.db.commit()
+    if reportees:
+        rattacher_auto(force=True)
     return {"mois": mois, "envoi": _etat_envoi(doc), "reportees": reportees, "date_archive": bool(constitue_le)}
 
 
