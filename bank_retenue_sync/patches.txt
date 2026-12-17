@@ -53,3 +53,5 @@ bank_retenue_sync.patches.majoration_carte_commande_04964
 bank_retenue_sync.patches.ras_regularisation_auto_rallumee
 # Certificats recus : la retenue de TVA d'un organisme public (25 % de la TVA) se lit dans le PDF, pas dans l'export du portail ; releve des PDF deja ranges (12/12/2026).
 bank_retenue_sync.patches.retenue_tva_des_certificats
+# Envois au comptable : ERPNext aligné sur la boîte aquaworld.servicing (juillet à octobre partis à la main en RAR, envoi à part du 10/09, adresse du comptable) (17/12/2026).
+bank_retenue_sync.patches.envois_comptable_alignes_sur_gmail
