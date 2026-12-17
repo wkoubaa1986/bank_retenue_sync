@@ -744,7 +744,8 @@ def enregistrer_envoi(mois: str, constitue_le=None, envoye_par=None) -> dict:
         not doc.date_envoi or frappe.utils.get_datetime(constitue_le) > frappe.utils.get_datetime(doc.date_envoi)
     )
     if deja and not plus_recente:
-        return {"mois": mois, "envoi": _etat_envoi(doc), "reportees": [], "date_archive": False}
+        return {"mois": mois, "envoi": _etat_envoi(doc), "reportees": [], "deja_parties": [],
+                "date_archive": False}
     # ⚠️ CE QUI EST PARTI, C'EST L'ARCHIVE — PAS L'INSTANT DU CLIC (27/11/2026). Le dossier d'octobre a
     # ete constitue le 10/11 et n'etait toujours pas marque envoye le 27 : dater l'envoi du clic
     # aurait declare « dans le dossier » dix-sept jours de pieces que le ZIP ne contient pas. La
@@ -769,9 +770,55 @@ def enregistrer_envoi(mois: str, constitue_le=None, envoye_par=None) -> dict:
     doc.libelle = periode.libelle(mois)
     doc.save(ignore_permissions=True)
     frappe.db.commit()
+    deja_parties = _detacher_des_brouillons(mois, constitue_le) if constitue_le else []
+    if deja_parties:
+        frappe.db.commit()
     if reportees:
         rattacher_auto(force=True)
-    return {"mois": mois, "envoi": _etat_envoi(doc), "reportees": reportees, "date_archive": bool(constitue_le)}
+    return {"mois": mois, "envoi": _etat_envoi(doc), "reportees": reportees,
+            "deja_parties": deja_parties, "date_archive": bool(constitue_le)}
+
+
+def _detacher_des_brouillons(mois: str, constitue_le) -> list:
+    """Choix A du proprietaire (17/12/2026) : ce que le ZIP de `mois` porte ne repart pas avec le
+    brouillon d'un autre mois. La preuve est le manifeste de L'ARCHIVE PARTIE (celle dont la creation
+    est `constitue_le`) ; sans manifeste exploitable, rien n'est detache. Voir
+    `retards.deja_parties_avec_le_renvoi`. -> [{document_type, document_name, dossier}]
+    """
+    from bank_retenue_sync.facturation import archive as M_archive
+
+    cible = frappe.utils.get_datetime(constitue_le)
+    archive = next((a for a in M_dossier.archives(mois, limite=0)
+                    if frappe.utils.get_datetime(a.creation) == cible), None)
+    if not archive:
+        return []
+    try:
+        manifeste = M_archive.lire_manifeste(frappe.get_doc("File", archive.name).get_full_path())
+    except Exception:
+        return []
+    if M_archive.defaut_du_manifeste(manifeste, mois):
+        return []
+    cles = [(e.get("document_type"), e.get("document_name")) for e in manifeste.get("charges") or []]
+    lignes = frappe.get_all("BRS Dossier Retardataire",
+                            filters={"mois_origine": mois, "parent": ["!=", mois]},
+                            fields=["name", "parent", "document_type", "document_name", "mois_origine"],
+                            limit_page_length=0)
+    envoyes = frappe.get_all(DOCTYPE_MENSUEL, filters={"statut": "Envoyé"}, pluck="name",
+                             limit_page_length=0)
+    a_detacher = M_retards.deja_parties_avec_le_renvoi(lignes, mois, cles, envoyes)
+    par_dossier = {}
+    for l in a_detacher:
+        par_dossier.setdefault(l["parent"], set()).add(l["name"])
+    detachees = []
+    for parent, noms in par_dossier.items():
+        d = frappe.get_doc(DOCTYPE_MENSUEL, parent)
+        for r in list(d.retardataires):
+            if r.name in noms:
+                detachees.append({"document_type": r.document_type,
+                                  "document_name": r.document_name, "dossier": parent})
+                d.remove(r)
+        d.save(ignore_permissions=True)
+    return detachees
 
 
 @frappe.whitelist()

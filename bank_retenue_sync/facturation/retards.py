@@ -235,3 +235,26 @@ def deja_remise(candidat: dict, entrees_archive: list[dict]) -> dict | None:
             return {"document_type": e.get("document_type"), "document_name": e.get("document_name"),
                     "reference": e.get("reference"), "par": "justificatif" if meme_piece and not meme_ligne else "ligne"}
     return None
+
+
+def deja_parties_avec_le_renvoi(lignes, mois: str, cles_envoyees, envoyes) -> list:
+    """Les retardataires de `mois` jointes au BROUILLON d'un autre mois, et que le ZIP renvoye porte.
+
+    Decision du proprietaire (17/12/2026, choix A) : quand un mois deja envoye est refait et renvoye,
+    ses charges saisies en retard sont DANS le nouveau ZIP (son bloc les liste toutes). Jointes en
+    plus au dossier du mois suivant, elles partiraient deux fois : on les detache de ce brouillon.
+
+    ⚠️ JAMAIS D'UN DOSSIER DEJA PARTI. Une piece jointe a un dossier envoye est chez le comptable par
+    ce dossier-la : la retirer reecrirait l'histoire d'un envoi. Seuls les brouillons sont touches.
+    ⚠️ ET SEULEMENT SUR PREUVE. `cles_envoyees` vient du manifeste du ZIP renvoye : une piece absente
+    du manifeste reste jointe, quelle que soit sa date.
+
+    `lignes` : [{name, parent, document_type, document_name, mois_origine}] ; `envoyes` : les mois
+    « Envoyé ». Fonction pure.
+    """
+    cles = {(str(dt), str(dn)) for dt, dn in (cles_envoyees or ())}
+    envoyes = set(envoyes or ())
+    return [l for l in lignes or []
+            if l.get("mois_origine") == mois and l.get("parent") and l.get("parent") != mois
+            and l.get("parent") not in envoyes
+            and (str(l.get("document_type")), str(l.get("document_name"))) in cles]
