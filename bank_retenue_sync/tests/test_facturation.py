@@ -1356,6 +1356,22 @@ class TestNumerotation(unittest.TestCase):
         self.assertEqual(n["doublons"], [5])
         self.assertEqual(n["doublons_detail"]["5"], {"dans_le_mois": 2, "ailleurs": []})
 
+    def test_numeros_ailleurs_de_la_meme_annee_seulement(self):
+        """La série repart à 1 chaque 1er janvier (17/12/2026) : le n° 12 de janvier 2027 ne double pas
+        le n° 12 de janvier 2025 ; janvier 2026 (1024 -> 1115) montrait 1024-1071 en doublons (2024)."""
+        from unittest import mock
+        from bank_retenue_sync.facturation import factures
+        appels = []
+
+        def sql(q, params, as_dict=False):
+            appels.append((q, params))
+            return []
+        with mock.patch.object(factures.frappe, "db", mock.MagicMock(sql=sql)):
+            self.assertEqual(factures._numeros_ailleurs("2027-01-01", "2027-01-31", [1, 2, 12]), {})
+        q, params = appels[0]
+        self.assertIn("YEAR(posting_date) = YEAR(%s)", q)
+        self.assertEqual(params, ("2027-01-01", "2027-01-31", "2027-01-01", 1, 12))
+
 
 class TestDejaRemise(unittest.TestCase):
     """Octobre 2026 : six candidates sur sept étaient des écritures refaites, déjà chez le comptable."""

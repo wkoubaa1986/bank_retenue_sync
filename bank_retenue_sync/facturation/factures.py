@@ -247,8 +247,12 @@ def liste(mois: str) -> dict:
 
 
 def _numeros_ailleurs(debut, fin, numeros: list) -> dict:
-    """Les numeros de la plage du mois portes par des factures validees datees d'un AUTRE mois.
-    -> {numero: [dates de ces factures]}"""
+    """Les numeros de la plage du mois portes par des factures validees datees d'un AUTRE mois de la
+    MEME ANNEE. -> {numero: [dates de ces factures]}
+
+    La serie repart a 1 chaque 1er janvier (decision du proprietaire, 17/12/2026, comme en 2023-2025) :
+    le n° 12 de janvier 2027 n'est pas un doublon du n° 12 de janvier 2025. Sans cette borne, janvier
+    2026 (1024 -> 1115) montrait deja 1024-1071 en doublons, a cause des numeros de 2024."""
     if not numeros:
         return {}
     rows = frappe.db.sql(
@@ -257,8 +261,9 @@ def _numeros_ailleurs(debut, fin, numeros: list) -> dict:
            WHERE docstatus = 1 AND is_opening = 'No'
              AND custom_numero_facture REGEXP '^[0-9]+$'
              AND posting_date NOT BETWEEN %s AND %s
+             AND YEAR(posting_date) = YEAR(%s)
              AND CAST(custom_numero_facture AS UNSIGNED) BETWEEN %s AND %s""",
-        (debut, fin, min(numeros), max(numeros)), as_dict=True)
+        (debut, fin, debut, min(numeros), max(numeros)), as_dict=True)
     out = defaultdict(list)
     for r in rows:
         out[int(r.n)].append(str(r.posting_date))
