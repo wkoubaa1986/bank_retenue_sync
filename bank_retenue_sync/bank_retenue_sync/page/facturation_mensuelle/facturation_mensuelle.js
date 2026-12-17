@@ -1101,6 +1101,7 @@ class FacturationMensuelle {
         args: { mois: this.mois, fichier },
       })).message || {};
       frappe.show_alert({ message: r.message || __("Archive supprimée."), indicator: "orange" });
+      this._charger_bandeau();
       // La comparaison affichée portait peut-être sur elle : la garder ferait lire les
       // manquantes d’un ZIP qui n’existe plus.
       if (this._archive_comparee === fichier) {
@@ -1254,16 +1255,19 @@ class FacturationMensuelle {
   async _charger_bandeau() {
     const $b = this.$root.find('[data-role="envois-bandeau"]');
     if (!$b.length) return;
+    const demande = this._demande_bandeau = (this._demande_bandeau || 0) + 1;
     let d;
     try {
       d = (await frappe.call({
         method: "bank_retenue_sync.api.envoi_comptable.etat_des_envois",
       })).message || {};
     } catch (e) {
-      // Le bandeau est un rappel : son échec ne doit pas empêcher de travailler sur le mois.
-      $b.html("");
+      if (demande !== this._demande_bandeau) return;
+      this._bilan = null;
+      $b.html('<div class="fm-bandeau orange">Vérification des envois indisponible. Rechargez la page.</div>');
       return;
     }
+    if (demande !== this._demande_bandeau) return;
     this._bilan = d;
     $b.html(this._rendu_bandeau(d));
   }
@@ -1310,13 +1314,13 @@ class FacturationMensuelle {
       a_regulariser: '<span class="fm-badge bad">parti, incomplet</span>',
       a_envoyer: '<span class="fm-badge warn">à envoyer</span>',
       sans_preuve: '<span class="fm-badge bad">aucune preuve d’envoi</span>',
-      archive_perdue: '<span class="fm-badge bad">marqué envoyé, archive introuvable</span>',
+      archive_perdue: '<span class="fm-badge bad">archive absente, modifiée ou illisible</span>',
     };
     const PREUVE = { email: "par e-mail", marque: "marqué à la main", simulation: "simulation (dev)" };
     const FAMILLE = { charge: "Charge", certificat: "Certificat de retenue", facture: "Facture de vente" };
     const ETAT = {
       manquante: '<span class="fm-badge bad">jamais partie</span>',
-      modifiee: '<span class="fm-badge bad">montant changé</span>',
+      modifiee: '<span class="fm-badge bad">pièce modifiée</span>',
       disparue: '<span class="fm-badge warn">partie, puis supprimée ou annulée</span>',
       prevue: '<span class="fm-badge ok">prévue</span>',
       refaite: '<span class="fm-badge ok">refaite après l’envoi</span>',
@@ -1332,12 +1336,12 @@ class FacturationMensuelle {
       } else if (m.statut === "a_envoyer") {
         conseil = "Constituez le dossier (onglet Dossier), puis « Envoyer au comptable ».";
       } else if (m.statut === "archive_perdue") {
-        conseil = "Le ZIP envoyé a été supprimé : on ne peut plus dire ce qu’il contenait. Refaites le dossier et renvoyez-le.";
+        conseil = "Le contenu d’au moins un ZIP envoyé ne peut plus être vérifié. Contrôlez les archives avant de renvoyer le dossier.";
       } else if (m.statut === "a_regulariser") {
         const manquent = (m.lignes || []).filter((l) => l.etat === "manquante" || l.etat === "modifiee");
         const fam = new Set(manquent.map((l) => l.famille));
         const morceaux = [];
-        if (fam.has("charge")) morceaux.push("les charges jamais parties se joignent au prochain dossier (onglet Dossier du mois suivant, « À rattraper »)");
+        if (fam.has("charge")) morceaux.push("vérifiez les charges à joindre au prochain dossier dans « À rattraper » ou rattachez-les depuis l’onglet Charges");
         if (fam.has("certificat") || fam.has("facture")) morceaux.push(`les certificats et factures : refaites le dossier de ${this._esc(m.libelle)} et renvoyez-le (version complétée)`);
         if ((m.lignes || []).some((l) => l.etat === "disparue")) morceaux.push("une pièce envoyée puis supprimée : le comptable l’a encore, prévenez-le");
         conseil = morceaux.join(" ; ") + ".";
@@ -1347,7 +1351,7 @@ class FacturationMensuelle {
       const lignes = (m.lignes || []).map((l) => `<tr>
           <td>${ETAT[l.etat] || this._esc(l.etat)}${l.etat === "prevue" && l.libelle_dossier
             ? ` <span class="muted">avec ${this._esc(l.libelle_dossier)}</span>` : ""}${l.etat === "modifiee"
-            ? ` <span class="muted">envoyé ${this._m(l.ttc_envoye)}</span>` : ""}${l.etat === "refaite" && l.remplace
+            ? ` <span class="muted">envoyé ${l.numero_envoye ? this._esc(l.numero_envoye) + " · " : ""}${this._m(l.ttc_envoye)}</span>` : ""}${l.etat === "refaite" && l.remplace
             ? ` <span class="muted">le comptable a l’ancienne : ${this._lien(l.document_type, l.remplace)}</span>` : ""}</td>
           <td>${FAMILLE[l.famille] || this._esc(l.famille)}</td>
           <td style="white-space:nowrap;">${this._esc(l.date || "")}</td>
@@ -1399,6 +1403,10 @@ class FacturationMensuelle {
     if (this.mois !== d.mois) return;
     this._envois = d;
     $b.html(this._rendu_envois(d));
+    if (this._mensuel?.mois === d.mois && (this._mensuel.envoi?.statut === "Envoyé") !== d.deja_envoye) {
+      this._charger_mensuel();
+      this._charger_bandeau();
+    }
   }
 
   _rendu_envois(d) {
@@ -1416,7 +1424,8 @@ class FacturationMensuelle {
       const lien = e.lien_revoque
         ? '<span class="fm-badge bad">lien révoqué</span>'
         : (e.lien_actif ? `lien valable jusqu’au ${this._esc(e.expire_le || "")}`
-          : '<span class="muted">lien expiré</span>');
+          : (e.statut === "En cours" || e.statut === "Échec"
+            ? '<span class="muted">envoi non confirmé</span>' : '<span class="muted">lien expiré</span>'));
       const tele = e.nb_telechargements
         ? `<b>téléchargé ${e.nb_telechargements} fois</b> (dernier : ${this._esc(e.dernier_telechargement || "")})`
         : '<span class="muted">pas encore téléchargé</span>';
@@ -1447,6 +1456,7 @@ class FacturationMensuelle {
       frappe.msgprint({ title: __("Envoi impossible"), message: String(e), indicator: "red" });
       return;
     }
+    if (this.mois !== d.mois) return;
     if (!d.archive) {
       frappe.msgprint({ title: __("Pas encore de dossier"), indicator: "orange",
         message: __("Constituez d’abord le dossier de {0} (bouton « Constituer le dossier » ci-dessous) : c’est ce ZIP que le comptable recevra.", [d.libelle]) });
@@ -1480,11 +1490,15 @@ class FacturationMensuelle {
       ],
       primary_action_label: d.mode === "simulation" ? __("Simuler l’envoi") : __("Envoyer"),
       primary_action: async (v) => {
+        if (this.mois !== d.mois) {
+          dlg.hide();
+          return;
+        }
         dlg.get_primary_btn().prop("disabled", true);
         try {
           const res = (await frappe.call({
             method: "bank_retenue_sync.api.envoi_comptable.envoyer_au_comptable",
-            args: { mois: this.mois, fichier: d.archive.name, destinataires: v.destinataires,
+            args: { mois: d.mois, fichier: d.archive.name, destinataires: v.destinataires,
                     copie: v.copie || "", jours: v.jours, note: v.note || "",
                     memoriser: v.memoriser ? 1 : 0 },
             freeze: true, freeze_message: __("Envoi en cours…"),
@@ -1493,8 +1507,8 @@ class FacturationMensuelle {
           const e = res.envoi || {};
           const ok = e.statut === "Envoyé" || e.statut === "Simulé";
           frappe.msgprint({
-            title: ok ? __("Dossier envoyé") : __("E-mail non parti"),
-            indicator: ok ? "green" : "red",
+            title: ok ? __("Dossier envoyé") : __("Envoi non confirmé"),
+            indicator: ok ? "green" : (e.statut === "En cours" ? "orange" : "red"),
             message: this._esc(res.message || "") + (res.lien_essai
               ? `<br><br><a href="${this._esc(res.lien_essai)}" target="_blank" rel="noopener">Ouvrir le lien comme le comptable ↗</a>`
               : ""),
@@ -1618,6 +1632,7 @@ class FacturationMensuelle {
                 document_name: $c.attr("data-dn"), attacher } });
       // On recharge : le compteur, la pastille et la répartition coché/candidat suivent le geste.
       this._charger_mensuel();
+      this._charger_bandeau();
     } catch (err) {
       frappe.msgprint({ title: __("Rattachement impossible"), message: String(err),
         indicator: "red" });
@@ -1896,6 +1911,7 @@ class FacturationMensuelle {
       delete this.cache[`${this.mois}|charges`];
       this._charger("charges");
       this._amorcer_pastille();
+      this._charger_bandeau();
     } catch (err) {
       frappe.msgprint({ title: __("Rattachement impossible"), message: String(err),
         indicator: "red" });

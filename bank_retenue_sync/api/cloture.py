@@ -724,7 +724,7 @@ def marquer_envoye(mois=None) -> dict:
     return enregistrer_envoi(mois)
 
 
-def enregistrer_envoi(mois: str, constitue_le=None) -> dict:
+def enregistrer_envoi(mois: str, constitue_le=None, envoye_par=None) -> dict:
     """Passe le mois a « Envoyé », date a la constitution de l'archive partie. Sans controle de role :
     l'appelant l'a fait (`marquer_envoye`, ou l'envoi par e-mail de `api/envoi_comptable.py`).
 
@@ -740,8 +740,10 @@ def enregistrer_envoi(mois: str, constitue_le=None) -> dict:
     doc = _dossier_doc(mois, creer=True)
     reportees = []
     deja = (doc.statut or "Brouillon") == "Envoyé"
-    if deja and not (constitue_le and doc.date_envoi
-                     and frappe.utils.get_datetime(constitue_le) > frappe.utils.get_datetime(doc.date_envoi)):
+    plus_recente = constitue_le and (
+        not doc.date_envoi or frappe.utils.get_datetime(constitue_le) > frappe.utils.get_datetime(doc.date_envoi)
+    )
+    if deja and not plus_recente:
         return {"mois": mois, "envoi": _etat_envoi(doc), "reportees": [], "date_archive": False}
     # ⚠️ CE QUI EST PARTI, C'EST L'ARCHIVE — PAS L'INSTANT DU CLIC (27/11/2026). Le dossier d'octobre a
     # ete constitue le 10/11 et n'etait toujours pas marque envoye le 27 : dater l'envoi du clic
@@ -762,7 +764,8 @@ def enregistrer_envoi(mois: str, constitue_le=None) -> dict:
                 doc.remove(r)
     doc.statut = "Envoyé"
     doc.date_envoi = constitue_le or frappe.utils.now_datetime()
-    doc.envoye_par = frappe.session.user
+    # Une reprise SMTP peut être constatée à l'ouverture par un autre utilisateur.
+    doc.envoye_par = envoye_par or frappe.session.user
     doc.libelle = periode.libelle(mois)
     doc.save(ignore_permissions=True)
     frappe.db.commit()

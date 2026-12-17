@@ -1,4 +1,4 @@
-"""/dossier-comptable?cle=… : la page que le lien de l'e-mail ouvre chez le comptable.
+"""/dossier-comptable#cle=… : la page que le lien de l'e-mail ouvre chez le comptable.
 
 ⚠️ ELLE NE TELECHARGE RIEN. Les antivirus de messagerie ouvrent les liens des e-mails pour les
 inspecter : si l'ouverture telechargeait, chaque inspection compterait comme « le comptable a
@@ -19,6 +19,8 @@ def get_context(context):
     context.no_breadcrumbs = 1
     context.title = "Dossier de facturation"
     context.metatags = {"robots": "noindex, nofollow"}
+    context.jeton_session = (frappe.session.data or {}).get("csrf_token") or ""
+    context.ouvrir_lien = not frappe.form_dict.get("cle")
     envoi, raison = E.envoi_par_cle(frappe.form_dict.get("cle"))
     context.raison = raison
     context.societe = E._societe()

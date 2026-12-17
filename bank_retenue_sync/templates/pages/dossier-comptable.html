@@ -2,10 +2,38 @@
 
 {% block title %}Dossier de facturation{% endblock %}
 
+{% block meta_block %}
+<meta name="referrer" content="no-referrer">
+{% if ouvrir_lien %}
+<script>
+  // Le fragment ne passe jamais dans l'URL demandée au serveur. Ce premier POST affiche
+  // seulement les informations du dossier. Seul le clic suivant demande le ZIP.
+  (() => {
+    const cle = new URLSearchParams(location.hash.slice(1)).get("cle");
+    if (!cle) return;
+    history.replaceState(null, "", location.pathname);
+    document.addEventListener("DOMContentLoaded", () => {
+      const formulaire = document.getElementById("verifier-dossier");
+      formulaire.elements.cle.value = cle;
+      formulaire.submit();
+    });
+  })();
+</script>
+{% endif %}
+{{ super() }}
+{% endblock %}
+
 {% block page_content %}
 <div style="max-width:560px;margin:48px auto;padding:32px;border:1px solid #e3e6ea;border-radius:12px;font-size:15px;line-height:1.5">
   <div style="color:#6b7280;font-size:13px;margin-bottom:6px">{{ societe | e }}</div>
-  {% if not raison %}
+  {% if ouvrir_lien %}
+    <form id="verifier-dossier" method="POST" action="/dossier-comptable">
+      <input type="hidden" name="cle">
+      <input type="hidden" name="csrf_token" value="{{ jeton_session | e }}">
+    </form>
+    <p>Ouvrez le lien complet reçu par e-mail pour consulter le dossier.</p>
+    <noscript>Activez JavaScript pour ouvrir le lien personnel.</noscript>
+  {% elif not raison %}
     <h2 style="margin:0 0 16px">Dossier de facturation — {{ libelle | e }}</h2>
     <p style="margin:0 0 4px">Factures de vente (PDF), liste des charges et justificatifs, identification bancaire, caisse.</p>
     <p style="color:#6b7280;font-size:13px;margin:0 0 24px">
@@ -14,6 +42,7 @@
     </p>
     <form method="POST" action="{{ action }}">
       <input type="hidden" name="cle" value="{{ cle | e }}">
+      <input type="hidden" name="csrf_token" value="{{ jeton_session | e }}">
       <button type="submit" style="background:#1f6feb;color:#fff;border:0;padding:12px 22px;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer">
         Télécharger le dossier
       </button>

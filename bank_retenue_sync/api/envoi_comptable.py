@@ -6,7 +6,8 @@ certain que les pieces sont envoyees ? ».
 
 ⚠️ UN LIEN, PAS UNE PIECE JOINTE. Le ZIP d'un mois pese 45 a 55 Mo (les PDF des factures) : Gmail
 refuse au-dela de 25 Mo. L'e-mail porte un lien PERSONNEL vers le ZIP fige, valable 30 jours par
-defaut, revocable. La cle du lien n'est jamais conservee — seulement son empreinte.
+defaut, revocable. Le journal conserve seulement l'empreinte de la clé. La file Frappe a besoin
+du message jusqu'à son acceptation par SMTP, puis elle en efface le corps.
 
 ⚠️ « ENVOYE » = ACCEPTE PAR LE SERVEUR D'E-MAIL. Le mois ne passe a « Envoyé » qu'une fois le
 message accepte (Email Queue « Sent »). Un refus laisse le mois tel quel et l'envoi en « Échec ».
@@ -25,8 +26,10 @@ un e-mail en file partirait le jour ou quelqu'un rallumerait les envois sur le d
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import secrets
+import zipfile
 
 import frappe
 from frappe import _
@@ -73,8 +76,8 @@ def adresses(texte) -> list:
 def _adresses_valides(texte, champ: str) -> list:
     out = adresses(texte)
     for a in out:
-        if not frappe.utils.validate_email_address(a):
-            frappe.throw(_("{0} : « {1} » n'est pas une adresse e-mail.").format(champ, a))
+        if frappe.utils.validate_email_address(a) != a:
+            frappe.throw(_("{0} : « {1} » n'est pas une adresse e-mail.").format(champ, escape_html(a)))
     return out
 
 
@@ -124,8 +127,7 @@ def _derniere_archive(mois: str, fichier=None):
     if fichier:
         doc = C._archive_du_mois(mois, fichier)
     else:
-        archives = [a for a in M_dossier.archives(mois)
-                    if M_archive.est_archive_du_mois(a.file_name, mois)]
+        archives = M_dossier.archives(mois)
         if not archives:
             frappe.throw(_("Aucun dossier constitué pour {0} : constituez-le d'abord.").format(
                 periode.libelle(mois)))
@@ -134,7 +136,11 @@ def _derniere_archive(mois: str, fichier=None):
 
 
 def _chemin(file_id: str) -> str:
-    return frappe.get_doc("File", file_id).get_full_path()
+    fichier = frappe.get_doc("File", file_id)
+    if not fichier.is_private or fichier.is_remote_file:
+        frappe.throw(_("Le dossier doit être une archive privée du site."), frappe.PermissionError)
+    fichier.validate_file_path()
+    return fichier.get_full_path()
 
 
 def _societe() -> str:
@@ -173,26 +179,67 @@ def corps_du_message(libelle_mois: str, lien: str, expire_le: str, taille: str, 
 def _actualiser(envoi) -> None:
     """Un envoi « En cours » (ou en echec provisoire) dont la file d'e-mail a avance depuis.
 
-    Frappe retente un e-mail refuse (« Not Sent », retry < 3) : un envoi note « Échec » peut donc
-    partir plus tard. On relit la file a chaque ouverture ; des qu'elle dit « Sent », le mois passe
-    a « Envoyé » comme si c'etait parti du premier coup.
+    Les reprises automatiques restent « En cours » tant que Frappe peut réessayer.
+    Une relance manuelle peut aussi faire partir un envoi noté « Échec ».
     """
     if envoi.statut not in ("En cours", "Échec") or not envoi.email_queue:
         return
-    q = frappe.db.get_value("Email Queue", envoi.email_queue, ["status", "error"], as_dict=True)
+    q = frappe.db.get_value("Email Queue", envoi.email_queue, ["status", "modified"], as_dict=True)
     if not q:
         return
     if q.status == "Sent":
-        _finaliser(envoi, "Envoyé")
+        _finaliser(envoi, "Envoyé", q.modified)
     elif q.status == "Error" and envoi.statut != "Échec":
-        envoi.db_set({"statut": "Échec", "erreur": (q.error or "")[-1000:]})
+        envoi.db_set({"statut": "Échec", "erreur": _("Échec de l'envoi. Vérifiez la file d'e-mail.")})
 
 
-def _finaliser(envoi, statut: str) -> None:
-    envoi.db_set({"statut": statut, "envoye_le": now_datetime(), "erreur": None})
+def _finaliser(envoi, statut: str, envoye_le=None) -> None:
+    envoi.db_set({"statut": statut, "envoye_le": envoye_le or now_datetime(), "erreur": None})
     # Le mois passe a « Envoyé », date a la constitution de CETTE archive — pas a l'instant de
     # l'e-mail : c'est ce qui separe une piece dans le dossier d'une retardataire.
-    C.enregistrer_envoi(envoi.mois, constitue_le=envoi.constitue_le)
+    C.enregistrer_envoi(envoi.mois, constitue_le=envoi.constitue_le, envoye_par=envoi.envoye_par)
+
+
+def _expedier(envoi, dests, cc, sujet, html):
+    """Lie la file avant le premier essai SMTP. EmailQueue.send() valide ses propres transactions
+    et propage les exceptions, y compris si un nouvel essai est déjà prévu par Frappe.
+    """
+    frappe.db.savepoint("avant_file_comptable")
+    try:
+        q = frappe.sendmail(recipients=dests, cc=cc, subject=sujet, message=html,
+                            reference_doctype=DOCTYPE, reference_name=envoi.name,
+                            add_unsubscribe_link=0, expose_recipients="header", now=False,
+                            redact_message_after_send=True)
+    except Exception as exc:
+        # log_error() sans message inclurait les variables locales, donc la clé du lien.
+        frappe.db.rollback(save_point="avant_file_comptable")
+        frappe.log_error(title="Envoi au comptable : préparation impossible", message=type(exc).__name__,
+                         reference_doctype=DOCTYPE, reference_name=envoi.name)
+        envoi.db_set({"statut": "Échec", "erreur": _("Vérifiez le compte d'e-mail sortant.")})
+        return
+
+    # Frappe écarte les adresses désabonnées. Une copie seule ne suffit pas à prouver l'envoi.
+    if not q or not set(dests + cc).issubset({r.recipient for r in q.recipients}):
+        frappe.db.rollback(save_point="avant_file_comptable")
+        envoi.db_set({"statut": "Échec", "erreur": _("Adresse écartée par Frappe. Vérifiez les "
+                                                      "destinataires et les désabonnements.")})
+        return
+    envoi.db_set({"email_queue": q.name, "message_id": (q.message_id or "")[:140]})
+    try:
+        q.send()
+    except Exception as exc:
+        frappe.log_error(title="Envoi au comptable : erreur SMTP", message=type(exc).__name__,
+                         reference_doctype=DOCTYPE, reference_name=envoi.name)
+    _actualiser(envoi)
+
+
+def _actualiser_reprises(mois=None):
+    """Le bandeau doit aussi voir les reprises, même sans ouvrir l'historique du mois."""
+    filtres = {"statut": ["in", ["En cours", "Échec"]], "email_queue": ["is", "set"]}
+    if mois:
+        filtres["mois"] = mois
+    for nom in frappe.get_all(DOCTYPE, filters=filtres, pluck="name", limit_page_length=0):
+        _actualiser(frappe.get_doc(DOCTYPE, nom, for_update=True))
 
 
 # ------------------------------------------------------------------ methodes de la page
@@ -221,16 +268,15 @@ def _vue_envoi(e) -> dict:
     }
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def get_envois(mois=None) -> dict:
     """Ce que la fenetre « Envoyer au comptable » et l'historique du mois affichent."""
     C._guard()
     mois = periode.normaliser(mois)
+    _actualiser_reprises(mois)
     envois = [frappe.get_doc(DOCTYPE, n) for n in frappe.get_all(
         DOCTYPE, filters={"mois": mois}, order_by="creation desc", pluck="name",
         limit_page_length=20)]
-    for e in envois:
-        _actualiser(e)
     archives = M_dossier.archives(mois)
     a = archives[0] if archives else None
     deja = frappe.db.get_value("BRS Dossier Mensuel", mois, "statut") == "Envoyé"
@@ -270,6 +316,9 @@ def envoyer_au_comptable(mois=None, fichier=None, destinataires=None, copie=None
                               else "\n".join(reglages["destinataires"]), _("Destinataire"))
     if not dests:
         frappe.throw(_("Indiquez l'adresse e-mail du comptable."))
+    if len(dests) > 100:
+        # QueueBuilder crée plusieurs files au-delà de 100 destinataires et ne les retourne pas.
+        frappe.throw(_("Cet envoi accepte au maximum 100 destinataires."))
     cc = _adresses_valides(copie if copie is not None else "\n".join(reglages["copie"]),
                            _("Copie"))
     jours = jours_du_lien(jours if cint(jours) else reglages["jours"])
@@ -281,22 +330,27 @@ def envoyer_au_comptable(mois=None, fichier=None, destinataires=None, copie=None
 
     archive = _derniere_archive(mois, fichier)
     chemin = _chemin(archive.name)
-    import os
-
-    taille = os.path.getsize(chemin)
-    empreinte = _sha256_fichier(chemin)
+    try:
+        _contenu({"name": archive.name, "creation": archive.creation}, mois, chemin=chemin)
+        taille = os.path.getsize(chemin)
+        empreinte = _sha256_fichier(chemin)
+    except (OSError, ValueError, zipfile.BadZipFile):
+        frappe.throw(_("Le dossier est illisible ou ne correspond pas au mois. Reconstituez-le."))
     renvoi = bool(frappe.db.exists(DOCTYPE, {"mois": mois, "statut": ["in", list(STATUTS_PARTIS)]}))
 
     cle = secrets.token_urlsafe(32)
     expire_le = add_days(now_datetime(), jours)
-    lien = get_url("/%s?cle=%s" % (ROUTE, cle))
+    # Le fragment reste dans le navigateur, hors des journaux des requêtes GET.
+    lien = get_url("/%s#cle=%s" % (ROUTE, cle), allow_header_override=mode == MODE_SIMULATION)
+    if mode == MODE_REEL and not lien.startswith("https://"):
+        frappe.throw(_("Configurez l'adresse HTTPS du site avant d'envoyer le dossier."))
     sujet, html = corps_du_message(periode.libelle(mois), lien,
                                    format_datetime(expire_le, "dd/MM/yyyy"),
                                    _taille_lisible(taille), _societe(), note or "", renvoi)
 
     envoi = frappe.get_doc({
-        "doctype": DOCTYPE, "mois": mois, "libelle": "%s — %s" % (periode.libelle(mois),
-                                                                ", ".join(dests)),
+        "doctype": DOCTYPE, "mois": mois, "libelle": ("%s — %s" % (periode.libelle(mois),
+                                                                  ", ".join(dests)))[:140],
         "statut": "En cours", "destinataires": "\n".join(dests), "copie": "\n".join(cc),
         "envoye_par": frappe.session.user, "sujet": sujet,
         "fichier": archive.name, "nom_fichier": archive.file_name, "taille": taille,
@@ -316,38 +370,16 @@ def envoyer_au_comptable(mois=None, fichier=None, destinataires=None, copie=None
                 "message": _("Simulation : aucun e-mail n'est parti. Le mois est marqué envoyé "
                              "et le lien fonctionne sur ce site.")}
 
-    erreur = None
-    try:
-        q = frappe.sendmail(recipients=dests, cc=cc, subject=sujet, message=html,
-                            reference_doctype=DOCTYPE, reference_name=envoi.name,
-                            add_unsubscribe_link=0, expose_recipients="header", now=True,
-                            retry=3)
-    except Exception as e:
-        q, erreur = None, str(e)[:1000]
-        frappe.log_error(title="Envoi au comptable : e-mail refusé", reference_doctype=DOCTYPE,
-                         reference_name=envoi.name)
-    q_name = getattr(q, "name", None) if q else None
-    if q_name:
-        valeurs = frappe.db.get_value("Email Queue", q_name, ["status", "message_id", "error"],
-                                      as_dict=True) or {}
-        envoi.db_set({"email_queue": q_name, "message_id": (valeurs.get("message_id") or "")[:140]})
-        if valeurs.get("status") == "Sent":
-            _finaliser(envoi, "Envoyé")
-        else:
-            erreur = erreur or valeurs.get("error") or _("Le serveur d'e-mail n'a pas encore "
-                                                         "accepté le message.")
-    else:
-        erreur = erreur or _("Aucun destinataire n'a été retenu par Frappe.")
-
-    if erreur:
-        envoi.db_set({"statut": "Échec", "erreur": erreur[-1000:]})
+    _expedier(envoi, dests, cc, sujet, html)
     frappe.db.commit()
     envoi = frappe.get_doc(DOCTYPE, envoi.name)
-    return {"envoi": _vue_envoi(envoi), "mode": mode,
-            "message": _("E-mail envoyé à {0}. Le mois est marqué envoyé.").format(", ".join(dests))
-            if envoi.statut == "Envoyé" else
-            _("L'e-mail n'est pas parti : {0}. Le mois n'est PAS marqué envoyé.").format(
-                (envoi.erreur or "")[-200:])}
+    if envoi.statut == "Envoyé":
+        message = _("E-mail envoyé à {0}. Le mois est marqué envoyé.").format(", ".join(dests))
+    elif envoi.statut == "En cours":
+        message = _("Envoi en attente ou partiel. Frappe peut réessayer. Vérifiez la file avant de renvoyer.")
+    else:
+        message = envoi.erreur or _("Échec de l'envoi.")
+    return {"envoi": _vue_envoi(envoi), "mode": mode, "message": message}
 
 
 @frappe.whitelist(methods=["POST"])
@@ -365,23 +397,26 @@ def revoquer_lien(envoi=None) -> dict:
 # ------------------------------------------------------------------ le lien du comptable
 
 
-def envoi_par_cle(cle) -> tuple:
+def envoi_par_cle(cle, *, for_update=False) -> tuple:
     """(envoi, None) si le lien est bon, (None ou envoi, raison) sinon. Ne dit jamais pourquoi a
     quelqu'un qui n'a pas de cle valable : « lien inconnu » couvre la cle fausse."""
-    cle = (cle or "").strip()
+    cle = cle.strip() if isinstance(cle, str) else ""
     if not cle or len(cle) > 200:
         return None, "inconnu"
     nom = frappe.db.get_value(DOCTYPE, {"cle_hash": hash_cle(cle)}, "name")
     if not nom:
         return None, "inconnu"
-    envoi = frappe.get_doc(DOCTYPE, nom)
+    envoi = frappe.get_doc(DOCTYPE, nom, for_update=for_update)
     if envoi.statut not in STATUTS_PARTIS:
-        return envoi, "inconnu"
+        # Le comptable peut ouvrir le lien après une reprise SMTP, avant l'équipe.
+        # Cette lecture invitée ne change jamais le statut comptable.
+        if not envoi.email_queue or frappe.db.get_value("Email Queue", envoi.email_queue, "status") != "Sent":
+            return envoi, "inconnu"
     if envoi.lien_revoque:
         return envoi, "revoque"
     if not envoi.expire_le or get_datetime(envoi.expire_le) <= now_datetime():
         return envoi, "expire"
-    if not frappe.db.exists("File", envoi.fichier):
+    if not envoi.fichier or not frappe.db.exists("File", envoi.fichier):
         return envoi, "archive"
     return envoi, None
 
@@ -394,30 +429,34 @@ def telecharger(cle=None):
     ⚠️ LE ZIP SERVI EST CELUI QUI EST PARTI. Son empreinte est recalculee et comparee a celle de
     l'envoi : un fichier remplace ou abime depuis est refuse plutot que servi sous le meme nom.
     """
-    envoi, raison = envoi_par_cle(cle)
+    envoi, raison = envoi_par_cle(cle, for_update=True)
     if raison:
         frappe.throw(_("Ce lien n'est plus valable. Demandez un nouvel envoi."),
                      frappe.PermissionError)
-    chemin = _chemin(envoi.fichier)
-    if _sha256_fichier(chemin) != envoi.empreinte_zip:
+    # Une seule lecture, avant le journal. Ce sont ces mêmes octets qui seront servis.
+    try:
+        with open(_chemin(envoi.fichier), "rb") as f:
+            contenu = f.read()
+    except (OSError, frappe.DoesNotExistError):
+        frappe.throw(_("Le dossier est indisponible. Demandez un nouvel envoi."), frappe.PermissionError)
+    if hashlib.sha256(contenu).hexdigest() != envoi.empreinte_zip:
         frappe.throw(_("Le dossier a changé depuis l'envoi : il n'est plus servi par ce lien. "
                        "Demandez un nouvel envoi."), frappe.PermissionError)
 
     maintenant = now_datetime()
-    envoi.append("telechargements", {
+    ligne = envoi.append("telechargements", {
         "telecharge_le": maintenant,
         "adresse_ip": (getattr(frappe.local, "request_ip", None) or "")[:60],
         "navigateur": (frappe.get_request_header("User-Agent") or "")[:300],
     })
-    envoi.nb_telechargements = cint(envoi.nb_telechargements) + 1
-    envoi.premier_telechargement = envoi.premier_telechargement or maintenant
-    envoi.dernier_telechargement = maintenant
-    envoi.flags.ignore_permissions = True
-    envoi.save(ignore_permissions=True)
+    # Ne pas réenregistrer tout l'historique ni revalider la file qui peut être purgée à J+30.
+    ligne.insert(ignore_permissions=True)
+    envoi.db_set({"nb_telechargements": cint(envoi.nb_telechargements) + 1,
+                  "premier_telechargement": envoi.premier_telechargement or maintenant,
+                  "dernier_telechargement": maintenant})
     frappe.db.commit()
 
-    with open(chemin, "rb") as f:
-        frappe.local.response.filecontent = f.read()
+    frappe.local.response.filecontent = contenu
     frappe.local.response.filename = envoi.nom_fichier
     frappe.local.response.type = "download"
 
@@ -442,9 +481,12 @@ def _pieces_du_mois(mois: str) -> list:
     return out
 
 
-def _contenu(fichier: dict, mois: str) -> dict:
-    """Ce qu'un ZIP porte vraiment. Lu par son chemin : seuls la table et le manifeste sont lus."""
-    chemin = _chemin(fichier["name"])
+def _contenu(fichier: dict, mois: str, *, chemin=None) -> dict:
+    """Vérifie l'empreinte enregistrée à l'envoi avant de se fier au contenu du ZIP."""
+    chemin = chemin or _chemin(fichier["name"])
+    empreintes = fichier.get("empreintes")
+    if empreintes and empreintes != {_sha256_fichier(chemin)}:
+        raise ValueError("Le ZIP a changé depuis l'envoi.")
     manifeste = M_archive.lire_manifeste(chemin)
     defaut = M_archive.defaut_du_manifeste(manifeste, mois)
     c = {"name": fichier["name"], "creation": str(fichier["creation"]),
@@ -453,8 +495,12 @@ def _contenu(fichier: dict, mois: str) -> dict:
         c.update(methode=M_envois.METHODE_MANIFESTE, charges=manifeste.get("charges") or [],
                  retards=manifeste.get("retards") or [], factures=manifeste.get("factures") or [])
     else:
-        c.update(methode=M_envois.METHODE_EMPREINTE, retards=[], factures=[],
-                 charges=M_archive.lire_classeur_charges(chemin) or [])
+        if manifeste is not None:
+            raise ValueError("Manifeste non exploitable pour ce mois.")
+        charges = M_archive.lire_classeur_charges(chemin)
+        if charges is None:
+            raise ValueError("Classeur de charges absent ou illisible.")
+        c.update(methode=M_envois.METHODE_EMPREINTE, retards=[], factures=[], charges=charges)
     return c
 
 
@@ -462,11 +508,11 @@ def _envois_prouves(mois_controles: list) -> tuple[dict, dict]:
     """({ mois -> envoi prouve }, { nom d'archive -> fiche File }) pour les mois controles."""
     par_mois, fichiers = {}, {}
     for mois in mois_controles:
-        archives = [a for a in M_dossier.archives(mois)
-                    if M_archive.est_archive_du_mois(a.file_name, mois)]
-        noms, preuves = [], []
+        archives = M_dossier.archives(mois, limite=0)
+        noms, preuves, empreintes = [], [], {}
         for e in frappe.get_all(DOCTYPE, filters={"mois": mois, "statut": ["in", list(STATUTS_PARTIS)]},
-                                fields=["fichier", "statut"], limit_page_length=0):
+                                fields=["fichier", "statut", "empreinte_zip"], limit_page_length=0):
+            empreintes.setdefault(e.fichier, set()).add(e.empreinte_zip)
             if e.fichier and e.fichier not in noms:
                 noms.append(e.fichier)
                 preuves.append("simulation" if e.statut == "Simulé" else "email")
@@ -477,7 +523,8 @@ def _envois_prouves(mois_controles: list) -> tuple[dict, dict]:
                                               for x in archives], dossier.date_envoi)
             if a and a["name"] not in noms:
                 noms.append(a["name"])
-            preuves.append("marque")
+            if not noms or (a and a["name"] not in empreintes):
+                preuves.append("marque")
         if not preuves:
             continue
         creations = [x.creation for x in archives if x.name in noms]
@@ -488,7 +535,8 @@ def _envois_prouves(mois_controles: list) -> tuple[dict, dict]:
                           else None}
         for a in archives:
             if a.name in noms:
-                fichiers[a.name] = {"name": a.name, "creation": a.creation, "mois": mois}
+                fichiers[a.name] = {"name": a.name, "creation": a.creation, "mois": mois,
+                                    "empreintes": empreintes.get(a.name)}
     return par_mois, fichiers
 
 
@@ -499,13 +547,13 @@ def _statuts_des_absentes(contenus: dict, pieces: dict) -> dict:
     for c in contenus.values():
         if c.get("methode") != M_envois.METHODE_MANIFESTE:
             continue
-        for e in list(c.get("charges") or []) + list(c.get("factures") or []):
+        for e in M_envois.entrees(c):
             k = M_envois.cle(e)
             if k[0] and k[1] and k not in du_jour:
                 absentes.setdefault(k[0], set()).add(k[1])
     statuts = {}
     for doctype, noms in absentes.items():
-        if not frappe.db.exists("DocType", doctype):
+        if doctype not in ("Journal Entry", "Purchase Invoice", "Payment Entry", "Sales Invoice"):
             continue
         trouves = {r.name: r.docstatus for r in frappe.get_all(
             doctype, filters={"name": ["in", sorted(noms)]}, fields=["name", "docstatus"],
@@ -515,19 +563,21 @@ def _statuts_des_absentes(contenus: dict, pieces: dict) -> dict:
     return statuts
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def etat_des_envois() -> dict:
     """Le bandeau de la page : tout est-il parti chez le comptable, depuis juillet 2026 ?"""
     C._guard()
     dernier_clos = periode.normaliser(None)
     mois_controles = M_envois.mois_a_controler(dernier_clos)
+    _actualiser_reprises()
     envois, fichiers = _envois_prouves(mois_controles)
     contenus = {}
     for nom, f in fichiers.items():
         try:
             contenus[nom] = _contenu(f, f["mois"])
         except Exception:
-            frappe.log_error(title="Bilan des envois : archive illisible", reference_doctype="File",
+            frappe.log_error(title="Bilan des envois : archive illisible", message=frappe.get_traceback(),
+                             reference_doctype="File",
                              reference_name=nom)
     pieces = {m: _pieces_du_mois(m) for m in mois_controles}
     rattachements = {(r.document_type, r.document_name): r.parent for r in frappe.get_all(

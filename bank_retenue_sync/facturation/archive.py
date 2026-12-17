@@ -253,7 +253,9 @@ def est_archive_du_mois(nom_fichier, mois) -> bool:
     """
     if not mois or not nom_fichier:
         return False
-    return str(nom_fichier).startswith("%s%s " % (PREFIXE_DOSSIER, mois))
+    # Frappe ajoute parfois six caractères au nom en cas de collision dans la même minute.
+    prefixe = re.escape("%s%s " % (PREFIXE_DOSSIER, mois))
+    return bool(re.fullmatch(prefixe + r"\(\d{8}-\d{4}\)(?:[A-Za-z0-9]{6})?\.zip", str(nom_fichier)))
 
 
 def defaut_du_manifeste(donnees, mois: str | None = None) -> str | None:
@@ -284,10 +286,11 @@ def defaut_du_manifeste(donnees, mois: str | None = None) -> str | None:
         return DEFAUT_MOIS
 
     charges = donnees.get("charges")
-    if not isinstance(charges, list) or not isinstance(donnees.get("retards", []), list):
+    retards, factures = donnees.get("retards", []), donnees.get("factures", [])
+    if not all(isinstance(lignes, list) for lignes in (charges, retards, factures)):
         return DEFAUT_CHARGES
 
-    for e in charges:
+    for e in charges + retards + factures:
         if not isinstance(e, dict) or not _texte(e.get("document_type")) \
                 or not _texte(e.get("document_name")):
             return DEFAUT_PIECES
@@ -376,7 +379,8 @@ def pdf_des_factures(octets_ou_chemin) -> set:
     out = set()
     for chemin in noms:
         segments = chemin.split("/")
-        if len(segments) >= 2 and segments[-2] == DOSSIER_PDF_FACTURES and segments[-1]:
+        if (len(segments) >= 2 and segments[-2] == DOSSIER_PDF_FACTURES
+                and segments[-1].lower().endswith(".pdf")):
             out.add(segments[-1])
     return out
 

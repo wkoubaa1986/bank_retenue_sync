@@ -726,7 +726,8 @@ def _lignes_retenue(noms: list, fichiers: dict) -> list:
 
     out = []
     for nom, p in entetes.items():
-        factures = refs.get(nom, [])
+        # Plusieurs imputations sur la même facture ne multiplient ni son TTC ni son certificat.
+        factures = list(dict.fromkeys(refs.get(nom, [])))
         pieces = list(fichiers.get(("Payment Entry", nom), []))
         for facture in factures:
             pieces += fichiers_factures.get(("Sales Invoice", facture), [])

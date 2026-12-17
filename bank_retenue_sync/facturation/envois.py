@@ -33,6 +33,7 @@ from __future__ import annotations
 from collections import Counter
 
 from bank_retenue_sync.facturation import archive as M_archive
+from bank_retenue_sync.facturation import retards as M_retards
 
 # Le premier mois dont une archive existe (20/08/2026, juillet). Avant, aucun ZIP ne permet de
 # repondre : l'ecran le dit (« vérifié depuis juillet 2026 ») plutot que d'afficher un vert qui
@@ -93,8 +94,9 @@ def _montant(valeur) -> float:
 
 
 def _horodatage(valeur) -> str:
-    """« 2026-11-10 17:11:23 » quelle que soit la forme : chaine, datetime. Comparable en texte."""
-    return str(valeur or "")[:19]
+    """Conserve les microsecondes de File.creation pour départager deux ZIP de la même seconde."""
+    date, _, fraction = str(valeur or "").replace("T", " ").partition(".")
+    return date + "." + fraction.ljust(6, "0") if date else ""
 
 
 def empreinte(piece: dict) -> tuple:
@@ -129,7 +131,7 @@ def archive_du_marquage(archives: list, date_envoi) -> dict | None:
     limite = _horodatage(date_envoi)
     if not limite:
         return None
-    candidates = [a for a in archives or [] if _horodatage(a.get("creation")) <= limite]
+    candidates = [a for a in archives or [] if a.get("creation") and _horodatage(a["creation"]) <= limite]
     if not candidates:
         return None
     return max(candidates, key=lambda a: _horodatage(a.get("creation")))
@@ -137,7 +139,8 @@ def archive_du_marquage(archives: list, date_envoi) -> dict | None:
 
 def facture_dans_les_pdf(prefixe: str, pdfs) -> bool:
     """« FAC-10-2026-02468 - » est-il le debut d'un des PDF du ZIP ? Le client suit le tiret."""
-    return bool(prefixe) and any(str(n).startswith(prefixe) for n in pdfs or ())
+    return bool(prefixe) and any(str(n).startswith(prefixe) and str(n).lower().endswith(".pdf")
+                                 for n in pdfs or ())
 
 
 # ------------------------------------------------------------------ le bilan
@@ -158,11 +161,19 @@ def _partis(envois: dict, contenus: dict) -> dict:
             if c and c.get("methode") == METHODE_MANIFESTE:
                 ordre.append((_horodatage(c.get("creation")), mois, nom, c))
     for _creation, mois, nom, c in sorted(ordre, key=lambda x: x[0]):
-        for e in list(c.get("charges") or []) + list(c.get("retards") or []):
-            partis[cle(e)] = {"mois_dossier": mois, "archive": nom, "ttc": _montant(e.get("ttc"))}
-        for f in c.get("factures") or []:
-            partis[cle(f)] = {"mois_dossier": mois, "archive": nom, "ttc": _montant(f.get("ttc"))}
+        for e in entrees(c):
+            # Le manifeste est écrit avant le rendu des PDF (optionnel et faillible).
+            if e.get("document_type") == "Sales Invoice" and not facture_dans_les_pdf(
+                    (e.get("nom") or "") + " - ", c.get("pdfs")):
+                continue
+            partis[cle(e)] = {"mois_dossier": mois, "archive": nom, "ttc": _montant(e.get("ttc")),
+                              "nom": e.get("nom"), "entree": e}
     return partis
+
+
+def entrees(contenu: dict):
+    for groupe in ("charges", "retards", "factures"):
+        yield from contenu.get(groupe) or ()
 
 
 def _ligne(piece: dict, etat: str, **extra) -> dict:
@@ -180,13 +191,14 @@ def _ligne(piece: dict, etat: str, **extra) -> dict:
     return out
 
 
-def _apparier_les_refaites(lignes: list) -> list:
+def _apparier_les_refaites(lignes: list, actuelles: dict, partis: dict) -> list:
     """Une ecriture annulee (ou supprimee) puis refaite apres l'envoi : UNE ligne, pas deux.
 
     Constate le 17/12/2026 : les leasings d'aout et septembre annules et recrees le 30/10 sur un
     autre compte, les factures Aramex supprimees puis ressaisies. La nouvelle piece n'est dans
     aucun ZIP, l'ancienne n'existe plus ; mais le comptable a recu l'ancienne — meme type, meme
-    date, meme montant. Les compter comme « jamais partie » + « disparue » enverrait rattraper
+    date, meme montant et même référence ou justificatif, comme dans le vivier des retards.
+    Les compter comme « jamais partie » + « disparue » enverrait rattraper
     une charge qu'il a deja. On les apparie, une a une, et la ligne le dit : « refaite, partie
     sous X ». Ce n'est pas rien pour autant — la contrepartie a pu changer : l'ecran la montre.
     """
@@ -194,11 +206,16 @@ def _apparier_les_refaites(lignes: list) -> list:
     prises = set()
     out = []
     for l in lignes:
-        if l["etat"] != PIECE_MANQUANTE:
+        if l["etat"] != PIECE_MANQUANTE or l["famille"] != FAMILLE_CHARGE:
             continue
         for i, d in enumerate(disparues):
             if i in prises or d["document_type"] != l["document_type"] or d["date"] != l["date"] \
                     or abs(d["ttc"] - l["ttc"]) > TOLERANCE_MONTANT:
+                continue
+            # Un nom de scan générique peut être commun à deux fournisseurs distincts.
+            if l["document_type"] == "Purchase Invoice" and d["tiers"] != l["tiers"]:
+                continue
+            if not M_retards.deja_remise(actuelles[cle(l)], [partis[cle(d)]["entree"]]):
                 continue
             prises.add(i)
             l["etat"] = PIECE_REFAITE
@@ -249,7 +266,7 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
             continue
 
         archives = [contenus[n] for n in base["archives"] if n in (contenus or {})]
-        if not archives:
+        if not archives or len(archives) != len(base["archives"]):
             resultat_mois.append(dict(base, statut=MOIS_ARCHIVE_PERDUE))
             continue
 
@@ -261,7 +278,9 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
                         for e in c.get("charges") or [])
         pdfs = set()
         for c in archives:
-            pdfs |= set(c.get("pdfs") or ())
+            # Seuls les anciens ZIP ne donnent pas l'identifiant ERPNext de la facture.
+            if not c.get("factures"):
+                pdfs |= set(c.get("pdfs") or ())
 
         lignes = []
         for p in du_jour:
@@ -269,11 +288,12 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
             famille = p.get("famille") or FAMILLE_CHARGE
             parti = partis.get(k)
             if parti:
-                if famille != FAMILLE_FACTURE or parti.get("ttc"):
-                    ecart = round(_montant(p.get("ttc")) - parti["ttc"], PRECISION)
-                    if abs(ecart) > TOLERANCE_MONTANT:
-                        lignes.append(_ligne(p, PIECE_MODIFIEE, ttc_envoye=parti["ttc"],
-                                             ecart=ecart, mois_dossier=parti["mois_dossier"]))
+                ecart = round(_montant(p.get("ttc")) - parti["ttc"], PRECISION)
+                numero_change = famille == FAMILLE_FACTURE and parti["nom"] != p.get("reference")
+                if abs(ecart) > TOLERANCE_MONTANT or numero_change:
+                    lignes.append(_ligne(p, PIECE_MODIFIEE, ttc_envoye=parti["ttc"],
+                                         numero_envoye=parti["nom"] if numero_change else None,
+                                         ecart=ecart, mois_dossier=parti["mois_dossier"]))
                 continue
             if famille == FAMILLE_FACTURE:
                 if facture_dans_les_pdf(p.get("prefixe_pdf"), pdfs):
@@ -291,21 +311,18 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
         # piece annulee ou supprimee apres l'envoi. Le comptable l'a, la comptabilite ne l'a
         # plus. Une piece seulement redatee dans un autre mois n'est pas disparue : elle est
         # dans `cles_du_jour`, et son nouveau mois la juge.
-        vues = set()
-        for c in archives:
-            if c.get("methode") != METHODE_MANIFESTE:
+        # Une pièce rattrapée puis renvoyée n'est comptée qu'une fois, à sa dernière remise.
+        for k, parti in partis.items():
+            if parti["mois_dossier"] != mois or k in cles_du_jour:
                 continue
-            for e in list(c.get("charges") or []) + list(c.get("factures") or []):
-                k = cle(e)
-                if k in vues or k in cles_du_jour:
-                    continue
-                vues.add(k)
-                etat = PIECE_HORS_DOSSIER if statuts.get(k) == 1 else PIECE_DISPARUE
-                lignes.append(_ligne(dict(e, famille=e.get("famille") or (
-                    FAMILLE_FACTURE if e.get("document_type") == "Sales Invoice"
-                    else famille_du_bloc(e.get("bloc")))), etat))
+            e = parti["entree"]
+            etat = PIECE_HORS_DOSSIER if statuts.get(k) == 1 else PIECE_DISPARUE
+            lignes.append(_ligne(dict(e, famille=e.get("famille") or (
+                FAMILLE_FACTURE if e.get("document_type") == "Sales Invoice"
+                else famille_du_bloc(e.get("bloc")))), etat))
 
-        lignes = sorted(_apparier_les_refaites(lignes), key=lambda l: ORDRE_DES_ETATS.get(l["etat"], 9))
+        lignes = _apparier_les_refaites(lignes, {cle(p): p for p in du_jour}, partis)
+        lignes.sort(key=lambda l: ORDRE_DES_ETATS.get(l["etat"], 9))
 
         a_regulariser = [l for l in lignes if l["etat"] in (PIECE_MANQUANTE, PIECE_MODIFIEE,
                                                              PIECE_DISPARUE)]

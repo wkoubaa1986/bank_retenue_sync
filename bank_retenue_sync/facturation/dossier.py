@@ -59,12 +59,14 @@ def lire_etat(mois: str) -> dict:
     return frappe.cache().get_value(_cle_etat(mois), expires=True) or {}
 
 
-def archives(mois: str) -> list:
+def archives(mois: str, limite: int = 20) -> list:
     """Les archives deja constituees pour ce mois, la plus recente d'abord."""
-    return frappe.get_all("File",
-                          filters={"file_name": ["like", "Dossier facturation %s%%" % mois]},
-                          fields=["name", "file_name", "file_url", "creation", "file_size"],
-                          order_by="creation desc", limit_page_length=20)
+    fichiers = frappe.get_all("File",
+                              filters={"file_name": ["like", "Dossier facturation %s %%" % mois],
+                                       "is_private": 1},
+                              fields=["name", "file_name", "file_url", "creation", "file_size"],
+                              order_by="creation desc", limit_page_length=limite)
+    return [a for a in fichiers if M_archive.est_archive_du_mois(a.file_name, mois)]
 
 
 # ------------------------------------------------------------------ classeurs

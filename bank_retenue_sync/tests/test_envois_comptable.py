@@ -11,10 +11,13 @@ copie de la prod, ou un faux positif qu'il ne faut pas fabriquer :
   · et a l'inverse : une piece partie avec les retards d'un autre mois est PARTIE.
 """
 import io
+import inspect
 import os
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime
+from unittest import mock
 
 import frappe
 
@@ -33,9 +36,9 @@ def _p(nom, mois="2026-08", famille=V.FAMILLE_CHARGE, ttc=100.0, dt=None, tiers=
     return p
 
 
-def _e(nom, ttc=100.0, dt="Purchase Invoice", bloc="achats", date="2026-08-10",
+def _e(document, ttc=100.0, dt="Purchase Invoice", bloc="achats", date="2026-08-10",
        tiers="Sté ALPHA", **extra):
-    e = {"document_type": dt, "document_name": nom, "bloc": bloc, "date": date, "tiers": tiers,
+    e = {"document_type": dt, "document_name": document, "bloc": bloc, "date": date, "tiers": tiers,
          "ttc": ttc}
     e.update(extra)
     return e
@@ -139,11 +142,12 @@ class TestBilan(unittest.TestCase):
         b = V.bilan(["2026-08", "2026-09"],
                     {"2026-08": [_p("PE-1", famille=V.FAMILLE_CERTIFICAT, ttc=16.62),
                                  _p("SI-1", famille=V.FAMILLE_FACTURE, ttc=150.0,
-                                    prefixe_pdf="FAC-08-2026-00001 - ")]},
+                                    reference="FAC-08-2026-00001", prefixe_pdf="FAC-08-2026-00001 - ")]},
                     {"2026-08": _envoi("Z8")},
                     {"Z8": _contenu("2026-09-08",
                                     [_e("PE-1", 11641.7, "Payment Entry", "retenues")],
-                                    factures=[_e("SI-1", 140.0, "Sales Invoice")])})
+                                    factures=[_e("SI-1", 140.0, "Sales Invoice", nom="FAC-08-2026-00001")],
+                                    pdfs=["FAC-08-2026-00001 - Client.pdf"])})
         lignes = {l["document_name"]: l for l in b["mois"][0]["lignes"]}
         self.assertEqual(lignes["PE-1"]["etat"], V.PIECE_MODIFIEE)
         self.assertEqual(lignes["PE-1"]["ttc_envoye"], 11641.7)
@@ -196,11 +200,11 @@ class TestBilan(unittest.TestCase):
         # Leasing d'aout annule et recree le 30/10 sur un autre compte : le comptable a l'ancien.
         b = V.bilan(["2026-08", "2026-09"],
                     {"2026-08": [_p("JE-963", dt="Journal Entry", ttc=960.344, jour="19",
-                                    tiers="Zitouna")]},
+                                    tiers="Zitouna", reference="Contrat A")]},
                     {"2026-08": _envoi("Z8")},
                     {"Z8": _contenu("2026-09-08", [_e("JE-614", 960.344, "Journal Entry",
                                                       "depenses", "2026-08-19",
-                                                      "Amortissement Cumulé")])},
+                                                      "Amortissement Cumulé", reference="Contrat A")])},
                     statuts={("Journal Entry", "JE-614"): 2})
         m = b["mois"][0]
         self.assertEqual([(l["document_name"], l["etat"], l.get("remplace")) for l in m["lignes"]],
@@ -212,15 +216,63 @@ class TestBilan(unittest.TestCase):
 
     def test_l_appariement_est_un_a_un_et_exige_le_meme_type(self):
         b = V.bilan(["2026-08", "2026-09"],
-                    {"2026-08": [_p("JE-A", dt="Journal Entry", ttc=50.0),
-                                 _p("JE-B", dt="Journal Entry", ttc=50.0),
-                                 _p("PI-C", ttc=70.0)]},
+                    {"2026-08": [_p("JE-A", dt="Journal Entry", ttc=50.0, reference="A"),
+                                 _p("JE-B", dt="Journal Entry", ttc=50.0, reference="A"),
+                                 _p("PI-C", ttc=70.0, reference="C")]},
                     {"2026-08": _envoi("Z8")},
-                    {"Z8": _contenu("2026-09-08", [_e("JE-OLD", 50.0, "Journal Entry"),
-                                                   _e("JE-OLD2", 70.0, "Journal Entry")])})
+                    {"Z8": _contenu("2026-09-08", [_e("JE-OLD", 50.0, "Journal Entry", reference="A"),
+                                                   _e("JE-OLD2", 70.0, "Journal Entry", reference="C")])})
         etats = sorted((l["document_name"], l["etat"]) for l in b["mois"][0]["lignes"])
         self.assertEqual(etats, [("JE-A", V.PIECE_REFAITE), ("JE-B", V.PIECE_MANQUANTE),
                                  ("JE-OLD2", V.PIECE_DISPARUE), ("PI-C", V.PIECE_MANQUANTE)])
+
+    def test_deux_charges_de_meme_montant_le_meme_jour_ne_sont_pas_forcement_la_meme(self):
+        b = V.bilan(["2026-08"], {"2026-08": [_p("A", reference="F-2")]},
+                    {"2026-08": _envoi("Z")}, {"Z": _contenu("2026-09-08", [_e("B", reference="F-1")])})
+        self.assertEqual((b["nb_refaites"], b["nb_manquantes"], b["nb_disparues"]), (0, 1, 1))
+        self.assertFalse(b["vert"])
+
+    def test_deux_fournisseurs_avec_un_scan_du_meme_nom(self):
+        b = V.bilan(["2026-08"], {"2026-08": [_p("A", tiers="A", pieces=["scan.pdf"])]},
+                    {"2026-08": _envoi("Z")}, {"Z": _contenu("2026-09-08", [
+                        _e("B", tiers="B", pieces=["scan.pdf"])])})
+        self.assertEqual(b["nb_refaites"], 0)
+        self.assertFalse(b["vert"])
+
+    def test_refaite_avec_justificatif_commun_et_reference_enrichie(self):
+        b = V.bilan(["2026-08"], {"2026-08": [_p("A", pieces=["piece-10.pdf"])]},
+                    {"2026-08": _envoi("Z")}, {"Z": _contenu("2026-09-08", [
+                        _e("B", reference="A 123", pieces=["piece-10.pdf"])])})
+        self.assertEqual(b["nb_refaites"], 1)
+
+    def test_une_facture_au_manifeste_sans_pdf_manque(self):
+        for pdfs in ([], ["FAC-1 - Client.txt"], ["FAC-10 - Client.pdf"]):
+            b = V.bilan(["2026-08"], {"2026-08": [_p("S", famille=V.FAMILLE_FACTURE,
+                                                    reference="FAC-1", prefixe_pdf="FAC-1 - ")]},
+                        {"2026-08": _envoi("Z")}, {"Z": _contenu("2026-09-08", pdfs=pdfs,
+                            factures=[_e("S", dt="Sales Invoice", nom="FAC-1")])})
+            self.assertEqual(b["nb_manquantes"], 1)
+            self.assertFalse(b["vert"])
+
+    def test_facture_a_zero_ou_renumerotee(self):
+        for ttc, numero in ((0, "FAC-2"), (120, "FAC-1")):
+            p = _p("S", famille=V.FAMILLE_FACTURE, ttc=ttc, reference=numero)
+            c = _contenu("2026-09-08", pdfs=["FAC-1 - Client.pdf"],
+                         factures=[_e("S", 0, "Sales Invoice", nom="FAC-1")])
+            b = V.bilan(["2026-08"], {"2026-08": [p]}, {"2026-08": _envoi("Z")}, {"Z": c})
+            self.assertEqual(b["nb_modifiees"], 1)
+
+    def test_un_retard_supprime_reste_surveille_une_seule_fois(self):
+        e = _e("PI-1")
+        for charges in ([], [e]):
+            b = V.bilan(["2026-08", "2026-09"], {}, {"2026-08": _envoi("A"), "2026-09": _envoi("B")},
+                        {"A": _contenu("2026-09-01", charges), "B": _contenu("2026-10-01", retards=[e])})
+            self.assertEqual(b["nb_disparues"], 1)
+            self.assertEqual(b["mois"][1]["lignes"][0]["document_name"], "PI-1")
+
+    def test_une_archive_perdue_parmi_deux_ne_donne_pas_le_vert(self):
+        b = V.bilan(["2026-08"], {}, {"2026-08": _envoi("A", "B")}, {"A": _contenu("2026-09-08")})
+        self.assertEqual(b["mois_a_verifier"], ["2026-08"])
 
     def test_une_piece_toujours_validee_mais_sortie_du_dossier_n_a_pas_disparu(self):
         b = V.bilan(["2026-08", "2026-09"], {"2026-08": []}, {"2026-08": _envoi("Z8")},
@@ -279,6 +331,11 @@ class TestReglesSimples(unittest.TestCase):
         self.assertEqual(V.famille_du_bloc("retenues"), V.FAMILLE_CERTIFICAT)
         self.assertEqual(V.famille_du_bloc("achats"), V.FAMILLE_CHARGE)
         self.assertEqual(V.famille_du_bloc("depenses"), V.FAMILLE_CHARGE)
+
+    def test_le_marquage_ne_prend_pas_un_zip_plus_tard_dans_la_meme_seconde(self):
+        archives = [{"name": "B", "creation": "2026-09-08 21:05:38.2"},
+                    {"name": "A", "creation": "2026-09-08 21:05:38.1"}]
+        self.assertEqual(V.archive_du_marquage(archives, "2026-09-08 21:05:38.100000")["name"], "A")
 
 
 def _zip(membres):
@@ -383,6 +440,229 @@ class TestEnvoiParEmail(unittest.TestCase):
         self.assertIn(E.telecharger, frappe.guest_methods)
         for fn in (E.envoyer_au_comptable, E.revoquer_lien, E.get_envois, E.etat_des_envois):
             self.assertNotIn(fn, frappe.guest_methods)
+
+    def test_le_chemin_doit_rester_un_fichier_prive_local(self):
+        with mock.patch.object(E, "frappe") as f:
+            f.throw.side_effect = PermissionError
+            doc = f.get_doc.return_value
+            for prive, distant in ((0, False), (1, True)):
+                doc.is_private, doc.is_remote_file = prive, distant
+                with self.assertRaises(PermissionError):
+                    E._chemin("F")
+            doc.get_full_path.assert_not_called()
+            doc.is_private, doc.is_remote_file = 1, False
+            E._chemin("F")
+            doc.validate_file_path.assert_called_once()
+
+    def test_aucun_envoi_en_mode_coupe_ou_avec_plus_de_cent_destinataires(self):
+        with mock.patch.object(E, "frappe") as f, mock.patch.object(E.C, "_guard") as guard, \
+                mock.patch.object(E, "_reglages", return_value={}), mock.patch.object(E, "mode_envoi") as mode:
+            f.throw.side_effect = ValueError
+            for valeur in (E.MODE_COUPE, E.MODE_REEL):
+                mode.return_value = valeur
+                adresses = ",".join("a%d@x.tn" % i for i in range(101))
+                f.utils.validate_email_address.side_effect = lambda a: a
+                with self.assertRaises(ValueError):
+                    inspect.unwrap(E.envoyer_au_comptable)("2026-08", destinataires=adresses)
+                guard.assert_called_with(ecriture=True)
+            f.sendmail.assert_not_called()
+            f.get_doc.assert_not_called()
+
+
+class TestFileSMTP(unittest.TestCase):
+    """Aucun appel à Frappe.sendmail ni au réseau, même sur un site configuré."""
+
+    def setUp(self):
+        self.f = self.enterContext(mock.patch.object(E, "frappe"))
+        self.marquer = self.enterContext(mock.patch.object(E.C, "enregistrer_envoi"))
+        self.envoi = frappe._dict(name="ENV", mois="2026-08", statut="En cours", envoye_par="auteur",
+                                  constitue_le=datetime(2026, 9, 8))
+        self.envoi.db_set = self.envoi.update
+        self.file = frappe._dict(name="Q", message_id="id", recipients=[frappe._dict(recipient="a@x.tn")],
+                                 send=mock.Mock())
+        self.f.sendmail.return_value = self.file
+        self.f.db.get_value.return_value = frappe._dict(status="Sent", modified=datetime(2026, 10, 2))
+
+    def _expedier(self):
+        E._expedier(self.envoi, ["a@x.tn"], [], "Sujet", "Contenu")
+
+    def test_file_liee_avant_smtp_et_corps_masque_apres_acceptation(self):
+        au_depart = []
+        self.file.send.side_effect = lambda: au_depart.append(self.envoi.email_queue)
+        self._expedier()
+        self.assertEqual(au_depart, ["Q"])
+        self.file.send.assert_called_once()
+        self.assertIs(self.f.sendmail.call_args.kwargs["now"], False)
+        self.assertIs(self.f.sendmail.call_args.kwargs["redact_message_after_send"], True)
+        self.assertEqual(self.envoi.statut, "Envoyé")
+        self.assertEqual(self.envoi.message_id, "id")
+        self.marquer.assert_called_once_with("2026-08", constitue_le=self.envoi.constitue_le,
+                                             envoye_par="auteur")
+
+    def test_refus_puis_reprise_garde_l_auteur_et_l_heure_de_la_file(self):
+        self.file.send.side_effect = RuntimeError("détail privé")
+        self.f.db.get_value.return_value.status = "Not Sent"
+        self._expedier()
+        self.marquer.assert_not_called()
+        self.assertEqual(self.envoi.statut, "En cours")
+        self.assertNotIn("détail privé", str(self.f.log_error.call_args))
+        self.assertEqual(self.envoi.email_queue, "Q")
+        self.f.db.get_value.return_value.status = "Sent"
+        self.f.get_all.return_value = ["ENV"]
+        self.f.get_doc.return_value = self.envoi
+        E._actualiser_reprises()
+        E._actualiser_reprises()
+        self.assertEqual(self.envoi.envoye_le, datetime(2026, 10, 2))
+        self.marquer.assert_called_once_with("2026-08", constitue_le=self.envoi.constitue_le,
+                                             envoye_par="auteur")
+
+    def test_refus_definitif_ou_partiel_ne_marque_pas_le_mois(self):
+        self.file.send.side_effect = RuntimeError()
+        for statut, attendu in (("Partially Sent", "En cours"), ("Error", "Échec")):
+            self.f.db.get_value.return_value.status = statut
+            self._expedier()
+            self.assertEqual(self.envoi.statut, attendu)
+            self.marquer.assert_not_called()
+
+    def test_aucun_compte_ou_destinataire_ecarte_ne_laisse_pas_de_file(self):
+        for retour in ([], self.file):
+            self.file.recipients = [frappe._dict(recipient="copie@x.tn")]
+            self.f.sendmail.return_value = retour
+            self._expedier()
+            self.assertEqual(self.envoi.statut, "Échec")
+        self.f.sendmail.side_effect = frappe.OutgoingEmailError()
+        self._expedier()
+        self.assertEqual(self.envoi.statut, "Échec")
+        self.file.send.assert_not_called()
+        self.assertEqual(self.f.db.rollback.call_count, 3)
+        self.marquer.assert_not_called()
+
+
+class TestLienEtPreuve(unittest.TestCase):
+    def setUp(self):
+        self.f = self.enterContext(mock.patch.object(E, "frappe"))
+        self.f.PermissionError = PermissionError
+        self.f.DoesNotExistError = FileNotFoundError
+        self.f.throw.side_effect = PermissionError
+        self.f.local.response = frappe._dict()
+        self.f.local.request_ip = "127.0.0.1"
+        self.f.get_request_header.return_value = "Navigateur"
+        self.enterContext(mock.patch.object(E, "now_datetime", return_value=datetime(2026, 11, 1)))
+        self.doc = frappe._dict(statut="Envoyé", expire_le=datetime(2026, 11, 2), fichier="F",
+                                nom_fichier="archive.zip", append=mock.Mock(), nb_telechargements=0)
+        self.doc.db_set = self.doc.update
+        self.f.get_doc.return_value = self.doc
+        self.f.db.get_value.return_value = "ENV"
+        self.f.db.exists.return_value = "F"
+        dossier = self.enterContext(tempfile.TemporaryDirectory())
+        self.chemin = os.path.join(dossier, "dossier.zip")
+        self.enterContext(mock.patch.object(E, "_chemin", return_value=self.chemin))
+        m = A.manifeste("2026-08", {"blocs": []})
+        self.octets = _zip({"2026-08/manifeste.json": A.serialiser(m)})
+        with open(self.chemin, "wb") as f:
+            f.write(self.octets)
+        self.doc.empreinte_zip = E._sha256_fichier(self.chemin)
+
+    def test_simulation_sans_file_ni_cle_dans_le_journal(self):
+        self.f.utils.validate_email_address.side_effect = lambda a: a
+        self.f.db.exists.return_value = None
+        self.f.session.user = "auteur"
+        self.doc.insert = mock.Mock(return_value=self.doc)
+        self.doc.name, self.doc.mois = "ENV", "2026-08"
+        archive = frappe._dict(name="F", file_name="test.zip", creation=datetime(2026, 9, 1))
+        with mock.patch.object(E.C, "_guard"), mock.patch.object(E, "mode_envoi", return_value=E.MODE_SIMULATION), \
+                mock.patch.object(E, "_reglages", return_value={"jours": 30, "copie": []}), \
+                mock.patch.object(E, "_derniere_archive", return_value=archive), \
+                mock.patch.object(E, "_societe", return_value="Société"), \
+                mock.patch.object(E, "format_datetime", return_value="date"), \
+                mock.patch.object(E, "get_url", side_effect=lambda url, **kw: "https://exemple.invalid" + url), \
+                mock.patch.object(E.C, "enregistrer_envoi"):
+            res = inspect.unwrap(E.envoyer_au_comptable)("2026-08", destinataires="a@x.tn")
+        self.f.sendmail.assert_not_called()
+        self.assertEqual(res["envoi"]["statut"], "Simulé")
+        cle = res["lien_essai"].split("/dossier-comptable#cle=")[1]
+        journal = self.f.get_doc.call_args_list[0].args[0]
+        self.assertEqual(journal["cle_hash"], E.hash_cle(cle))
+        self.assertNotIn(cle, str(journal))
+        self.assertNotIn(cle, str(res["envoi"]))
+
+    def test_pas_de_double_preuve_manuelle_pour_une_archive_envoyee_par_mail(self):
+        self.f.get_all.return_value = [frappe._dict(fichier="F", statut="Envoyé", empreinte_zip="abc")]
+        self.f.db.get_value.return_value = frappe._dict(statut="Envoyé", date_envoi="2026-09-01")
+        archive = frappe._dict(name="F", file_name="Dossier facturation 2026-08 (20260901-1300).zip",
+                               creation="2026-09-01")
+        with mock.patch.object(E.M_dossier, "archives", return_value=[archive]):
+            envois, fichiers = E._envois_prouves(["2026-08"])
+        self.assertEqual(envois["2026-08"]["preuve"], "email")
+        self.assertEqual(fichiers["F"]["empreintes"], {"abc"})
+
+    def test_cle_absente_inconnue_revoquee_expiree_ou_archive_supprimee(self):
+        for cle in (None, "", [], "a" * 201):
+            self.assertEqual(E.envoi_par_cle(cle), (None, "inconnu"))
+        self.f.db.get_value.assert_not_called()
+        self.f.db.get_value.return_value = None
+        self.assertEqual(E.envoi_par_cle("inconnue"), (None, "inconnu"))
+        self.f.db.get_value.return_value = "ENV"
+        self.doc.lien_revoque = 1
+        self.assertEqual(E.envoi_par_cle("x")[1], "revoque")
+        self.doc.lien_revoque = 0
+        self.doc.expire_le = datetime(2026, 11, 1)
+        self.assertEqual(E.envoi_par_cle("x")[1], "expire")
+        self.doc.expire_le = datetime(2026, 11, 2)
+        self.f.db.exists.return_value = None
+        self.assertEqual(E.envoi_par_cle("x")[1], "archive")
+        self.doc.append.assert_not_called()
+
+    def test_reprise_acceptee_avant_reouverture_du_desk(self):
+        self.doc.statut = "En cours"
+        self.doc.email_queue = "Q"
+        self.f.db.get_value.side_effect = ["ENV", "Not Sent", "ENV", "Sent"]
+        self.assertEqual(E.envoi_par_cle("x")[1], "inconnu")
+        self.assertIsNone(E.envoi_par_cle("x")[1])
+        self.assertEqual(self.doc.statut, "En cours")
+
+    def test_telechargement_journalise_une_fois_apres_verification(self):
+        inspect.unwrap(E.telecharger)("x")
+        self.f.get_doc.assert_called_once_with(E.DOCTYPE, "ENV", for_update=True)
+        self.assertEqual(self.f.local.response.filecontent, self.octets)
+        self.assertEqual(self.doc.nb_telechargements, 1)
+        self.doc.append.return_value.insert.assert_called_once_with(ignore_permissions=True)
+        self.f.db.commit.assert_called_once()
+
+    def test_archive_absente_ou_modifiee_aucun_telechargement_ni_preuve(self):
+        fichier = {"name": "F", "creation": "2026-09-01", "empreintes": {self.doc.empreinte_zip}}
+        self.assertEqual(E._contenu(fichier, "2026-08")["methode"], V.METHODE_MANIFESTE)
+        with open(self.chemin, "ab") as f:
+            f.write(b"alteration")
+        with self.assertRaises(ValueError):
+            E._contenu(fichier, "2026-08")
+        with self.assertRaises(PermissionError):
+            inspect.unwrap(E.telecharger)("x")
+        with mock.patch.object(E, "_chemin", return_value=self.chemin + ".absent"):
+            with self.assertRaises(PermissionError):
+                inspect.unwrap(E.telecharger)("x")
+        self.doc.append.assert_not_called()
+        self.assertFalse(self.f.local.response)
+
+    def test_un_dossier_sans_manifeste_ni_classeur_ne_prouve_rien(self):
+        with open(self.chemin, "wb") as f:
+            f.write(_zip({"autre.txt": b"test"}))
+        with self.assertRaises(ValueError):
+            E._contenu({"name": "F", "creation": "2026-09-01"}, "2026-08")
+
+
+class TestCertificat(unittest.TestCase):
+    def test_sept_imputations_sur_une_facture_un_seul_ttc(self):
+        paiement = frappe._dict(name="P", paid_amount=16.631)
+        facture = frappe._dict(name="F", grand_total=1663.1, net_total=1400, total_taxes_and_charges=263.1)
+        with mock.patch.object(E.M_charges, "frappe") as f, \
+                mock.patch.object(frappe, "get_system_settings", return_value=None):
+            f.get_all.side_effect = [[paiement], [frappe._dict(parent="P", reference_name="F")] * 7,
+                                     [facture], [frappe._dict(attached_to_name="F", file_name="cert.pdf")]]
+            ligne, = E.M_charges._lignes_retenue(["P"], {})
+        self.assertEqual(ligne["ttc"], 1663.1)
+        self.assertEqual(ligne["factures_noms"], ["F"])
+        self.assertEqual(len(ligne["justificatifs"]), 1)
 
 
 if __name__ == "__main__":

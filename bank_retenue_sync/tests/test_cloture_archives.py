@@ -17,6 +17,7 @@ executer la methode pour de vrai, sans base, et a REGARDER si la suppression a e
 qui distingue ces tests d une relecture de source : ils appellent la fonction.
 """
 import unittest
+from datetime import datetime
 from unittest import mock
 
 import frappe
@@ -174,6 +175,50 @@ class TestSuppressionDUneArchive(unittest.TestCase):
     def test_les_roles_d_ecriture_excluent_le_simple_utilisateur_comptable(self):
         self.assertNotIn("Accounts User", cloture.ROLES_ECRITURE)
         self.assertIn("Accounts User", cloture.ROLES_LECTURE)
+
+
+class TestEnregistrerEnvoi(unittest.TestCase):
+    def setUp(self):
+        self.doc = frappe._dict(statut="Brouillon", retardataires=[], date_envoi=None,
+                                envoye_par=None, save=mock.Mock())
+        self.doc.remove = self.doc.retardataires.remove
+        self.archive = frappe._dict(creation=datetime(2026, 8, 1, 10, 30))
+        faux = mock.Mock()
+        faux.session.user = "lecteur"
+        faux.utils.get_datetime = frappe.utils.get_datetime
+        self.enterContext(mock.patch.object(cloture, "frappe", faux))
+        self.enterContext(mock.patch.object(cloture, "_dossier_doc", return_value=self.doc))
+        self.archives = self.enterContext(mock.patch.object(cloture.M_dossier, "archives",
+                                                           return_value=[self.archive]))
+        self.automatique = self.enterContext(mock.patch.object(cloture, "rattacher_auto"))
+
+    def test_marquer_deux_fois_ne_change_pas_la_premiere_archive(self):
+        _nu(cloture.marquer_envoye)("2026-07")
+        self.assertEqual(self.doc.date_envoi, self.archive.creation)
+        self.archives.return_value = [frappe._dict(creation=datetime(2026, 9, 1))]
+        _nu(cloture.marquer_envoye)("2026-07")
+        self.assertEqual(self.doc.date_envoi, self.archive.creation)
+        self.doc.save.assert_called_once()
+
+    def test_renvoi_ne_recule_pas_et_detache_uniquement_apres_le_zip(self):
+        self.doc.statut = "Envoyé"
+        self.doc.date_envoi = datetime(2026, 8, 1)
+        for i, t in enumerate([None, self.archive.creation, datetime(2026, 8, 1, 10, 31)]):
+            self.doc.retardataires.append(frappe._dict(document_type="Journal Entry",
+                                                      document_name=str(i), rattachee_le=t))
+        res = cloture.enregistrer_envoi("2026-07", self.archive.creation, envoye_par="auteur")
+        self.assertEqual([r["document_name"] for r in res["reportees"]], ["2"])
+        self.automatique.assert_called_once_with(force=True)
+        for t in (self.archive.creation, datetime(2026, 8, 1)):
+            cloture.enregistrer_envoi("2026-07", t)
+        self.doc.save.assert_called_once()
+        self.assertEqual(self.doc.date_envoi, self.archive.creation)
+        self.assertEqual(self.doc.envoye_par, "auteur")
+
+    def test_un_envoi_sans_date_peut_etre_complete_par_une_archive_connue(self):
+        self.doc.statut = "Envoyé"
+        cloture.enregistrer_envoi("2026-07", self.archive.creation)
+        self.assertEqual(self.doc.date_envoi, self.archive.creation)
 
 
 if __name__ == "__main__":
