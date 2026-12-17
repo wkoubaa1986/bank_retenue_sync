@@ -15,7 +15,7 @@ SAISIES APRES la date d'envoi d'un mois marque « Envoyé ». Quatre angles mort
     certificats d'aout et de septembre, crees le 22/10, ne sont dans aucune archive ;
   · une piece rattachee a un dossier PAS ENCORE PARTI comptait deja comme envoyee.
 
-⚠️ D'OU LA REGLE : UNE PIECE EST PARTIE SI ET SEULEMENT SI ELLE EST DANS UN ZIP ENVOYE. On ne
+⚠️ Une pièce est partie dans un ZIP envoyé ou par son impression complémentaire au journal. On ne
 raisonne plus sur des dates, on lit le contenu : le manifeste du ZIP (charges, certificats,
 retards, et depuis le 17/12 les factures de vente), ses PDF de factures, et pour l'archive de
 juillet — d'avant le manifeste — son classeur des charges, rapproche par empreinte (la methode
@@ -59,7 +59,7 @@ MOIS_SANS_PREUVE = "sans_preuve"        # un mois plus ancien, jamais marque ni 
 MOIS_ARCHIVE_PERDUE = "archive_perdue"  # marque envoye, mais plus aucune archive pour le prouver
 
 # Ce qu'une piece est devenue.
-PIECE_MANQUANTE = "manquante"   # dans aucun ZIP envoye
+PIECE_MANQUANTE = "manquante"   # aucune preuve de remise
 PIECE_MODIFIEE = "modifiee"     # partie, mais son montant a change depuis
 PIECE_PREVUE = "prevue"         # rattachee a un dossier qui n'est pas encore parti
 PIECE_DISPARUE = "disparue"     # partie, mais elle n'existe plus (annulee, supprimee)
@@ -146,7 +146,7 @@ def facture_dans_les_pdf(prefixe: str, pdfs) -> bool:
 # ------------------------------------------------------------------ le bilan
 
 
-def _partis(envois: dict, contenus: dict) -> dict:
+def _partis(envois: dict, contenus: dict, complements) -> dict:
     """{ cle -> ce qui est parti } sur TOUS les ZIP envoyes, retards compris.
 
     Une charge de juillet rattrapee par le dossier d'aout est partie — dans le ZIP d'aout. On
@@ -160,14 +160,23 @@ def _partis(envois: dict, contenus: dict) -> dict:
             c = (contenus or {}).get(nom)
             if c and c.get("methode") == METHODE_MANIFESTE:
                 ordre.append((_horodatage(c.get("creation")), mois, nom, c))
-    for _creation, mois, nom, c in sorted(ordre, key=lambda x: x[0]):
+    for creation, mois, nom, c in sorted(ordre, key=lambda x: x[0]):
         for e in entrees(c):
             # Le manifeste est écrit avant le rendu des PDF (optionnel et faillible).
             if e.get("document_type") == "Sales Invoice" and not facture_dans_les_pdf(
                     (e.get("nom") or "") + " - ", c.get("pdfs")):
                 continue
             partis[cle(e)] = {"mois_dossier": mois, "archive": nom, "ttc": _montant(e.get("ttc")),
-                              "nom": e.get("nom"), "entree": e}
+                              "nom": e.get("nom"), "entree": e, "creation": creation}
+    for e in complements:
+        k = cle(e)
+        creation = _horodatage(e.get("creation"))
+        if k in partis and partis[k]["creation"] > creation:
+            continue
+        # Le mois de la page ne porte pas ces pièces. Une annulation concerne le mois de la pièce.
+        partis[k] = {"mois_dossier": e["mois_piece"], "archive": None, "creation": creation,
+                     "ttc": _montant(e["ttc"]) if e.get("ttc") is not None else None,
+                     "nom": e.get("reference"), "entree": e}
     return partis
 
 
@@ -229,7 +238,7 @@ def _apparier_les_refaites(lignes: list, actuelles: dict, partis: dict) -> list:
 
 
 def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
-          rattachements: dict | None = None, statuts: dict | None = None) -> dict:
+          rattachements: dict | None = None, statuts: dict | None = None, complements=()) -> dict:
     """Mois par mois, ce qui est parti, ce qui manque, ce qui a change. Fonction pure.
 
     `mois_controles` : du plus ancien au plus recent ; le dernier est le dernier mois clos.
@@ -241,6 +250,7 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
     `contenus`       : { nom d'archive -> {"methode", "creation", "charges", "retards",
                        "factures", "pdfs"} } — ce que le ZIP porte vraiment.
     `rattachements`  : { cle -> mois du dossier qui la porte } (table des retardataires).
+    `complements`    : impressions figées des envois acceptés ou simulés, avec ou sans ZIP.
     `statuts`        : { cle -> docstatus } des pieces parties qu'on ne retrouve plus dans aucun
                        mois (None = supprimee). Une piece toujours validee (1) n'a pas disparu :
                        elle est SORTIE DU DOSSIER (une regle d'exclusion posee depuis l'envoi).
@@ -248,7 +258,7 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
     statuts = statuts or {}
     rattachements = rattachements or {}
     envois = envois or {}
-    partis = _partis(envois, contenus)
+    partis = _partis(envois, contenus, complements)
     cles_du_jour = {cle(p) for liste in (pieces or {}).values() for p in liste}
 
     resultat_mois = []
@@ -288,6 +298,8 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
             famille = p.get("famille") or FAMILLE_CHARGE
             parti = partis.get(k)
             if parti:
+                if parti["ttc"] is None:
+                    continue
                 ecart = round(_montant(p.get("ttc")) - parti["ttc"], PRECISION)
                 numero_change = famille == FAMILLE_FACTURE and parti["nom"] != p.get("reference")
                 if abs(ecart) > TOLERANCE_MONTANT or numero_change:
@@ -313,12 +325,13 @@ def bilan(mois_controles: list, pieces: dict, envois: dict, contenus: dict,
         # dans `cles_du_jour`, et son nouveau mois la juge.
         # Une pièce rattrapée puis renvoyée n'est comptée qu'une fois, à sa dernière remise.
         for k, parti in partis.items():
-            if parti["mois_dossier"] != mois or k in cles_du_jour:
+            if parti["mois_dossier"] != mois or k in cles_du_jour or parti["ttc"] is None:
                 continue
             e = parti["entree"]
             etat = PIECE_HORS_DOSSIER if statuts.get(k) == 1 else PIECE_DISPARUE
             lignes.append(_ligne(dict(e, famille=e.get("famille") or (
                 FAMILLE_FACTURE if e.get("document_type") == "Sales Invoice"
+                else FAMILLE_CERTIFICAT if e.get("document_type") == "Payment Entry"
                 else famille_du_bloc(e.get("bloc")))), etat))
 
         lignes = _apparier_les_refaites(lignes, {cle(p): p for p in du_jour}, partis)

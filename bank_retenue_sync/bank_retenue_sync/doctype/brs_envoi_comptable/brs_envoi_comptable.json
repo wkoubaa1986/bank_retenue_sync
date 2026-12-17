@@ -23,6 +23,8 @@
   "column_break_archive",
   "constitue_le",
   "empreinte_zip",
+  "section_pieces",
+  "pieces",
   "section_lien",
   "expire_le",
   "lien_revoque",
@@ -47,7 +49,7 @@
    "in_standard_filter": 1,
    "reqd": 1,
    "read_only": 1,
-   "description": "Mois du dossier envoyé, AAAA-MM."
+   "description": "Mois de la page, AAAA-MM. Seul un envoi avec archive marque le mois envoyé."
   },
   {
    "fieldname": "libelle",
@@ -166,6 +168,18 @@
    "description": "Le ZIP servi au téléchargement doit avoir cette empreinte ; sinon il est refusé."
   },
   {
+   "fieldname": "section_pieces",
+   "fieldtype": "Section Break",
+   "label": "Pièces complémentaires"
+  },
+  {
+   "fieldname": "pieces",
+   "fieldtype": "Table",
+   "label": "Impressions et justificatifs",
+   "read_only": 1,
+   "options": "BRS Envoi Piece"
+  },
+  {
    "fieldname": "section_lien",
    "fieldtype": "Section Break",
    "label": "Lien de téléchargement"
@@ -256,7 +270,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-17 11:00:00.000000",
+ "modified": "2026-12-17 11:17:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "BRS Envoi Comptable",
@@ -289,6 +303,6 @@
  "states": [],
  "title_field": "libelle",
  "track_changes": 0,
- "description": "Journal des envois du dossier mensuel au comptable : qui, quand, quelle archive (empreinte), lien expirant, téléchargements. Écrit seulement par la page Facturation mensuelle.",
+ "description": "Journal des envois au comptable, avec ou sans archive mensuelle. Écrit seulement par la page Facturation mensuelle.",
  "naming_rule": "By script"
 }

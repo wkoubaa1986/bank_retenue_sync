@@ -30,6 +30,7 @@ import os
 import re
 import secrets
 import zipfile
+from itertools import chain
 
 import frappe
 from frappe import _
@@ -43,7 +44,7 @@ from bank_retenue_sync.facturation import charges as M_charges
 from bank_retenue_sync.facturation import dossier as M_dossier
 from bank_retenue_sync.facturation import envois as M_envois
 from bank_retenue_sync.facturation import factures as M_factures
-from bank_retenue_sync.facturation import periode
+from bank_retenue_sync.facturation import periode, pieces_envoi
 
 DOCTYPE = "BRS Envoi Comptable"
 SETTINGS = "Bank Retenue Sync Settings"
@@ -135,8 +136,10 @@ def _derniere_archive(mois: str, fichier=None):
     return doc
 
 
-def _chemin(file_id: str) -> str:
+def _chemin(file_id: str, *, envoi=None) -> str:
     fichier = frappe.get_doc("File", file_id)
+    if envoi and (fichier.attached_to_doctype != DOCTYPE or fichier.attached_to_name != envoi):
+        frappe.throw(_("Cette copie ne fait pas partie de l’envoi."), frappe.PermissionError)
     if not fichier.is_private or fichier.is_remote_file:
         frappe.throw(_("Le dossier doit être une archive privée du site."), frappe.PermissionError)
     fichier.validate_file_path()
@@ -151,32 +154,42 @@ def _societe() -> str:
 
 
 def corps_du_message(libelle_mois: str, lien: str, expire_le: str, taille: str, societe: str,
-                     note: str = "", renvoi: bool = False) -> tuple[str, str]:
+                     note: str = "", renvoi: bool = False, pieces=None, avec_dossier=True) -> tuple[str, str]:
     """(sujet, HTML) de l'e-mail au comptable. Fonction pure (le texte est echappe ici)."""
-    sujet = "%s — Dossier de facturation %s%s" % (societe, libelle_mois,
-                                                  " (version complétée)" if renvoi else "")
+    sujet = "%s — Pièces complémentaires" % societe
+    presentation = ""
+    if avec_dossier:
+        sujet = "%s — Dossier de facturation %s%s" % (societe, libelle_mois,
+                                                      " (version complétée)" if renvoi else "")
+        presentation = ("<p>Voici le dossier de facturation de <b>%s</b> (%s) avec les factures de vente, "
+                        "les charges et leurs justificatifs, l’identification bancaire et la caisse.</p>"
+                        % (escape_html(libelle_mois), escape_html(taille)))
+        if renvoi:
+            presentation += "<p>Cette version remplace la précédente.</p>"
+    if pieces:
+        presentation += "<p>Pièces complémentaires à télécharger avec ce lien</p><ul>"
+        for p in pieces:
+            presentation += "<li>%s</li>" % escape_html(" · ".join(filter(None, (
+                p["libelle"], p["document_name"], p["reference"], p["date"]))))
+        presentation += "</ul>"
     note_html = ("<p>%s</p>" % escape_html(note).replace("\n", "<br>")) if (note or "").strip() else ""
-    complement = ("<p>Cette version remplace la précédente : elle contient en plus les pièces "
-                  "arrivées après le premier envoi.</p>") if renvoi else ""
     html = (
         "<p>Bonjour,</p>"
-        "<p>Voici le dossier de facturation de <b>%(mois)s</b> : factures de vente (PDF), liste des "
-        "charges avec leurs justificatifs, identification bancaire et caisse.</p>"
-        "%(complement)s%(note)s"
+        "%(presentation)s%(note)s"
         "<p style=\"margin:24px 0\"><a href=\"%(lien)s\" style=\"background:#1f6feb;color:#fff;"
         "padding:12px 20px;border-radius:6px;text-decoration:none;font-weight:bold\">"
-        "Télécharger le dossier (%(taille)s)</a></p>"
+        "Accéder aux téléchargements</a></p>"
         "<p style=\"color:#666;font-size:13px\">Ce lien est personnel et valable jusqu'au "
         "%(expire)s. S'il ne fonctionne plus, répondez simplement à cet e-mail.<br>"
         "Lien direct : %(lien)s</p>"
         "<p>Cordialement,<br>%(societe)s</p>"
-    ) % {"mois": escape_html(libelle_mois), "complement": complement, "note": note_html,
-         "lien": escape_html(lien), "taille": escape_html(taille), "expire": escape_html(expire_le),
+    ) % {"presentation": presentation, "note": note_html,
+         "lien": escape_html(lien), "expire": escape_html(expire_le),
          "societe": escape_html(societe)}
     return sujet, html
 
 
-def _actualiser(envoi) -> None:
+def _actualiser(envoi) -> dict | None:
     """Un envoi « En cours » (ou en echec provisoire) dont la file d'e-mail a avance depuis.
 
     Les reprises automatiques restent « En cours » tant que Frappe peut réessayer.
@@ -188,16 +201,17 @@ def _actualiser(envoi) -> None:
     if not q:
         return
     if q.status == "Sent":
-        _finaliser(envoi, "Envoyé", q.modified)
+        return _finaliser(envoi, "Envoyé", q.modified)
     elif q.status == "Error" and envoi.statut != "Échec":
         envoi.db_set({"statut": "Échec", "erreur": _("Échec de l'envoi. Vérifiez la file d'e-mail.")})
 
 
-def _finaliser(envoi, statut: str, envoye_le=None) -> None:
+def _finaliser(envoi, statut: str, envoye_le=None) -> dict | None:
     envoi.db_set({"statut": statut, "envoye_le": envoye_le or now_datetime(), "erreur": None})
     # Le mois passe a « Envoyé », date a la constitution de CETTE archive — pas a l'instant de
     # l'e-mail : c'est ce qui separe une piece dans le dossier d'une retardataire.
-    C.enregistrer_envoi(envoi.mois, constitue_le=envoi.constitue_le, envoye_par=envoi.envoye_par)
+    if envoi.fichier:
+        return C.enregistrer_envoi(envoi.mois, constitue_le=envoi.constitue_le, envoye_par=envoi.envoye_par)
 
 
 def _expedier(envoi, dests, cc, sujet, html):
@@ -230,7 +244,7 @@ def _expedier(envoi, dests, cc, sujet, html):
     except Exception as exc:
         frappe.log_error(title="Envoi au comptable : erreur SMTP", message=type(exc).__name__,
                          reference_doctype=DOCTYPE, reference_name=envoi.name)
-    _actualiser(envoi)
+    return _actualiser(envoi)
 
 
 def _actualiser_reprises(mois=None):
@@ -245,6 +259,25 @@ def _actualiser_reprises(mois=None):
 # ------------------------------------------------------------------ methodes de la page
 
 
+@frappe.whitelist(methods=["POST"])
+def rechercher_pieces(texte=None) -> list:
+    C._guard(ecriture=True)
+    return pieces_envoi.rechercher(texte)
+
+
+def fichiers_des_pieces(envoi) -> list:
+    """Projection pour le lien et l'historique, sans identifiant File ni URL privée."""
+    groupes = {}
+    for p in envoi.get("pieces") or []:
+        piece = groupes.setdefault((p.document_type, p.document_name), {
+            "libelle": pieces_envoi.TYPES[p.document_type][0], "nom": p.document_name,
+            "date": str(p.date_piece), "fichiers": [],
+        })
+        piece["fichiers"].append({"id": p.name, "nom": p.nom_fichier, "taille": _taille_lisible(p.taille),
+                                  "impression": bool(p.impression)})
+    return list(groupes.values())
+
+
 def _vue_envoi(e) -> dict:
     expire = get_datetime(e.expire_le) if e.expire_le else None
     return {
@@ -252,7 +285,8 @@ def _vue_envoi(e) -> dict:
         "destinataires": adresses(e.destinataires), "copie": adresses(e.copie),
         "envoye_le": format_datetime(e.envoye_le) if e.envoye_le else None,
         "envoye_par": e.envoye_par, "nom_fichier": e.nom_fichier,
-        "taille": _taille_lisible(e.taille), "constitue_le": format_datetime(e.constitue_le)
+        "pieces": fichiers_des_pieces(e),
+        "taille": _taille_lisible(e.taille) if e.fichier else None, "constitue_le": format_datetime(e.constitue_le)
         if e.constitue_le else None,
         "empreinte": (e.empreinte_zip or "")[:12],
         "expire_le": format_datetime(e.expire_le) if e.expire_le else None,
@@ -297,15 +331,20 @@ def get_envois(mois=None) -> dict:
 
 @frappe.whitelist(methods=["POST"])
 def envoyer_au_comptable(mois=None, fichier=None, destinataires=None, copie=None, jours=None,
-                         note=None, memoriser=0) -> dict:
-    """Envoie au comptable un e-mail portant un lien vers l'archive du mois, puis marque le mois.
+                         note=None, memoriser=0, avec_dossier=1, pieces=None) -> dict:
+    """Un lien pour le ZIP et/ou des pièces complémentaires. Seul le ZIP marque le mois.
 
     ⚠️ EN POST SEULEMENT, comme `supprimer_dossier` : un e-mail qui part vers l'exterieur ne doit
     pas etre atteignable en naviguant vers une URL.
     """
     C._guard(ecriture=True)
     mois = periode.normaliser(mois)
-    C._refuser_mois_en_cours(mois)
+    cles = pieces_envoi.selection(pieces)
+    avec_dossier = bool(cint(avec_dossier))
+    if avec_dossier:
+        C._refuser_mois_en_cours(mois)
+    elif not cles:
+        frappe.throw(_("Ajoutez au moins une pièce ou cochez le dossier du mois."))
     mode = mode_envoi()
     if mode == MODE_COUPE:
         frappe.throw(_("Les e-mails sont coupés sur ce site : rien ne partirait. "
@@ -328,15 +367,19 @@ def envoyer_au_comptable(mois=None, fichier=None, destinataires=None, copie=None
                                               "comptable_copie": "\n".join(cc)})
         frappe.clear_document_cache(SETTINGS, SETTINGS)
 
-    archive = _derniere_archive(mois, fichier)
-    chemin = _chemin(archive.name)
-    try:
-        _contenu({"name": archive.name, "creation": archive.creation}, mois, chemin=chemin)
-        taille = os.path.getsize(chemin)
-        empreinte = _sha256_fichier(chemin)
-    except (OSError, ValueError, zipfile.BadZipFile):
-        frappe.throw(_("Le dossier est illisible ou ne correspond pas au mois. Reconstituez-le."))
-    renvoi = bool(frappe.db.exists(DOCTYPE, {"mois": mois, "statut": ["in", list(STATUTS_PARTIS)]}))
+    pieces = pieces_envoi.preparer(cles, _pieces_du_mois)
+    archive, empreinte, taille, renvoi = None, None, 0, False
+    if avec_dossier:
+        archive = _derniere_archive(mois, fichier)
+        chemin = _chemin(archive.name)
+        try:
+            _contenu({"name": archive.name, "creation": archive.creation}, mois, chemin=chemin)
+            taille = os.path.getsize(chemin)
+            empreinte = _sha256_fichier(chemin)
+        except (OSError, ValueError, zipfile.BadZipFile):
+            frappe.throw(_("Le dossier est illisible ou ne correspond pas au mois. Reconstituez-le."))
+        renvoi = bool(frappe.db.exists(DOCTYPE, {"mois": mois, "fichier": ["is", "set"],
+                                                 "statut": ["in", list(STATUTS_PARTIS)]}))
 
     cle = secrets.token_urlsafe(32)
     expire_le = add_days(now_datetime(), jours)
@@ -346,40 +389,44 @@ def envoyer_au_comptable(mois=None, fichier=None, destinataires=None, copie=None
         frappe.throw(_("Configurez l'adresse HTTPS du site avant d'envoyer le dossier."))
     sujet, html = corps_du_message(periode.libelle(mois), lien,
                                    format_datetime(expire_le, "dd/MM/yyyy"),
-                                   _taille_lisible(taille), _societe(), note or "", renvoi)
+                                   _taille_lisible(taille), _societe(), note or "", renvoi,
+                                   pieces=pieces, avec_dossier=avec_dossier)
 
     envoi = frappe.get_doc({
         "doctype": DOCTYPE, "mois": mois, "libelle": ("%s — %s" % (periode.libelle(mois),
                                                                   ", ".join(dests)))[:140],
         "statut": "En cours", "destinataires": "\n".join(dests), "copie": "\n".join(cc),
         "envoye_par": frappe.session.user, "sujet": sujet,
-        "fichier": archive.name, "nom_fichier": archive.file_name, "taille": taille,
-        "constitue_le": archive.creation, "empreinte_zip": empreinte,
+        "fichier": archive.name if archive else None, "nom_fichier": archive.file_name if archive else None,
+        "taille": taille, "constitue_le": archive.creation if archive else None, "empreinte_zip": empreinte,
         "expire_le": expire_le, "cle_hash": hash_cle(cle), "nb_telechargements": 0,
         # Le lien est retire du message conserve : la fiche ne doit pas donner acces au dossier.
         "message": html.replace(escape_html(lien), "[lien personnel]").replace(lien, "[lien personnel]"),
     }).insert(ignore_permissions=True)
+    pieces_envoi.figer(envoi, pieces)
     frappe.db.commit()
 
+    effet = _("Le mois est marqué envoyé.") if avec_dossier else _("Aucun mois n’est marqué par cet envoi.")
     if mode == MODE_SIMULATION:
-        _finaliser(envoi, "Simulé")
+        marquage = _finaliser(envoi, "Simulé") or {}
         frappe.db.commit()
         return {"envoi": _vue_envoi(frappe.get_doc(DOCTYPE, envoi.name)), "mode": mode,
+                "deja_parties": marquage.get("deja_parties", []),
                 # Sur le dev SEULEMENT : le lien est rendu a l'ecran pour pouvoir l'essayer.
                 "lien_essai": lien,
-                "message": _("Simulation : aucun e-mail n'est parti. Le mois est marqué envoyé "
-                             "et le lien fonctionne sur ce site.")}
+                "message": _("Simulation sans e-mail. Le lien fonctionne sur ce site.") + " " + effet}
 
-    _expedier(envoi, dests, cc, sujet, html)
+    marquage = _expedier(envoi, dests, cc, sujet, html) or {}
     frappe.db.commit()
     envoi = frappe.get_doc(DOCTYPE, envoi.name)
     if envoi.statut == "Envoyé":
-        message = _("E-mail envoyé à {0}. Le mois est marqué envoyé.").format(", ".join(dests))
+        message = _("E-mail envoyé à {0}.").format(", ".join(dests)) + " " + effet
     elif envoi.statut == "En cours":
         message = _("Envoi en attente ou partiel. Frappe peut réessayer. Vérifiez la file avant de renvoyer.")
     else:
         message = envoi.erreur or _("Échec de l'envoi.")
-    return {"envoi": _vue_envoi(envoi), "mode": mode, "message": message}
+    return {"envoi": _vue_envoi(envoi), "mode": mode, "message": message,
+            "deja_parties": marquage.get("deja_parties", [])}
 
 
 @frappe.whitelist(methods=["POST"])
@@ -416,36 +463,43 @@ def envoi_par_cle(cle, *, for_update=False) -> tuple:
         return envoi, "revoque"
     if not envoi.expire_le or get_datetime(envoi.expire_le) <= now_datetime():
         return envoi, "expire"
-    if not envoi.fichier or not frappe.db.exists("File", envoi.fichier):
+    if not envoi.get("pieces") and (not envoi.fichier or not frappe.db.exists("File", envoi.fichier)):
         return envoi, "archive"
     return envoi, None
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=30, seconds=3600)
-def telecharger(cle=None):
-    """Le telechargement du dossier par le comptable. Journalise, puis sert le ZIP.
-
-    ⚠️ LE ZIP SERVI EST CELUI QUI EST PARTI. Son empreinte est recalculee et comparee a celle de
-    l'envoi : un fichier remplace ou abime depuis est refuse plutot que servi sous le meme nom.
-    """
+def telecharger(cle=None, piece=None):
+    """Un clic, un fichier vérifié. Sans identifiant de ligne, seul le ZIP mensuel est demandé."""
     envoi, raison = envoi_par_cle(cle, for_update=True)
     if raison:
         frappe.throw(_("Ce lien n'est plus valable. Demandez un nouvel envoi."),
                      frappe.PermissionError)
+    # La clé détermine l'envoi et donc la liste fermée des copies. Aucun File fourni par l'invité.
+    if piece is not None:
+        copie = next((p for p in envoi.get("pieces") or [] if p.name == piece), None)
+        if not copie or not copie.fichier:
+            frappe.throw(_("Pièce indisponible pour ce lien."), frappe.PermissionError)
+        fichier, empreinte, nom = copie.fichier, copie.empreinte, copie.nom_fichier
+    elif envoi.fichier:
+        fichier, empreinte, nom = envoi.fichier, envoi.empreinte_zip, envoi.nom_fichier
+    else:
+        frappe.throw(_("Cet envoi ne contient pas de dossier mensuel."), frappe.PermissionError)
+
     # Une seule lecture, avant le journal. Ce sont ces mêmes octets qui seront servis.
     try:
-        with open(_chemin(envoi.fichier), "rb") as f:
+        with open(_chemin(fichier, envoi=envoi.name if piece is not None else None), "rb") as f:
             contenu = f.read()
     except (OSError, frappe.DoesNotExistError):
-        frappe.throw(_("Le dossier est indisponible. Demandez un nouvel envoi."), frappe.PermissionError)
-    if hashlib.sha256(contenu).hexdigest() != envoi.empreinte_zip:
-        frappe.throw(_("Le dossier a changé depuis l'envoi : il n'est plus servi par ce lien. "
-                       "Demandez un nouvel envoi."), frappe.PermissionError)
+        frappe.throw(_("Fichier indisponible. Demandez un nouvel envoi."), frappe.PermissionError)
+    if hashlib.sha256(contenu).hexdigest() != empreinte:
+        frappe.throw(_("Le fichier a changé depuis l’envoi. Demandez un nouvel envoi."), frappe.PermissionError)
 
     maintenant = now_datetime()
     ligne = envoi.append("telechargements", {
         "telecharge_le": maintenant,
+        "nom_fichier": nom, "piece": piece,
         "adresse_ip": (getattr(frappe.local, "request_ip", None) or "")[:60],
         "navigateur": (frappe.get_request_header("User-Agent") or "")[:300],
     })
@@ -457,7 +511,9 @@ def telecharger(cle=None):
     frappe.db.commit()
 
     frappe.local.response.filecontent = contenu
-    frappe.local.response.filename = envoi.nom_fichier
+    frappe.local.response.filename = nom
+    if piece is not None:
+        frappe.local.response.content_type = "application/octet-stream"
     frappe.local.response.type = "download"
 
 
@@ -504,13 +560,14 @@ def _contenu(fichier: dict, mois: str, *, chemin=None) -> dict:
     return c
 
 
-def _envois_prouves(mois_controles: list) -> tuple[dict, dict]:
-    """({ mois -> envoi prouve }, { nom d'archive -> fiche File }) pour les mois controles."""
+def _envois_prouves(mois_controles: list) -> tuple[dict, dict, list]:
+    """Preuves mensuelles, archives et impressions envoyées indépendamment du mois de l'écran."""
     par_mois, fichiers = {}, {}
     for mois in mois_controles:
         archives = M_dossier.archives(mois, limite=0)
         noms, preuves, empreintes = [], [], {}
-        for e in frappe.get_all(DOCTYPE, filters={"mois": mois, "statut": ["in", list(STATUTS_PARTIS)]},
+        for e in frappe.get_all(DOCTYPE, filters={"mois": mois, "statut": ["in", list(STATUTS_PARTIS)],
+                                                 "fichier": ["is", "set"]},
                                 fields=["fichier", "statut", "empreinte_zip"], limit_page_length=0):
             empreintes.setdefault(e.fichier, set()).add(e.empreinte_zip)
             if e.fichier and e.fichier not in noms:
@@ -537,20 +594,29 @@ def _envois_prouves(mois_controles: list) -> tuple[dict, dict]:
             if a.name in noms:
                 fichiers[a.name] = {"name": a.name, "creation": a.creation, "mois": mois,
                                     "empreintes": empreintes.get(a.name)}
-    return par_mois, fichiers
+    # Une seule preuve par document et envoi, quel que soit le nombre de justificatifs.
+    # La création date la copie, y compris si le serveur accepte le courriel après une reprise.
+    complements = frappe.db.sql("""
+        SELECT p.document_type, p.document_name, p.mois_piece, p.date_piece AS date,
+               p.reference, p.tiers, IF(p.ttc_connu, p.ttc, NULL) AS ttc, p.creation
+          FROM `tabBRS Envoi Piece` p
+          JOIN `tabBRS Envoi Comptable` e ON e.name = p.parent
+         WHERE p.parenttype = %s AND p.parentfield = 'pieces' AND p.impression = 1
+           AND e.statut IN %s
+    """, (DOCTYPE, STATUTS_PARTIS), as_dict=True)
+    return par_mois, fichiers, complements
 
 
-def _statuts_des_absentes(contenus: dict, pieces: dict) -> dict:
+def _statuts_des_absentes(contenus: dict, pieces: dict, complements=()) -> dict:
     """{ cle -> docstatus (None si supprimee) } des pieces parties qu'aucun mois ne liste plus."""
     du_jour = {M_envois.cle(p) for liste in pieces.values() for p in liste}
     absentes = {}
-    for c in contenus.values():
-        if c.get("methode") != M_envois.METHODE_MANIFESTE:
-            continue
-        for e in M_envois.entrees(c):
-            k = M_envois.cle(e)
-            if k[0] and k[1] and k not in du_jour:
-                absentes.setdefault(k[0], set()).add(k[1])
+    remises = (e for c in contenus.values() if c.get("methode") == M_envois.METHODE_MANIFESTE
+               for e in M_envois.entrees(c))
+    for e in chain(remises, complements):
+        k = M_envois.cle(e)
+        if k[0] and k[1] and k not in du_jour:
+            absentes.setdefault(k[0], set()).add(k[1])
     statuts = {}
     for doctype, noms in absentes.items():
         if doctype not in ("Journal Entry", "Purchase Invoice", "Payment Entry", "Sales Invoice"):
@@ -570,7 +636,7 @@ def etat_des_envois() -> dict:
     dernier_clos = periode.normaliser(None)
     mois_controles = M_envois.mois_a_controler(dernier_clos)
     _actualiser_reprises()
-    envois, fichiers = _envois_prouves(mois_controles)
+    envois, fichiers, complements = _envois_prouves(mois_controles)
     contenus = {}
     for nom, f in fichiers.items():
         try:
@@ -584,7 +650,8 @@ def etat_des_envois() -> dict:
         "BRS Dossier Retardataire", fields=["document_type", "document_name", "parent"],
         limit_page_length=0)}
     res = M_envois.bilan(mois_controles, pieces, envois, contenus, rattachements,
-                         statuts=_statuts_des_absentes(contenus, pieces))
+                         statuts=_statuts_des_absentes(contenus, pieces, complements),
+                         complements=complements)
     for m in res["mois"]:
         m["libelle"] = periode.libelle(m["mois"])
         if m.get("date_envoi"):

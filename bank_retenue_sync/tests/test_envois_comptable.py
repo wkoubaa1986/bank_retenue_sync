@@ -309,6 +309,57 @@ class TestBilan(unittest.TestCase):
         self.assertEqual(b["mois"], [])
 
 
+class TestBilanComplements(unittest.TestCase):
+    def test_sept_certificats_recuperes_sans_fausser_les_mois(self):
+        mois = V.mois_a_controler("2026-11", "2026-08")
+        pieces, complements = {}, []
+        for m, n in zip(mois, [3, 3, 1, 0]):
+            pieces[m] = [_p(m + str(i), m, V.FAMILLE_CERTIFICAT) for i in range(n)]
+            complements.extend(dict(p, mois_piece=m, creation="2026-12-17") for p in pieces[m])
+        envois = {m: _envoi(m) for m in mois}
+        contenus = {m: _contenu("2026-12-01") for m in mois}
+        self.assertEqual(V.bilan(mois, pieces, envois, contenus)["nb_manquantes"], 7)
+        complements.append(dict(_p("HORS", "2026-05"), mois_piece="2026-05", creation="2026-12-17"))
+        b = V.bilan(mois, pieces, envois, contenus, complements=complements)
+        self.assertTrue(b["vert"])
+        self.assertEqual(b["nb_disparues"], 0)
+        self.assertEqual(b["nb_manquantes"], 0)
+        del envois["2026-11"]
+        b = V.bilan(mois, pieces, envois, contenus, complements=complements)
+        self.assertEqual(b["mois_a_envoyer"], ["2026-11"])
+        self.assertEqual(b["nb_manquantes"], 0)
+
+    def test_derniere_copie_du_ttc_y_compris_zero_et_inconnu(self):
+        mois = "2026-08"
+        def bilan(montant, date):
+            return V.bilan([mois], {mois: [_p("PI")]}, {mois: _envoi("Z")},
+                           {"Z": _contenu("2026-10-01", [_e("PI")])},
+                           complements=[dict(_p("PI", ttc=montant), creation=date, mois_piece=mois)])
+        self.assertTrue(bilan(0, "2026-09-01")["vert"])
+        self.assertTrue(bilan(None, "2026-12-01")["vert"])
+        b = bilan(0, "2026-12-01")
+        self.assertEqual(b["nb_modifiees"], 1)
+        self.assertEqual(b["mois"][0]["lignes"][0]["ttc_envoye"], 0)
+
+    def test_facture_complementaire_renumerotee_ou_ttc_inconnu(self):
+        p = _p("S", famille=V.FAMILLE_FACTURE)
+        for ttc, nombre in [(100, 1), (None, 0)]:
+            b = V.bilan(["2026-08"], {"2026-08": [p]}, {"2026-08": _envoi("Z")},
+                        {"Z": _contenu("2026-10-01")},
+                        complements=[dict(p, reference="FAC", ttc=ttc, mois_piece="2026-08")])
+            self.assertEqual(b["nb_modifiees"], nombre)
+            self.assertEqual(b["nb_manquantes"], 0)
+
+    def test_annulation_signalee_une_fois_sur_le_mois_de_la_piece(self):
+        mois = ["2026-08", "2026-11"]
+        p = dict(_p("PAY", famille=V.FAMILLE_CERTIFICAT), mois_piece=mois[0])
+        b = V.bilan(mois, {}, {m: _envoi(m) for m in mois}, {m: _contenu(m) for m in mois},
+                    complements=[p, p, dict(_p("HORS"), mois_piece=mois[1], ttc=None)])
+        self.assertEqual(b["nb_disparues"], 1)
+        self.assertEqual(b["mois"][0]["lignes"][0]["famille"], V.FAMILLE_CERTIFICAT)
+        self.assertEqual(b["mois"][1]["lignes"], [])
+
+
 class TestReglesSimples(unittest.TestCase):
 
     def test_mois_a_controler_passe_l_annee(self):
@@ -475,7 +526,7 @@ class TestFileSMTP(unittest.TestCase):
     def setUp(self):
         self.f = self.enterContext(mock.patch.object(E, "frappe"))
         self.marquer = self.enterContext(mock.patch.object(E.C, "enregistrer_envoi"))
-        self.envoi = frappe._dict(name="ENV", mois="2026-08", statut="En cours", envoye_par="auteur",
+        self.envoi = frappe._dict(name="ENV", mois="2026-08", fichier="ZIP", statut="En cours", envoye_par="auteur",
                                   constitue_le=datetime(2026, 9, 8))
         self.envoi.db_set = self.envoi.update
         self.file = frappe._dict(name="Q", message_id="id", recipients=[frappe._dict(recipient="a@x.tn")],
@@ -592,7 +643,7 @@ class TestLienEtPreuve(unittest.TestCase):
         archive = frappe._dict(name="F", file_name="Dossier facturation 2026-08 (20260901-1300).zip",
                                creation="2026-09-01")
         with mock.patch.object(E.M_dossier, "archives", return_value=[archive]):
-            envois, fichiers = E._envois_prouves(["2026-08"])
+            envois, fichiers, _ = E._envois_prouves(["2026-08"])
         self.assertEqual(envois["2026-08"]["preuve"], "email")
         self.assertEqual(fichiers["F"]["empreintes"], {"abc"})
 

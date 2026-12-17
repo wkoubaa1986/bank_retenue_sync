@@ -7,7 +7,7 @@
 {% if ouvrir_lien %}
 <script>
   // Le fragment ne passe jamais dans l'URL demandée au serveur. Ce premier POST affiche
-  // seulement les informations du dossier. Seul le clic suivant demande le ZIP.
+  // seulement les informations de l’envoi. Seul le clic suivant demande un fichier.
   (() => {
     const cle = new URLSearchParams(location.hash.slice(1)).get("cle");
     if (!cle) return;
@@ -34,19 +34,32 @@
     <p>Ouvrez le lien complet reçu par e-mail pour consulter le dossier.</p>
     <noscript>Activez JavaScript pour ouvrir le lien personnel.</noscript>
   {% elif not raison %}
-    <h2 style="margin:0 0 16px">Dossier de facturation — {{ libelle | e }}</h2>
-    <p style="margin:0 0 4px">Factures de vente (PDF), liste des charges et justificatifs, identification bancaire, caisse.</p>
-    <p style="color:#6b7280;font-size:13px;margin:0 0 24px">
-      Fichier : {{ nom_fichier | e }} · {{ taille | e }}<br>
-      Constitué le {{ constitue_le | e }} · lien valable jusqu’au {{ expire_le | e }}
-    </p>
-    <form method="POST" action="{{ action }}">
-      <input type="hidden" name="cle" value="{{ cle | e }}">
-      <input type="hidden" name="csrf_token" value="{{ jeton_session | e }}">
-      <button type="submit" style="background:#1f6feb;color:#fff;border:0;padding:12px 22px;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer">
-        Télécharger le dossier
-      </button>
-    </form>
+    {% macro bouton(texte, identifiant="") %}
+      <form method="POST" action="{{ action | e }}" style="margin:6px 0">
+        <input type="hidden" name="cle" value="{{ cle | e }}">
+        <input type="hidden" name="csrf_token" value="{{ jeton_session | e }}">
+        {% if identifiant %}<input type="hidden" name="piece" value="{{ identifiant | e }}">{% endif %}
+        <button type="submit" style="max-width:100%;overflow-wrap:anywhere;white-space:normal;text-align:left;background:#1f6feb;color:#fff;border:0;padding:10px 16px;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer">
+          {{ texte | e }}
+        </button>
+      </form>
+    {% endmacro %}
+    <h2 style="margin:0 0 8px">{% if nom_fichier %}Dossier de facturation — {{ libelle | e }}{% else %}Pièces complémentaires{% endif %}</h2>
+    <p style="color:#6b7280;font-size:13px">Lien valable jusqu’au {{ expire_le | e }}</p>
+    {% if nom_fichier %}
+      <p>Factures de vente (PDF), liste des charges et justificatifs, identification bancaire, caisse.</p>
+      <p style="font-size:13px">{{ nom_fichier | e }} · {{ taille | e }}<br>Constitué le {{ constitue_le | e }}</p>
+      {{ bouton("Télécharger le dossier") }}
+      {% if pieces %}<h3 style="margin-top:24px">Pièces complémentaires</h3>{% endif %}
+    {% endif %}
+    {% for p in pieces %}
+      <section style="border-top:1px solid #e3e6ea;margin-top:16px;padding-top:12px;overflow-wrap:anywhere">
+        <b>{{ p.libelle | e }} · {{ p.nom | e }}</b> · {{ p.date | e }}
+        {% for f in p.fichiers %}
+          {{ bouton(("Impression · " if f.impression else "Justificatif · ") ~ f.nom ~ " · " ~ f.taille, f.id) }}
+        {% endfor %}
+      </section>
+    {% endfor %}
   {% elif raison == "expire" %}
     <h2 style="margin:0 0 12px">Ce lien a expiré</h2>
     <p>Répondez à l’e-mail reçu : un nouveau lien vous sera envoyé.</p>

@@ -28,9 +28,13 @@ def get_context(context):
     if envoi and not raison:
         context.cle = frappe.form_dict.get("cle")
         context.libelle = periode.libelle(envoi.mois)
-        context.taille = E._taille_lisible(envoi.taille)
-        context.constitue_le = format_datetime(envoi.constitue_le, "dd/MM/yyyy HH:mm")
+        context.pieces = E.fichiers_des_pieces(envoi)
+        if envoi.fichier:
+            context.taille = E._taille_lisible(envoi.taille)
+            context.constitue_le = format_datetime(envoi.constitue_le, "dd/MM/yyyy HH:mm")
+            context.nom_fichier = envoi.nom_fichier
+        else:
+            context.nom_fichier = ""
         context.expire_le = format_datetime(envoi.expire_le, "dd/MM/yyyy")
-        context.nom_fichier = envoi.nom_fichier
         context.action = "/api/method/bank_retenue_sync.api.envoi_comptable.telecharger"
     return context
