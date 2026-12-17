@@ -1626,6 +1626,13 @@ class FacturationMensuelle {
   _deja_envoyee(r) {
     const d = r.deja_envoyee;
     if (!d) return "";
+    if (d.par === "journal") {
+      // Partie ELLE-MÊME par le journal des envois (pièce en plus, envoi manuel retrouvé).
+      const le = d.le ? frappe.datetime.str_to_user(d.le).split(" ")[0] : "";
+      return `<div style="font-size:12px;margin-top:2px;"><span class="fm-badge ok">déjà envoyée</span>
+      <span class="muted">${le ? `le ${this._esc(le)}, ` : ""}envoi ${this._lien("BRS Envoi Comptable", d.envoi)} — ${
+        r.rattachee ? "à détacher, sinon le comptable l’aura deux fois" : "ne pas rattacher"}</span></div>`;
+    }
     return `<div style="font-size:12px;margin-top:2px;"><span class="fm-badge ok">déjà envoyée</span>
       <span class="muted">sous ${this._lien(d.document_type, d.document_name)}${
         d.par === "justificatif" ? " (même justificatif)" : ""} — écriture refaite : ${

@@ -237,6 +237,26 @@ def deja_remise(candidat: dict, entrees_archive: list[dict]) -> dict | None:
     return None
 
 
+def deja_partie_au_journal(candidat: dict, journal: dict) -> dict | None:
+    """L'envoi du journal qui a déjà porté cette retardataire elle-même, sinon None.
+
+    17/12/2026 : le manifeste ne dit que ce que les ZIP portent. Une charge peut aussi être partie
+    par le journal des envois au comptable : une « pièce en plus » envoyée seule, ou un envoi manuel
+    retrouvé dans la boîte mail. C'est le cas des cinq charges de juillet ressaisies après le ZIP,
+    qui figurent dans sa liste des charges. Le bandeau la comptait partie, mais le vivier la
+    proposait encore au dossier de novembre : la rattacher l'aurait envoyée deux fois.
+
+    Fonction pure. `journal` : { cle_voucher -> {"envoi", "le"} }, les pièces des envois acceptés.
+    """
+    cle = cle_voucher(candidat.get("document_type"), candidat.get("document_name"))
+    e = (journal or {}).get(cle)
+    if not e:
+        return None
+    return {"document_type": candidat.get("document_type"), "document_name": candidat.get("document_name"),
+            "reference": candidat.get("reference_export") or candidat.get("reference") or candidat.get("ref"),
+            "par": "journal", "envoi": e.get("envoi"), "le": e.get("le")}
+
+
 def deja_parties_avec_le_renvoi(lignes, mois: str, cles_envoyees, envoyes) -> list:
     """Les retardataires de `mois` jointes au BROUILLON d'un autre mois, et que le ZIP renvoye porte.
 

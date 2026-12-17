@@ -612,12 +612,39 @@ def _pool_retardataires(nb_mois: int = NB_MOIS_RETARDS) -> list:
     # candidates sur sept). On le lit dans le manifeste de l'archive envoyee et on le DIT ; la
     # ligne reste visible, decochee, et ne compte plus comme manque.
     entrees_par_mois = {}
+    journal = _pieces_du_journal() if retards else {}
     for l in retards:
         mois = l.get("mois_origine")
         if mois not in entrees_par_mois:
             entrees_par_mois[mois] = _entrees_archive_envoyee(mois, envois.get(mois))
-        l["deja_envoyee"] = M_retards.deja_remise(l, entrees_par_mois[mois])
+        # Partie sous une autre pièce (manifeste), ou elle-même par le journal des envois (17/12/2026).
+        l["deja_envoyee"] = (M_retards.deja_remise(l, entrees_par_mois[mois])
+                             or M_retards.deja_partie_au_journal(l, journal))
     return retards
+
+
+def _pieces_du_journal() -> dict:
+    """{ cle_voucher -> {envoi, le} } des pièces portées par un envoi accepté au comptable : une
+    « pièce en plus », ou une ligne d'envoi manuel inscrite d'après la boîte mail. Voir
+    `retards.deja_partie_au_journal`. Illisible : rien, on ne prétend jamais qu'une pièce est partie."""
+    from bank_retenue_sync.api.envoi_comptable import DOCTYPE, STATUTS_PARTIS
+
+    try:
+        lignes = frappe.db.sql("""
+            SELECT p.document_type, p.document_name, e.name AS envoi, e.envoye_le AS le
+              FROM `tabBRS Envoi Piece` p
+              JOIN `tabBRS Envoi Comptable` e ON e.name = p.parent
+             WHERE p.parenttype = %s AND p.parentfield = 'pieces' AND e.statut IN %s
+             ORDER BY e.envoye_le
+        """, (DOCTYPE, STATUTS_PARTIS), as_dict=True)
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Facturation mensuelle : journal des envois illisible")
+        return {}
+    out = {}
+    for r in lignes:
+        out.setdefault(M_retards.cle_voucher(r.document_type, r.document_name),
+                       {"envoi": r.envoi, "le": str(r.le) if r.le else None})
+    return out
 
 
 def _entrees_archive_envoyee(mois: str, date_envoi) -> list:
