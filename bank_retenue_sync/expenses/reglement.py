@@ -22,7 +22,7 @@ DEUX INVARIANTS A NE PAS PERDRE
 2. **La piece jointe suit** : le PDF de la facture est attache a l'ecriture de l'etape 1. La
    supprimer sans recopier ses fichiers perdrait le justificatif.
 
-/!\ LE LIBELLE BANCAIRE NE DIT PAS « ARAMEX »
+⚠ LE LIBELLE BANCAIRE NE DIT PAS « ARAMEX »
 ---------------------------------------------
 Le virement emis apparait au releve en **`VIR TN AUTRE BQ`**, sans nom de beneficiaire — comme les
 salaires. Le MONTANT est le seul discriminant. On ne se contente donc pas de lui : le rapprochement
@@ -276,6 +276,48 @@ def _valeur(ligne, champ):
     return getattr(ligne, champ, None)
 
 
+def liee_aux_achats(ecriture) -> bool:
+    """Annuler cette écriture rouvrirait les factures qu'elle règle."""
+    return any(_valeur(a, "reference_type") == "Purchase Invoice" for a in ecriture.accounts)
+
+
+def transferer_traite_fournisseur(ordre, mouvement):
+    """L'ordre est verrouillé par l'appelant. Ne toucher ni aux factures ni à leur règlement."""
+    source = frappe.get_doc("Journal Entry", ordre.journal_entry, for_update=True)
+    traite = cycle("traite")
+    montant = flt(ordre.montant, 3)
+    credits = [(a.account, flt(a.credit_in_account_currency, 3)) for a in source.accounts
+               if flt(a.credit_in_account_currency, 3)]
+    if (source.docstatus != 1 or not liee_aux_achats(source)
+            or credits != [(traite["compte"], montant)] or montant <= 0
+            or flt(mouvement["debit"], 3) != montant):
+        raise ValueError("Le débit, l’ordre et la traite fournisseur ne concordent pas.")
+
+    date = getdate(mouvement["date"])
+    banque = mouvement.get("compte_banque")
+    if not banque and mouvement.get("banque"):
+        from bank_retenue_sync.facturation.reglement import compte_de_la_banque
+
+        banque = compte_de_la_banque(mouvement["banque"])
+    banque = banque or ordre.compte_banque or BANK_ACCOUNT
+    reference = reference_sans_suffixe(mouvement.get("reference"))
+    remarque = f"Débit de la traite n° {source.cheque_no} — ordre {ordre.name} — règlement {source.name}"
+    transfert = journal.build_journal_entry(
+        source.company, date, [{"account": traite["compte"], "debit": montant},
+                               {"account": banque, "credit": montant}],
+        remark=_remarque_reglee(remarque, reference) if reference else remarque,
+        cheque_no=source.cheque_no, cheque_date=date, mode_of_payment=traite["mode_paiement"])
+    # ERPNext interdit une référence de journal au débit d'un compte d'actif.
+    # Le libellé et la période de l'ordre gardent dans tous les cas la référence initiale.
+    if frappe.get_cached_value("Account", traite["compte"], "root_type") != "Asset":
+        transfert.accounts[0].reference_type = "Journal Entry"
+        transfert.accounts[0].reference_name = source.name
+    transfert.insert(ignore_permissions=True)
+    if journal._auto_submit_enabled():
+        transfert.submit()
+    return transfert
+
+
 def regler(facture: dict, mouvement: dict, insert: bool = True,
            cle: str = "aramex") -> dict:
     """Remplace l'ecriture sur Crediteurs par son equivalent sur la banque.
@@ -283,6 +325,8 @@ def regler(facture: dict, mouvement: dict, insert: bool = True,
     La date de comptabilisation de l'ancienne est REPRISE telle quelle : c'est l'invariant.
     """
     ancienne = frappe.get_doc("Journal Entry", facture["name"])
+    if liee_aux_achats(ancienne):
+        raise ValueError("Une écriture liée à une facture d’achat ne peut pas être remplacée.")
     reference = reference_sans_suffixe(mouvement.get("reference"))
     company = ancienne.company
     montant = facture["montant"]

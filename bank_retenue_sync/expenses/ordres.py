@@ -91,6 +91,27 @@ def ordre_en_attente_pour(m: dict, ordres: list = None, fenetre: int = FENETRE_J
     return None
 
 
+def _confirmer_traite_fournisseur(ordre, mouvement, valeurs, detail):
+    """Transfert et confirmation en une transaction, même si deux passages se croisent."""
+    from bank_retenue_sync.expenses import reglement
+
+    actuel = frappe.get_doc(DOCTYPE, ordre.name, for_update=True)
+    if actuel.statut != STATUT_ATTENTE:
+        return False
+    frappe.db.savepoint("traite_fournisseur")
+    try:
+        if (actuel.journal_entry != ordre.journal_entry or actuel.date_prevue != ordre.date_prevue
+                or actuel.type_depense != ordre.type_depense):
+            raise ValueError("Ordre modifié pendant le rapprochement.")
+        transfert = reglement.transferer_traite_fournisseur(actuel, mouvement)
+        frappe.db.set_value(DOCTYPE, ordre.name, dict(valeurs, journal_entry=transfert.name))
+        detail.update(je=transfert.name, je_anticipee=ordre.journal_entry)
+    except Exception as exc:
+        frappe.db.rollback(save_point="traite_fournisseur")
+        detail.update(statut=STATUT_ATTENTE, erreur_reglement=str(exc)[:160])
+    return True
+
+
 def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
                          regler_ecritures: bool = True) -> dict:
     """Confronte les ordres en attente aux debits du releve.
@@ -103,6 +124,8 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
     notes d'honoraire (cf. expenses/reglement.py), a une difference pres qui le rend plus sur :
     ici le rapprochement est deja fait (l'ordre porte le lien vers l'ecriture ET vers le
     mouvement), la ou `reglement` doit le retrouver par le seul montant.
+    Exception : une traite affectée à des factures d'achat reste en place. Un transfert
+    distinct solde le découvert au jour du débit, sans annuler le règlement fournisseur.
     Le passer a False rend a cette fonction son ancien contrat : ne toucher qu'aux statuts.
     """
     from bank_retenue_sync.bank import registry
@@ -111,7 +134,12 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
     debits = [m for m in (movements or []) if flt(m.get("debit"), 3) and m.get("date")]
     ordres = ordres_en_attente()
     out = {"vires": 0, "ecarts": 0, "en_attente": 0, "detail": []}
+    # Au passage suivant, un débit déjà confirmé ne doit pas solder un second ordre.
     consommes = set()
+    if ordres and debits:
+        consommes.update(frappe.db.get_all(
+            DOCTYPE, filters={"statut": STATUT_VIRE, "mouvement": ["is", "set"]},
+            pluck="mouvement", limit_page_length=0))
 
     for o in ordres:
         prevue = getdate(o.date_prevue)
@@ -119,25 +147,38 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
         candidats = [
             m for m in debits
             if debut <= getdate(m["date"]) <= fin
-            and registry.movement_key(m) not in consommes
+            and registry.movement_key(m, m.get("banque")) not in consommes
         ]
         exacts = [m for m in candidats
                   if abs(flt(m["debit"], 3) - flt(o.montant, 3)) <= TOLERANCE_MONTANT]
+        sur_factures = False
+        if exacts and regler_ecritures and o.type_depense == "Traite bancaire" and o.journal_entry:
+            sur_factures = frappe.db.exists("Journal Entry Account", {
+                "parent": o.journal_entry, "reference_type": "Purchase Invoice"})
+        if sur_factures:
+            # Un transfert de deux lignes doit solder exactement le découvert, au millime.
+            exacts = [m for m in exacts if flt(m["debit"], 3) == flt(o.montant, 3)]
 
         if exacts:
             # Le plus proche de la date prevue : deux salaires du meme montant ne peuvent pas
             # exister, mais deux echeances du meme montant a un mois d'ecart, si.
             m = min(exacts, key=lambda x: abs((getdate(x["date"]) - prevue).days))
-            cle = registry.movement_key(m)
+            cle = registry.movement_key(m, m.get("banque"))
             consommes.add(cle)
-            frappe.db.set_value(DOCTYPE, o.name, {
+            valeurs = {
                 "statut": STATUT_VIRE,
                 "mouvement": cle if frappe.db.exists("BRS Bank Movement", cle) else None,
                 "date_virement": m["date"], "montant_virement": flt(m["debit"], 3), "ecart": 0,
-            })
-            out["vires"] += 1
+            }
             detail = {"ordre": o.name, "statut": STATUT_VIRE,
                       "libelle": o.libelle, "date": str(m["date"])}
+            if sur_factures:
+                if _confirmer_traite_fournisseur(o, m, valeurs, detail):
+                    out["vires" if detail["statut"] == STATUT_VIRE else "en_attente"] += 1
+                    out["detail"].append(detail)
+                continue
+            frappe.db.set_value(DOCTYPE, o.name, valeurs)
+            out["vires"] += 1
             if regler_ecritures and o.journal_entry and frappe.db.exists(
                     "Journal Entry", o.journal_entry):
                 try:
