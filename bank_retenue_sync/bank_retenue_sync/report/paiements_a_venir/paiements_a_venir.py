@@ -7,14 +7,15 @@ qu'il faut voir pour la tresorerie et pour controler le releve le jour venu.
 
 Source : les ordres de paiement (BRS Ordre de Paiement) de type « Traite bancaire », statut
 « En attente », poses par customization_app.caisse_depenses a la saisie de la traite. Quand le
-debit parait au releve dans la fenetre de l'echeance, l'identification bancaire passe l'ordre a
-« Vire » et recree l'ecriture sur Zitouna : la ligne disparait d'elle-meme.
+débit est identifié sur la banque prévue, la confirmation passe l'ordre à « Vire ».
 """
 from __future__ import annotations
 
 import frappe
 from frappe import _
 from frappe.utils import flt, getdate, nowdate
+
+from bank_retenue_sync.expenses.reglement import BANK_ACCOUNT
 
 DOCTYPE = "BRS Ordre de Paiement"
 TYPE_TRAITE = "Traite bancaire"
@@ -45,7 +46,7 @@ def _traites_a_echoir(filters) -> list:
     rows = frappe.db.get_all(DOCTYPE, filters=conditions, limit_page_length=0,
                              order_by="date_prevue asc",
                              fields=["name", "libelle", "montant", "date_prevue",
-                                     "beneficiaire", "journal_entry", "creation"])
+                                     "beneficiaire", "journal_entry", "creation", "compte_banque"])
     aujourdhui = getdate(nowdate())
     out = []
     for r in rows:
@@ -56,6 +57,7 @@ def _traites_a_echoir(filters) -> list:
             "dans": (getdate(r.date_prevue) - aujourdhui).days if r.date_prevue else 0,
             "reference": r.libelle,
             "beneficiaire": r.beneficiaire or _("(fournisseur)"),
+            "compte_banque": r.compte_banque or BANK_ACCOUNT,
             "montant": flt(r.montant, 3),
             "journal_entry": r.journal_entry,
             "ordre": r.name,
@@ -68,6 +70,8 @@ def _colonnes() -> list:
     return [
         {"fieldname": "echeance", "label": _("Échéance"), "fieldtype": "Date", "width": 100},
         {"fieldname": "dans", "label": _("Dans (j)"), "fieldtype": "Int", "width": 80},
+        {"fieldname": "compte_banque", "label": _("Banque"), "fieldtype": "Link",
+         "options": "Account", "width": 205},
         {"fieldname": "reference", "label": _("Traite"), "fieldtype": "Data", "width": 360},
         {"fieldname": "beneficiaire", "label": _("Bénéficiaire"), "fieldtype": "Data",
          "width": 170},

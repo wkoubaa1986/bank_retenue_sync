@@ -203,7 +203,8 @@ def registry_as_movements(date_from=None, date_to=None, categorie=None, sens=Non
     HORS LIGNE : sans tej-bank-service joignable, le registre devient la source de mouvements.
     Indispensable ici, ou le microservice tourne dans un autre devcontainer.
 
-    `banque` : Zitouna par defaut — tous les flux historiques lisent ici et ne doivent voir qu'elle.
+    `banque` : Zitouna par défaut. Une lecture explicitement ciblée garde sa banque
+    pour que la clé du mouvement et le compte de l'ordre soient vérifiés ensemble.
     """
     filters = filtre_banque(banque)
     if date_from:
@@ -217,8 +218,10 @@ def registry_as_movements(date_from=None, date_to=None, categorie=None, sens=Non
     rows = frappe.db.get_all(
         DOCTYPE, filters=filters, limit_page_length=0, order_by="date asc, creation asc",
         fields=["date", "date_valeur", "operation", "reference", "debit", "credit"])
+    origine = {"banque": banque} if banque else {}
     return [
         {
+            **origine,
             "date": r.date,
             "date_valeur": r.date_valeur,
             "operation": r.operation or "",

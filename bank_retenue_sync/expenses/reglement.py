@@ -281,32 +281,72 @@ def liee_aux_achats(ecriture) -> bool:
     return any(_valeur(a, "reference_type") == "Purchase Invoice" for a in ecriture.accounts)
 
 
-def transferer_traite_fournisseur(ordre, mouvement):
-    """L'ordre est verrouillé par l'appelant. Ne toucher ni aux factures ni à leur règlement."""
-    source = frappe.get_doc("Journal Entry", ordre.journal_entry, for_update=True)
+def compte_debit_traite(ordre, mouvement):
+    """Vérifie le registre, son éventuel compte explicite et le compte attendu."""
+    from bank_retenue_sync.bank import registry
+    from bank_retenue_sync.facturation.reglement import compte_de_la_banque
+
+    banque = mouvement.get("banque") or registry.BANQUE_DEFAUT
+    if banque not in registry.BANQUES:
+        return None
+    compte = compte_de_la_banque(banque)
+    if ((ordre.get("compte_banque") or BANK_ACCOUNT) == compte
+            and (mouvement.get("compte_banque") or compte) == compte):
+        return compte
+
+
+def _verifier_traite(ordre, mouvement, source):
     traite = cycle("traite")
     montant = flt(ordre.montant, 3)
+    banque = compte_debit_traite(ordre, mouvement)
     credits = [(a.account, flt(a.credit_in_account_currency, 3)) for a in source.accounts
                if flt(a.credit_in_account_currency, 3)]
-    if (source.docstatus != 1 or not liee_aux_achats(source)
-            or credits != [(traite["compte"], montant)] or montant <= 0
-            or flt(mouvement["debit"], 3) != montant):
-        raise ValueError("Le débit, l’ordre et la traite fournisseur ne concordent pas.")
+    if (not banque or source.docstatus != 1 or montant <= 0 or flt(mouvement["debit"], 3) != montant
+            or (traite["compte"], montant) not in credits):
+        raise ValueError("Le débit, l’ordre et la traite ne concordent pas.")
+    return banque, len(credits)
 
+
+def transferer_traite_fournisseur(ordre, mouvement, source=None):
+    """Conserve le règlement des factures et ses références."""
+    source = source or frappe.get_doc("Journal Entry", ordre.journal_entry, for_update=True)
+    banque, nb_credits = _verifier_traite(ordre, mouvement, source)
+    if not liee_aux_achats(source) or nb_credits != 1:
+        raise ValueError("Vérifiez les crédits du règlement fournisseur.")
+    return _transferer_traite(ordre, mouvement, source, banque, source.cheque_no)
+
+
+def regler_traite(ordre, mouvement):
+    """L'ordre est verrouillé. Une dépense simple conserve son cycle historique."""
+    source = frappe.get_doc("Journal Entry", ordre.journal_entry, for_update=True)
+    if liee_aux_achats(source):
+        return transferer_traite_fournisseur(ordre, mouvement, source).name
+    banque, nb_credits = _verifier_traite(ordre, mouvement, source)
+    if nb_credits == 1:
+        montant = flt(ordre.montant, 3)
+        return regler({"name": source.name, "montant": montant}, dict(mouvement, compte_banque=banque),
+                      insert=True, cle="traite")["je"]
+
+    # Recréer toute la dépense au premier débit supprimerait les autres crédits
+    # du découvert et casserait les liens de leurs ordres vers la même écriture.
+    journal_source, _, numero = (ordre.periode or "").partition("|")
+    if journal_source != source.name or not numero.isdigit():
+        raise ValueError("Numéro de traite absent de l’ordre fractionné.")
+    return _transferer_traite(ordre, mouvement, source, banque, numero).name
+
+
+def _transferer_traite(ordre, mouvement, source, banque, numero):
+    """Ne toucher ni aux factures ni aux autres parts du règlement."""
+    traite = cycle("traite")
+    montant = flt(ordre.montant, 3)
     date = getdate(mouvement["date"])
-    banque = mouvement.get("compte_banque")
-    if not banque and mouvement.get("banque"):
-        from bank_retenue_sync.facturation.reglement import compte_de_la_banque
-
-        banque = compte_de_la_banque(mouvement["banque"])
-    banque = banque or ordre.compte_banque or BANK_ACCOUNT
     reference = reference_sans_suffixe(mouvement.get("reference"))
-    remarque = f"Débit de la traite n° {source.cheque_no} — ordre {ordre.name} — règlement {source.name}"
+    remarque = f"Débit de la traite n° {numero} — ordre {ordre.name} — règlement {source.name}"
     transfert = journal.build_journal_entry(
         source.company, date, [{"account": traite["compte"], "debit": montant},
                                {"account": banque, "credit": montant}],
         remark=_remarque_reglee(remarque, reference) if reference else remarque,
-        cheque_no=source.cheque_no, cheque_date=date, mode_of_payment=traite["mode_paiement"])
+        cheque_no=numero, cheque_date=date, mode_of_payment=traite["mode_paiement"])
     # ERPNext interdit une référence de journal au débit d'un compte d'actif.
     # Le libellé et la période de l'ordre gardent dans tous les cas la référence initiale.
     if frappe.get_cached_value("Account", traite["compte"], "root_type") != "Asset":
