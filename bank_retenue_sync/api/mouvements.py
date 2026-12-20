@@ -1,7 +1,7 @@
-"""API de la page « Identification bancaire ».
+r"""API de la page « Identification bancaire ».
 
-Toutes les valeurs affichees viennent d'ici : le JS ne fait que du rendu. Les ecritures creees le
-sont toujours en BROUILLON.
+Toutes les valeurs affichees viennent d'ici : le JS ne fait que du rendu. La confirmation
+d'une traite suit le même réglage de soumission que la reconnaissance automatique.
 
 /!\ La page ne soumet JAMAIS d'`Encaissement Paiement` : son server script (After Submit, cote
 customization_app) supprime la Payment Entry d'origine dans la branche aramex. La soumission reste
@@ -16,6 +16,7 @@ from frappe import _
 from frappe.utils import flt, get_datetime
 
 from bank_retenue_sync.bank import classify as C, registry, rules as R
+from bank_retenue_sync.expenses import ordres
 
 DOCTYPE = registry.DOCTYPE
 SETTINGS = "Bank Retenue Sync Settings"
@@ -135,6 +136,19 @@ def get_data(date_from=None, date_to=None, statut=None, categorie=None, sens=Non
                              order_by=f"`{order_by}` {order_dir}, creation desc",
                              start=frappe.utils.cint(start),
                              page_length=frappe.utils.cint(page_length) or 100)
+    # Garder le lien vers l'écriture. Les ordres confirmés avant la règle traite_emise
+    # portent eux aussi le numéro de traite et le bénéficiaire.
+    debits = {r.cle: r for r in rows if r.sens == "Debit" and not r.ignore_manuel}
+    if debits:
+        for ordre in frappe.db.get_all(
+                ordres.DOCTYPE, filters={"statut": ordres.STATUT_VIRE, "type_depense": ordres.TYPE_TRAITE,
+                                         "mouvement": ["in", list(debits)]},
+                fields=["name", "mouvement", "periode", "beneficiaire", "journal_entry", "libelle"],
+                limit_page_length=0):
+            ligne = debits[ordre.mouvement]
+            ligne.ordre_traite = ordre.name
+            if ligne.regle != ordres.REGLE_TRAITE:
+                ligne.raison = ordres.libelle_traite(ordre)
     total = frappe.db.count(DOCTYPE, filters=filters) if not or_filters else len(
         frappe.db.get_all(DOCTYPE, filters=filters, or_filters=or_filters,
                           fields=["name"], limit_page_length=0))
@@ -315,6 +329,24 @@ def _qui_porte(exclure: str) -> dict:
     return out
 
 
+def _traites_candidates(doc):
+    from bank_retenue_sync.expenses import reglement
+    from bank_retenue_sync.facturation.reglement import compte_de_la_banque
+
+    if not ordres.debit_non_identifie(doc) or ordres.ordre_vire(doc.name):
+        return []
+    compte = compte_de_la_banque(doc.banque)
+    traites = []
+    for o in ordres.ordres_en_attente():
+        if o.type_depense != ordres.TYPE_TRAITE or (o.compte_banque or reglement.BANK_ACCOUNT) != compte:
+            continue
+        traites.append(dict(doctype=ordres.DOCTYPE, name=o.name, date=o.date_prevue,
+                            texte=ordres.libelle_traite(o), montant=flt(o.montant, 3),
+                            exact=flt(o.montant, 3) == flt(doc.debit, 3)))
+    # Tri stable : à montant égal, garder l'ordre des échéances.
+    return sorted(traites, key=lambda t: not t["exact"])
+
+
 @frappe.whitelist()
 def candidats_rattachement(cle: str, jours: int = 10) -> dict:
     """Les pieces bancaires du meme sens a ± `jours` du mouvement, pour le dialogue « Rattacher » :
@@ -326,6 +358,13 @@ def candidats_rattachement(cle: str, jours: int = 10) -> dict:
     doc = frappe.get_doc(DOCTYPE, cle)
     jours = frappe.utils.cint(jours) or 10
     montant = flt(doc.montant, 3)
+    resultat = {"mouvement": {"cle": doc.name, "date": doc.date, "operation": doc.operation,
+                              "reference": doc.reference, "montant": montant, "sens": doc.sens,
+                              "statut": doc.statut, "lien_motif": doc.lien_motif, "banque": doc.banque},
+                "traites": _traites_candidates(doc), "candidats": [],
+                "tolerance": E.tolerance(montant), "jours": jours}
+    if doc.banque != registry.BANQUE_DEFAUT or doc.regle == ordres.REGLE_TRAITE:
+        return resultat
     ref = _cle_normalisee(doc.reference)
     deja = registry.pieces_du_lien(doc.lien_pieces)
     deja_noms = {p["name"] for p in deja}
@@ -353,10 +392,8 @@ def candidats_rattachement(cle: str, jours: int = 10) -> dict:
                             abs(c["montant"] - montant) > E.tolerance(montant),
                             c["jours"] if c["jours"] is not None else 99,
                             abs(c["montant"] - montant)))
-    return {"mouvement": {"cle": doc.name, "date": doc.date, "operation": doc.operation,
-                          "reference": doc.reference, "montant": montant, "sens": doc.sens,
-                          "statut": doc.statut, "lien_motif": doc.lien_motif},
-            "candidats": out[:60], "tolerance": E.tolerance(montant), "jours": jours}
+    resultat["candidats"] = out[:60]
+    return resultat
 
 
 @frappe.whitelist()
@@ -375,11 +412,11 @@ def piece_info(doctype: str, name: str) -> dict:
             "texte": " ".join(str(d.get(f) or "") for f in champs[2:4]).strip()[:140]}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def rattacher(cle: str, pieces, motif: str) -> dict:
     """Rattache le mouvement a une ou plusieurs pieces, avec un motif. Reclasse ensuite."""
     _guard(write=True)
-    pieces = registry.pieces_du_lien(pieces)
+    pieces = registry.pieces_du_lien(pieces, types=(*registry.DOCTYPES_RATTACHABLES, ordres.DOCTYPE))
     motif = " ".join(str(motif or "").split())
     if not frappe.db.exists(DOCTYPE, cle):
         frappe.throw(_("Mouvement introuvable."))
@@ -387,6 +424,16 @@ def rattacher(cle: str, pieces, motif: str) -> dict:
         frappe.throw(_("Choisissez au moins une pièce."))
     if len(motif) < 5:
         frappe.throw(_("Dites en quelques mots pourquoi ces pièces correspondent au mouvement."))
+    doc = frappe.get_doc(DOCTYPE, cle, for_update=True)
+    if any(p["doctype"] == ordres.DOCTYPE for p in pieces):
+        if len(pieces) != 1:
+            frappe.throw(_("Choisissez une seule traite, sans autre pièce."))
+        return ordres.rattacher_traite(doc, pieces[0]["name"], motif)
+    if doc.banque != registry.BANQUE_DEFAUT:
+        frappe.throw(_("Sur la BIAT, seule une traite émise peut être rattachée."))
+    ordre = ordres.ordre_vire(cle, verrouiller=True)
+    if ordre and ordre.type_depense == ordres.TYPE_TRAITE:
+        frappe.throw(_("Détachez d’abord la traite confirmée."))
     for p in pieces:
         etat = frappe.db.get_value(p["doctype"], p["name"], "docstatus")
         if etat is None:
@@ -402,10 +449,16 @@ def rattacher(cle: str, pieces, motif: str) -> dict:
             "deja_ailleurs": {p["name"]: porte[p["name"]] for p in pieces if p["name"] in porte}}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def detacher(cle: str) -> dict:
     """Retire le rattachement manuel : la machine reprend la main sur ce mouvement."""
     _guard(write=True)
+    doc = frappe.get_doc(DOCTYPE, cle, for_update=True)
+    ordre = ordres.ordre_vire(cle, verrouiller=True)
+    if ordre and ordre.type_depense == ordres.TYPE_TRAITE:
+        return ordres.detacher_traite(doc, ordre.name)
+    if doc.regle == ordres.REGLE_TRAITE or doc.banque != registry.BANQUE_DEFAUT:
+        frappe.throw(_("Détachement refusé. Aucune traite confirmée ne correspond à ce débit."))
     registry.retirer_lien(cle)
     C.run(persist=True)
     return {"statut": frappe.db.get_value(DOCTYPE, cle, "statut")}

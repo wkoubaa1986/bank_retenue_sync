@@ -129,8 +129,7 @@ class IdentificationBancaire {
     return `bank_retenue_sync.api.mouvements.${fn}`;
   }
 
-  // La banque affichée. Zitouna porte tous les outils de la page ; une autre banque (BIAT) n'a pour
-  // l'instant que la lecture de ses mouvements reconnus, « Ignorer » et le rafraîchissement.
+  // La banque affichée. Sur BIAT, le rattachement se limite aux traites émises.
   _banque() {
     return this.$root.find('[data-f="banque"]').val() || "Zitouna";
   }
@@ -253,7 +252,7 @@ class IdentificationBancaire {
       this._rattacher($(e.currentTarget).attr("data-rattacher"))
     );
     this.$root.on("click", "[data-detacher]", (e) =>
-      this._detacher($(e.currentTarget).attr("data-detacher"))
+      this._detacher($(e.currentTarget).attr("data-detacher"), e.currentTarget.hasAttribute("data-traite"))
     );
     this.$root.on("click", "[data-basculer]", (e) =>
       this._basculer($(e.currentTarget).attr("data-basculer"), $(e.currentTarget).attr("data-piece")));
@@ -1996,9 +1995,14 @@ class IdentificationBancaire {
   _actions_cell(r) {
     const esc = frappe.utils.escape_html;
     const b = [];
+    if (!r.ignore_manuel && (r.ordre_traite || r.regle === "traite_emise")) {
+      return `<div class="ib-act"><button data-detacher="${esc(r.cle)}" data-traite>${__("Détacher")}</button></div>`;
+    }
     if (this._autre_banque()) {
-      // Les rattachements, écritures et encaissements de cette page sont écrits pour le compte Zitouna :
-      // pour une autre banque, on lit et on écarte, rien de plus pour l'instant.
+      if (r.sens === "Debit" && !r.lien_manuel && !r.ignore_manuel && !r.document_name
+          && ["Orphelin", "A verifier"].includes(r.statut)) {
+        b.push(`<button data-rattacher="${esc(r.cle)}" title="${__("Choisir une traite émise sur la BIAT")}">🔗 Rattacher</button>`);
+      }
       // Remise de chèques pas encore encaissée : on peut désigner ses chèques à la main, sans bordereau.
       if (r.regle === "enc_cheque" && !r.ignore_manuel && ["Orphelin", "A verifier"].includes(r.statut)) {
         b.push(`<button data-remise-biat="${esc(r.cle)}" title="${__("Désigner les chèques de cette remise : l'encaissement est créé et soumis")}">Encaisser sans bordereau</button>`);
@@ -2791,33 +2795,42 @@ class IdentificationBancaire {
     });
     const m = r.message || {};
     const mv = m.mouvement || {};
-    const candidats = m.candidats || [];
+    const biat = mv.banque === "BIAT";
+    const traites = m.traites || [];
+    const candidats = [...traites, ...(biat ? [] : m.candidats || [])];
+    const estTraite = (c) => c.doctype === "BRS Ordre de Paiement";
     const choisies = new Map(candidats.filter((c) => c.coche).map((c) => [c.name, c]));
+    const choisir = (c) => {
+      if (estTraite(c) || [...choisies.values()].some(estTraite)) choisies.clear();
+      choisies.set(c.name, c);
+    };
     const money = (v) => format_number(flt(v || 0, 3), null, 3);
     const d = new frappe.ui.Dialog({
-      title: __("Rattacher le mouvement à ses pièces"),
+      title: biat ? __("Rattacher le débit à une traite BIAT") : __("Rattacher le mouvement à ses pièces"),
       size: "extra-large",
       fields: [
         { fieldtype: "HTML", fieldname: "entete" },
         { fieldtype: "HTML", fieldname: "liste" },
-        { fieldtype: "Section Break", label: __("Une pièce absente de la liste ?"), collapsible: 1 },
-        {
-          fieldtype: "Select", fieldname: "autre_type", label: __("Type de pièce"),
-          options: "Journal Entry\nPayment Entry", default: "Journal Entry",
-        },
-        { fieldtype: "Column Break" },
-        {
-          fieldtype: "Dynamic Link", fieldname: "autre_nom", label: __("Pièce"),
-          get_options: () => d.get_value("autre_type"),
-        },
-        { fieldtype: "Column Break" },
-        { fieldtype: "Button", fieldname: "ajouter", label: __("Ajouter à la sélection") },
-        { fieldtype: "Section Break" },
+        ...(biat ? [] : [
+          { fieldtype: "Section Break", label: __("Une pièce absente de la liste ?"), collapsible: 1 },
+          {
+            fieldtype: "Select", fieldname: "autre_type", label: __("Type de pièce"),
+            options: "Journal Entry\nPayment Entry", default: "Journal Entry",
+          },
+          { fieldtype: "Column Break" },
+          {
+            fieldtype: "Dynamic Link", fieldname: "autre_nom", label: __("Pièce"),
+            get_options: () => d.get_value("autre_type"),
+          },
+          { fieldtype: "Column Break" },
+          { fieldtype: "Button", fieldname: "ajouter", label: __("Ajouter à la sélection") },
+          { fieldtype: "Section Break" },
+        ]),
         { fieldtype: "HTML", fieldname: "total" },
         {
           fieldtype: "Small Text", fieldname: "motif", label: __("Motif"), reqd: 1,
           default: mv.lien_motif || "",
-          description: __("Pourquoi ces pièces correspondent à ce mouvement (ex. : un seul paiement Orange pour deux factures)."),
+          description: __("Pourquoi cette sélection correspond-elle au mouvement ?"),
         },
         { fieldtype: "HTML", fieldname: "erreur" },
       ],
@@ -2826,9 +2839,13 @@ class IdentificationBancaire {
         const err = (t) => d.fields_dict.erreur.$wrapper.html(
           `<div style="color:var(--red-600);font-weight:600">${esc(t)}</div>`);
         if (!choisies.size) return err(__("Cochez au moins une pièce."));
+        const traite = [...choisies.values()].find(estTraite);
+        if (traite && (!traite.exact || choisies.size !== 1)) {
+          return err(__("Choisissez une seule traite du montant exact du débit."));
+        }
         if (!(v.motif || "").trim() || v.motif.trim().length < 5) return err(__("Indiquez le motif."));
         const res = await frappe.call({
-          method: this._m("rattacher"),
+          method: this._m("rattacher"), type: "POST",
           args: {
             cle,
             pieces: JSON.stringify([...choisies.values()].map((p) => ({ doctype: p.doctype, name: p.name }))),
@@ -2846,17 +2863,20 @@ class IdentificationBancaire {
           indicator: x.statut === "Identifie" ? "green" : "orange",
         }, 8);
         this.load();
+        if (traite) this._actualiser_solde_traite(biat);
       },
     });
 
     d.fields_dict.entete.$wrapper.html(`
       <div class="ib-rat-mvt">
-        <b>${esc(frappe.datetime.str_to_user(mv.date))}</b> · ${esc(mv.operation || "")}
+        <b>${esc(mv.banque || "Zitouna")} · ${esc(frappe.datetime.str_to_user(mv.date))}</b> · ${esc(mv.operation || "")}
         · <span class="text-muted">${esc(mv.reference || "")}</span>
         · <b>${money(mv.montant)}</b> (${esc(mv.sens === "Debit" ? __("débit") : __("crédit"))})
       </div>
-      <div class="text-muted" style="font-size:12px;margin:4px 0 8px">${__(
-        "Pièces du même sens à ± {0} jours. 🔖 = la pièce cite la référence bancaire du mouvement.", [m.jours || 10])}</div>`);
+      <div class="text-muted" style="font-size:12px;margin:4px 0 8px">
+        ${traites.length ? __("Choisir une traite du montant exact remplace la sélection. Rattacher confirme son débit et crée l’écriture bancaire.") : ""}
+        ${biat ? "" : __("Les autres pièces sont proposées à ± {0} jours. 🔖 indique la référence bancaire.", [m.jours || 10])}
+      </div>`);
 
     const rendre_liste = () => {
       const lignes = [...candidats];
@@ -2865,21 +2885,28 @@ class IdentificationBancaire {
         <div class="ib-rat-wrap"><table class="ib-rat">
           <thead><tr><th></th><th>${__("Date")}</th><th>${__("Pièce")}</th><th class="num">${__("Montant")}</th><th>${__("Libellé")}</th><th></th></tr></thead>
           <tbody>${lignes.map((c) => `<tr class="${choisies.has(c.name) ? "ib-rat-on" : ""}">
-            <td><input type="checkbox" data-piece="${esc(c.name)}" ${choisies.has(c.name) ? "checked" : ""}></td>
-            <td>${c.date ? esc(frappe.datetime.str_to_user(c.date)) : ""}</td>
+            <td><input type="checkbox" data-piece="${esc(c.name)}" ${choisies.has(c.name) ? "checked" : ""}
+              ${estTraite(c) && !c.exact ? "disabled" : ""}></td>
+            <td>${estTraite(c) ? __("Échéance") + " " : ""}${c.date ? esc(frappe.datetime.str_to_user(c.date)) : ""}</td>
             <td><a href="/app/${frappe.router.slug(c.doctype)}/${encodeURIComponent(c.name)}" target="_blank">${esc(c.name)}</a></td>
             <td class="num">${money(c.montant)}</td>
             <td class="ib-rat-txt">${esc(c.party ? c.party + " — " : "")}${esc(c.texte || "")}</td>
-            <td>${c.cite ? `<span class="indicator-pill green" style="font-size:10px">🔖 ${__("cite la référence")}</span>` : ""}${
+            <td>${estTraite(c) ? (c.exact ? __("Montant exact") : __("Montant différent")) : ""}
+              ${c.cite ? `<span class="indicator-pill green" style="font-size:10px">🔖 ${__("cite la référence")}</span>` : ""}${
               c.lie_a ? ` <span class="indicator-pill orange" style="font-size:10px" title="${esc(c.lie_a)}">${__("déjà rattachée")}</span>` : ""}${
               c.docstatus === 0 ? ` <span class="indicator-pill gray" style="font-size:10px">${__("brouillon")}</span>` : ""}</td>
           </tr>`).join("")}</tbody></table></div>`
-        : `<div class="text-muted">${__("Aucune pièce bancaire du même sens à ± {0} jours : ajoutez-la ci-dessous.", [m.jours || 10])}</div>`);
+        : `<div class="text-muted">${biat ? __("Aucune traite BIAT en attente pour ce débit.")
+          : __("Aucune pièce bancaire du même sens à ± {0} jours : ajoutez-la ci-dessous.", [m.jours || 10])}</div>`);
       d.fields_dict.liste.$wrapper.find("[data-piece]").on("change", (e) => {
         const nom = $(e.currentTarget).attr("data-piece");
         const c = lignes.find((x) => x.name === nom);
-        if (e.currentTarget.checked) choisies.set(nom, c); else choisies.delete(nom);
-        $(e.currentTarget).closest("tr").toggleClass("ib-rat-on", e.currentTarget.checked);
+        if (e.currentTarget.checked) choisir(c); else choisies.delete(nom);
+        // Mettre à jour la sélection exclusive sans perdre le défilement ni le focus.
+        d.fields_dict.liste.$wrapper.find("[data-piece]").each((_, casePiece) => {
+          casePiece.checked = choisies.has($(casePiece).attr("data-piece"));
+          $(casePiece).closest("tr").toggleClass("ib-rat-on", casePiece.checked);
+        });
         rendre_total();
       });
     };
@@ -2893,7 +2920,7 @@ class IdentificationBancaire {
         · ${__("mouvement")} <b>${money(mv.montant)}</b>
         · ${__("écart")} <b>${money(ecart)}</b>${choisies.size && Math.abs(ecart) < 0.0005 ? " ✅" : ""}</div>`);
     };
-    d.fields_dict.ajouter.$input.on("click", async () => {
+    if (!biat) d.fields_dict.ajouter.$input.on("click", async () => {
       const doctype = d.get_value("autre_type"), name = d.get_value("autre_nom");
       if (!name) return;
       const info = await frappe.call({ method: this._m("piece_info"), args: { doctype, name } });
@@ -2903,7 +2930,7 @@ class IdentificationBancaire {
         frappe.show_alert({ message: __("{0} est annulée.", [name]), indicator: "red" });
         return;
       }
-      choisies.set(p.name, p);
+      choisir(p);
       d.set_value("autre_nom", "");
       rendre_liste();
       rendre_total();
@@ -2913,12 +2940,19 @@ class IdentificationBancaire {
     d.show();
   }
 
-  _detacher(cle) {
+  _actualiser_solde_traite(biat) {
+    if (biat) this._load_solde_biat();
+    else this._load_solde();
+  }
+
+  _detacher(cle, traite = false) {
     frappe.confirm(
-      __("Retirer le rattachement manuel ? Le mouvement sera reclassé automatiquement."),
+      traite ? __("Annuler le transfert bancaire et remettre la traite en attente ? Les factures restent soldées. La prochaine vérification pourra reconnaître à nouveau ce débit.")
+        : __("Retirer le rattachement manuel ? Le mouvement sera reclassé automatiquement."),
       async () => {
-        await frappe.call({ method: this._m("detacher"), args: { cle }, freeze: true });
+        await frappe.call({ method: this._m("detacher"), type: "POST", args: { cle }, freeze: true });
         this.load();
+        if (traite) this._actualiser_solde_traite(this._autre_banque());
       }
     );
   }

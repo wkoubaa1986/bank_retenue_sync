@@ -10,7 +10,7 @@ from bank_retenue_sync.bank_retenue_sync.report.paiements_a_venir import paiemen
 from bank_retenue_sync.expenses import journal, ordres, reglement
 
 
-class TestTraiteFournisseur(unittest.TestCase):
+class BaseTraite(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(frappe, "get_system_settings", return_value=None))
         self.ordre = frappe._dict(name="OP-1", journal_entry="JE-1", type_depense="Traite bancaire",
@@ -28,9 +28,13 @@ class TestTraiteFournisseur(unittest.TestCase):
         self.transfert.append = lambda champ, ligne: self.transfert[champ].append(frappe._dict(ligne))
         self.db = self.enterContext(patch.object(frappe, "db", Mock()))
         self.db.get_all.return_value = []
-        self.db.get_value.return_value = "BIAT - A&S"
+        self.db.get_value.side_effect = lambda dt, *args, **kw: {
+            "Bank Account": "BIAT - A&S", "Journal Entry": 1,
+            registry.DOCTYPE: frappe._dict(ignore_manuel=0, lien_manuel=0),
+        }.get(dt)
         self.db.exists.return_value = True
-        self.db.set_value.side_effect = lambda dt, nom, champs: self.ordre.update(champs)
+        self.db.set_value.side_effect = lambda dt, nom, champs: (
+            self.ordre.update(champs) if dt == ordres.DOCTYPE else None)
         self.enterContext(patch.object(ordres, "ordres_en_attente", side_effect=lambda: (
             [frappe._dict(self.ordre)] if self.ordre.statut == ordres.STATUT_ATTENTE else [])))
         self.enterContext(patch.object(frappe, "get_doc", side_effect=lambda dt, nom, **kw: (
@@ -40,6 +44,8 @@ class TestTraiteFournisseur(unittest.TestCase):
         self.auto = self.enterContext(patch.object(journal, "_auto_submit_enabled", return_value=True))
         self.supprimer = self.enterContext(patch.object(frappe, "delete_doc"))
 
+
+class TestTraiteFournisseur(BaseTraite):
     def confirmer(self):
         return ordres.confirmer_par_banque([self.mouvement])
 

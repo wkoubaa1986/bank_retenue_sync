@@ -26,6 +26,8 @@ DOCTYPE = "BRS Ordre de Paiement"
 STATUT_ATTENTE = "En attente"
 STATUT_VIRE = "Vire"
 STATUT_ECART = "Ecart"
+TYPE_TRAITE = "Traite bancaire"
+REGLE_TRAITE = "traite_emise"
 
 # Fenetre autour de la date prevue : l'ecriture est anticipee de quelques jours, et la banque
 # peut executer le virement avec un decalage.
@@ -66,7 +68,7 @@ def ordres_en_attente(date_max=None) -> list:
 
 def _date_prevue(ordre):
     """Sans échéance, une traite n’a pas de fenêtre. getdate(None) donnerait aujourd’hui."""
-    if ordre.get("type_depense") == "Traite bancaire" and not ordre.get("date_prevue"):
+    if ordre.get("type_depense") == TYPE_TRAITE and not ordre.get("date_prevue"):
         return None
     return getdate(ordre.get("date_prevue"))
 
@@ -85,7 +87,7 @@ def _debit_compatible(ordre, mouvement):
     from bank_retenue_sync.expenses import reglement
 
     cible = mouvement.get("ordre_traite")
-    if ordre.get("type_depense") != "Traite bancaire":
+    if ordre.get("type_depense") != TYPE_TRAITE:
         return (not cible and mouvement.get("banque") in (None, "", registry.BANQUE_DEFAUT)
                 and mouvement.get("compte_banque") in (None, "", reglement.BANK_ACCOUNT))
     return bool((not cible or cible == ordre.get("name")) and ordre.get("journal_entry")
@@ -119,8 +121,48 @@ def ordre_en_attente_pour(m: dict, ordres: list = None, fenetre: int = FENETRE_J
     return None
 
 
-def _confirmer_traite(ordre, mouvement, valeurs, detail):
+def libelle_traite(ordre):
+    """La caisse garde le numéro, zéros initiaux compris, dans « écriture|numéro »."""
+    numero = (ordre.get("periode") or "").partition("|")[2].strip()
+    if not numero and ordre.get("journal_entry"):
+        numero = frappe.db.get_value("Journal Entry", ordre.journal_entry, "cheque_no")
+    beneficiaire = ordre.get("beneficiaire") or (ordre.get("libelle") or "").partition(" — ")[2]
+    return f"Traite n° {numero or ordre.name} — {beneficiaire or 'bénéficiaire non renseigné'}"
+
+
+def ordre_vire(cle, *, verrouiller=False):
+    return frappe.db.get_value(DOCTYPE, {"mouvement": cle, "statut": STATUT_VIRE},
+                               ["name", "type_depense", "journal_entry", "periode", "montant",
+                                "beneficiaire", "libelle"], as_dict=True, for_update=verrouiller)
+
+
+def classement_traite(ordre, je):
+    """Même pièce sur les deux registres. Respecter le réglage de soumission des écritures."""
+    from bank_retenue_sync.bank import classify as C
+
+    etat = frappe.db.get_value("Journal Entry", je, "docstatus") if je else None
+    raison = libelle_traite(ordre)
+    if etat == 1:
+        statut = C.STATUT_IDENTIFIE
+    elif etat == 0:
+        statut = C.STATUT_IDENTIFIE_BROUILLON
+        raison += " (écriture en brouillon)"
+    else:
+        statut = C.STATUT_A_VERIFIER
+        raison += " (écriture annulée ou absente)"
+    return dict(categorie=REGLE_TRAITE, regle=REGLE_TRAITE, groupe=None, statut=statut, raison=raison,
+                document_type="Journal Entry", document_name=je,
+                montant_document=flt(ordre.montant, 3) if etat in (0, 1) else 0, ecart=0)
+
+
+def _valeurs_virement(cle, mouvement):
+    return dict(statut=STATUT_VIRE, mouvement=cle, date_virement=mouvement["date"],
+                montant_virement=flt(mouvement["debit"], 3), ecart=0)
+
+
+def _confirmer_traite(ordre, mouvement, valeurs, detail, *, motif=None):
     """Transfert et confirmation en une transaction, même si deux passages se croisent."""
+    from bank_retenue_sync.bank import registry
     from bank_retenue_sync.expenses import reglement
 
     actuel = frappe.get_doc(DOCTYPE, ordre.name, for_update=True)
@@ -134,6 +176,14 @@ def _confirmer_traite(ordre, mouvement, valeurs, detail):
             raise ValueError("Ordre modifié pendant le rapprochement.")
         je = reglement.regler_traite(actuel, mouvement)
         frappe.db.set_value(DOCTYPE, ordre.name, dict(valeurs, journal_entry=je))
+        if valeurs["mouvement"]:
+            classement = classement_traite(actuel, je)
+            frappe.db.set_value(registry.DOCTYPE, valeurs["mouvement"], classement)
+            if motif:
+                # La pièce du lien manuel est l'écriture. L'ordre porte le lien inverse.
+                registry.marquer_lien(valeurs["mouvement"], [dict(doctype="Journal Entry", name=je)],
+                                      motif, frappe.session.user)
+                detail["classement"] = classement
         detail.update(je=je, je_anticipee=ordre.journal_entry)
     except Exception as exc:
         frappe.db.rollback(save_point="traite_fournisseur")
@@ -141,8 +191,88 @@ def _confirmer_traite(ordre, mouvement, valeurs, detail):
     return True
 
 
+def rattacher_traite(doc, nom, motif):
+    """Débit verrouillé par la page. Le choix explicite remplace la recherche à ±7 jours."""
+    from bank_retenue_sync.expenses import reglement
+
+    if doc.sens != "Debit" or flt(doc.credit, 3) or flt(doc.debit, 3) <= 0 or not doc.date:
+        frappe.throw("Une traite émise exige un débit bancaire daté.")
+    if not debit_non_identifie(doc) or ordre_vire(doc.name, verrouiller=True):
+        frappe.throw("Ce débit est déjà affecté ou ignoré. Actualisez la page.")
+    ordre = frappe.get_doc(DOCTYPE, nom, for_update=True)
+    if ordre.type_depense != TYPE_TRAITE or ordre.statut != STATUT_ATTENTE or ordre.mouvement:
+        frappe.throw("Choisissez une traite émise encore en attente de débit.")
+    mouvement = dict(date=doc.date, debit=doc.debit, reference=doc.reference, banque=doc.banque,
+                     ordre_traite=ordre.name)
+    if not reglement.compte_debit_traite(ordre, mouvement):
+        frappe.throw("La banque du débit diffère de celle de la traite.")
+    if flt(doc.debit, 3) != flt(ordre.montant, 3):
+        frappe.throw("Le montant du débit doit être égal à celui de la traite au millime près.")
+    if not ordre.journal_entry:
+        frappe.throw("L’écriture d’origine de cette traite est absente.")
+
+    valeurs = _valeurs_virement(doc.name, mouvement)
+    detail = {}
+    if not _confirmer_traite(ordre, mouvement, valeurs, detail, motif=motif) or "erreur_reglement" in detail:
+        frappe.throw("Confirmation impossible. Vérifiez l’ordre, son écriture et la période comptable.")
+    return detail["classement"]
+
+
+def debit_non_identifie(doc):
+    return (doc.sens == "Debit" and doc.statut in ("Orphelin", "A verifier")
+            and not doc.ignore_manuel and not doc.lien_manuel and not doc.document_name
+            and doc.regle != REGLE_TRAITE)
+
+
+def detacher_traite(doc, nom):
+    """Annuler uniquement le transfert distinct, jamais le règlement des achats."""
+    from bank_retenue_sync.bank import registry
+    from bank_retenue_sync.expenses import reglement
+
+    ordre = frappe.get_doc(DOCTYPE, nom, for_update=True)
+    origine, _, numero = (ordre.periode or "").partition("|")
+    if (ordre.type_depense != TYPE_TRAITE or ordre.statut != STATUT_VIRE or ordre.mouvement != doc.name
+            or not origine or not numero or not ordre.journal_entry or origine == ordre.journal_entry
+            or doc.document_type != "Journal Entry" or doc.document_name != ordre.journal_entry
+            or doc.sens != "Debit" or flt(doc.credit, 3) or doc.ignore_manuel
+            or not frappe.db.exists("Journal Entry", origine)):
+        frappe.throw("Détachement refusé. Impossible de retrouver le règlement d’origine et un transfert distinct.")
+    source = frappe.get_doc("Journal Entry", origine, for_update=True)
+    transfert = frappe.get_doc("Journal Entry", ordre.journal_entry, for_update=True)
+    mouvement = dict(date=doc.date, banque=doc.banque, debit=doc.debit)
+    try:
+        banque, _ = reglement._verifier_traite(ordre, mouvement, source)
+    except ValueError:
+        frappe.throw("Détachement refusé. Le règlement d’origine ne correspond plus à la traite.")
+    montant = flt(ordre.montant, 3)
+    lignes = [(a.account, flt(a.debit_in_account_currency, 3), flt(a.credit_in_account_currency, 3))
+              for a in transfert.accounts]
+    marque = f"Débit de la traite n° {numero} — ordre {nom} — règlement {origine}"
+    if (transfert.docstatus != 1 or transfert.company != source.company or transfert.cheque_no != numero
+            or getdate(transfert.posting_date) != getdate(doc.date)
+            or (transfert.user_remark or "").split(" | ")[0] != marque
+            or lignes != [(reglement.cycle("traite")["compte"], montant, 0), (banque, 0, montant)]):
+        frappe.throw("Détachement refusé. Il faut un transfert validé, distinct du règlement et inchangé.")
+
+    frappe.db.savepoint("detacher_traite")
+    try:
+        frappe.db.set_value(DOCTYPE, nom, dict(statut=STATUT_ATTENTE, journal_entry=origine, mouvement=None,
+                                               date_virement=None, montant_virement=0, ecart=0))
+        registry.retirer_lien(doc.name)
+        classement = dict.fromkeys(registry.CLASSIFICATION_FIELDS)
+        classement.update(statut="A verifier", raison="Traite détachée, débit à identifier.", reglement=None,
+                          montant_document=0, ecart=0)
+        frappe.db.set_value(registry.DOCTYPE, doc.name, classement)
+        transfert.flags.ignore_permissions = True
+        transfert.cancel()
+    except Exception:
+        frappe.db.rollback(save_point="detacher_traite")
+        raise
+    return {"statut": classement["statut"]}
+
+
 def _choisir_debit(ordre, debits, consommes, fenetre):
-    """Retourne le débit disponible le plus proche de l’échéance ou le motif d’attente."""
+    """Réserve le débit libre le plus proche, avec sa clé si le registre le porte."""
     from bank_retenue_sync.bank import registry
 
     prevue = _date_prevue(ordre)
@@ -155,13 +285,22 @@ def _choisir_debit(ordre, debits, consommes, fenetre):
         and abs(flt(m["debit"], 3) - flt(ordre.montant, 3)) <= TOLERANCE_MONTANT
     ]
     compatibles = [m for m in candidats if _debit_compatible(ordre, m)]
-    libres = [m for m in compatibles if registry.movement_key(m, m.get("banque")) not in consommes]
-    if libres:
-        return min(libres, key=lambda m: abs((getdate(m["date"]) - prevue).days)), None
-    if ordre.type_depense != "Traite bancaire":
-        return None, "aucun debit du montant attendu dans la fenetre"
+    for m in sorted(compatibles, key=lambda m: abs((getdate(m["date"]) - prevue).days)):
+        cle = registry.movement_key(m, m.get("banque"))
+        if cle in consommes:
+            continue
+        consommes.add(cle)
+        # Même ordre de verrouillage que « Rattacher » : débit puis ordre. Si le
+        # premier débit vient d'être affecté, examiner aussi les suivants.
+        ligne = frappe.db.get_value(registry.DOCTYPE, cle, ["name", "ignore_manuel", "lien_manuel"],
+                                    as_dict=True, for_update=True)
+        if ligne and (ligne.ignore_manuel or ligne.lien_manuel or ordre_vire(cle, verrouiller=True)):
+            continue
+        return (m, cle if ligne else None), None
     if compatibles:
-        return None, "débit déjà consommé par un autre ordre"
+        return None, "débit déjà consommé ou ignoré"
+    if ordre.type_depense != TYPE_TRAITE:
+        return None, "aucun debit du montant attendu dans la fenetre"
     if not any(_montant_et_banque_traite(ordre, m) for m in candidats):
         return None, "aucun débit identifié pour cette traite sur sa banque"
     if not ordre.journal_entry:
@@ -186,7 +325,6 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
     Un transfert distinct préserve les factures et les autres échéances d'une dépense.
     Le passer a False rend a cette fonction son ancien contrat : ne toucher qu'aux statuts.
     """
-    from bank_retenue_sync.bank import registry
     from bank_retenue_sync.expenses import reglement
 
     debits = [m for m in (movements or []) if flt(m.get("debit"), 3) and m.get("date")]
@@ -200,18 +338,13 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
             pluck="mouvement", limit_page_length=0))
 
     for o in ordres:
-        m, raison = _choisir_debit(o, debits, consommes, fenetre)
-        if m:
-            cle = registry.movement_key(m, m.get("banque"))
-            consommes.add(cle)
-            valeurs = {
-                "statut": STATUT_VIRE,
-                "mouvement": cle if frappe.db.exists("BRS Bank Movement", cle) else None,
-                "date_virement": m["date"], "montant_virement": flt(m["debit"], 3), "ecart": 0,
-            }
+        choix, raison = _choisir_debit(o, debits, consommes, fenetre)
+        if choix:
+            m, cle = choix
+            valeurs = _valeurs_virement(cle, m)
             detail = {"ordre": o.name, "statut": STATUT_VIRE,
                       "libelle": o.libelle, "date": str(m["date"])}
-            if regler_ecritures and o.type_depense == "Traite bancaire":
+            if regler_ecritures and o.type_depense == TYPE_TRAITE:
                 if _confirmer_traite(o, m, valeurs, detail):
                     out["vires" if detail["statut"] == STATUT_VIRE else "en_attente"] += 1
                     out["detail"].append(detail)

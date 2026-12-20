@@ -175,13 +175,16 @@ def apply_classifications(classifications: list, snapshot_run: str = None) -> di
     `classifications` : objets ou dicts portant au moins `cle`, `categorie`, `statut`.
     Retourne {"maj", "ignores", "absents"}.
     """
+    from bank_retenue_sync.expenses import ordres
+
     maj = ignores = absents = 0
     for c in classifications:
         c = c if isinstance(c, dict) else c.__dict__
         cle = c.get("cle")
         if not cle:
             continue
-        row = frappe.db.get_value(DOCTYPE, cle, ["name", "ignore_manuel"], as_dict=True)
+        row = frappe.db.get_value(DOCTYPE, cle, ["name", "ignore_manuel", "regle"],
+                                  as_dict=True, for_update=True)
         if not row:
             absents += 1
             continue
@@ -189,6 +192,15 @@ def apply_classifications(classifications: list, snapshot_run: str = None) -> di
             ignores += 1
             continue
         values = {f: c.get(f) for f in CLASSIFICATION_FIELDS}
+        # La confirmation peut être plus récente que le calcul, et une référence
+        # bancaire peut manquer. Le lien de l'ordre prime sur la règle de libellé.
+        if row.regle == ordres.REGLE_TRAITE:
+            ordre = ordres.ordre_vire(cle, verrouiller=True)
+            if ordre and ordre.type_depense == ordres.TYPE_TRAITE:
+                values = ordres.classement_traite(ordre, ordre.journal_entry)
+        elif values["regle"] == ordres.REGLE_TRAITE:
+            # Détachement intervenu pendant le classement BIAT.
+            continue
         if snapshot_run:
             values["snapshot_run"] = snapshot_run
         frappe.db.set_value(DOCTYPE, cle, values, update_modified=False)
@@ -264,7 +276,7 @@ def import_from_bank_transactions(bank_account: str = None) -> dict:
     return upsert_movements(movements, origine="bank_transaction")
 
 
-def pieces_du_lien(valeur) -> list:
+def pieces_du_lien(valeur, types=DOCTYPES_RATTACHABLES) -> list:
     """Le champ `lien_pieces` (JSON) -> [{"doctype", "name"}], tolerant : vide ou illisible -> [].
     Fonction pure."""
     if not valeur:
@@ -275,7 +287,7 @@ def pieces_du_lien(valeur) -> list:
         return []
     out = []
     for p in brut or []:
-        if isinstance(p, dict) and p.get("doctype") in DOCTYPES_RATTACHABLES and p.get("name"):
+        if isinstance(p, dict) and p.get("doctype") in types and p.get("name"):
             out.append({"doctype": p["doctype"], "name": str(p["name"]).strip()})
     return out
 
@@ -310,12 +322,17 @@ def retirer_lien(cle: str) -> None:
 
 def marquer_ignore(cles, motif: str = None, ignore: bool = True) -> int:
     """Arbitrage humain : ces mouvements n'ont pas a etre rapproches (ou le redeviennent)."""
+    from bank_retenue_sync.expenses import ordres
+
     if isinstance(cles, str):
         cles = [cles]
     n = 0
     for cle in cles:
-        if not frappe.db.exists(DOCTYPE, cle):
+        ligne = frappe.db.get_value(DOCTYPE, cle, ["name", "regle"], as_dict=True, for_update=True)
+        if not ligne:
             continue
+        if ligne.regle == ordres.REGLE_TRAITE:
+            frappe.throw("Détachez d’abord la traite confirmée.")
         frappe.db.set_value(DOCTYPE, cle, {
             "ignore_manuel": 1 if ignore else 0,
             "ignore_motif": motif if ignore else None,

@@ -1064,12 +1064,23 @@ def classer_registre(persist: bool = True, _frais: bool = True) -> dict:
     """Reclasse toutes les lignes BIAT du registre. Un arbitrage humain (ignore, lien manuel) n'est
     jamais ecrase : `apply_classifications` saute les lignes ignorees, et une ligne rattachee a la
     main garde son rattachement. -> {mouvements, kpi, maj?}"""
+    from bank_retenue_sync.expenses import ordres
+
     lignes = frappe.db.get_all(
         registry.DOCTYPE, filters={"banque": BANQUE}, limit_page_length=0, order_by="date asc, creation asc",
         fields=["name as cle", "date", "operation", "reference", "debit", "credit", "montant", "sens",
-                "lien_manuel", "ignore_manuel"])
+                "lien_manuel", "ignore_manuel", "regle"])
     contexte = charger_contexte(lignes)
-    classements = [classer_ligne(ligne, contexte) for ligne in lignes if not ligne.lien_manuel]
+    classements = []
+    for ligne in lignes:
+        # Une écriture de traite en brouillon peut avoir été validée depuis le rattachement.
+        if ligne.regle == ordres.REGLE_TRAITE:
+            ordre = ordres.ordre_vire(ligne.cle)
+            if ordre and ordre.type_depense == ordres.TYPE_TRAITE:
+                classements.append(dict(cle=ligne.cle, **ordres.classement_traite(ordre, ordre.journal_entry)))
+                continue
+        if not ligne.lien_manuel:
+            classements.append(classer_ligne(ligne, contexte))
     kpi = {}
     par_cle = {c["cle"]: c for c in classements}
     for ligne in lignes:
