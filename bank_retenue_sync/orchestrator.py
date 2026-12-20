@@ -974,6 +974,14 @@ def _reclasser():
     return {"revus": run_identification(refresh=False).get("revus")}
 
 
+def _debits_des_ordres():
+    """Seule la confirmation des ordres réunit les registres. Chaque débit garde sa banque."""
+    from bank_retenue_sync.bank import registry
+
+    return [m for banque in registry.BANQUES
+            for m in registry.registry_as_movements(banque=banque, sens="Debit")]
+
+
 def run_verification_bancaire(capture_solde=True, ecritures=True):
     """Un passage de vérification bancaire.
 
@@ -1036,7 +1044,8 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
     # Chaque etape est isolee : son echec n'empeche ni les suivantes ni l'ecriture de frais.
     out["encaissements"] = out["depenses"] = out["contrats"] = out["especes"] = None
     out["declarations"] = out["cnss"] = out["reglements"] = None
-    if frappe.db.count("BRS Bank Movement", {"banque": "Zitouna"}):     # registre vide = rien a creer, pas d'exception
+    zitouna = frappe.db.count("BRS Bank Movement", {"banque": "Zitouna"})
+    if zitouna:
         enc = _etape_isolee("encaissements", lambda: process_encaissements(insert=True, refresh=False))
         # process_encaissements a validé les brouillons. Nouveau point après le
         # commit pour la soumission, puis un point par bordereau dans la boucle.
@@ -1053,26 +1062,18 @@ def run_verification_bancaire(capture_solde=True, ecritures=True):
         for cle, fn in (("especes", lambda: process_versements_especes(
                             insert=True, annotate=True, refresh=False)),
                         ("declarations", lambda: process_declarations(insert=True)),
-                        ("cnss", lambda: process_cnss(insert=True)),
-                        # CONFIRMATION DES ORDRES DE PAIEMENT (decision utilisateur
-                        # 2026-08-31) : des que la charge SORT au releve, l'ordre passe a
-                        # « Vire » et son ecriture ANTICIPEE — posee sur le compte d'attente —
-                        # est recreee sur la BANQUE avec la reference du virement. Attendre
-                        # 17h30 laissait les salaires « orphelins » toute la journee alors que
-                        # l'ecriture existait depuis le 29.
-                        # ⚠️ AVANT « depenses » (doublon du 01/10/2026) : un salaire debite le
-                        # 1er du mois suivant etait d'abord comptabilise par le moteur sous le
-                        # mois du debit (« 10-2026 »), puis rattache a l'ordre de septembre —
-                        # deux ecritures pour un virement. Confirme en premier, le mouvement
-                        # est deja lie quand le moteur le voit (et le moteur l'ignore de toute
-                        # facon tant qu'un ordre l'attend, cf. engine.process_rule).
-                        # ⚠️ AVANT « reglements » : ici l'ordre porte le lien vers l'ecriture ET
-                        # vers le mouvement, la ou `reglement` n'apparie que par le MONTANT. Le
-                        # laisser passer en premier eviterait qu'un debit de salaire solde par
-                        # erreur une dette fournisseur du meme montant.
-                        ("ordres", lambda: ordres.confirmer_par_banque(
-                            _movements_geres(registry.registry_as_movements()))),
-                        ("depenses", lambda: run_depenses_recurrentes(insert=True)),
+                        ("cnss", lambda: process_cnss(insert=True))):
+            out[cle] = _etape_isolee(cle, fn)
+
+    # Confirmer dès le débit, même si seul le registre BIAT est alimenté.
+    # Avant les dépenses (salaire de septembre compté deux fois le 01/10/2026)
+    # et les règlements, qui pourraient affecter le débit à une dette de même montant.
+    if zitouna or frappe.db.count("BRS Bank Movement", {"banque": "BIAT"}):
+        out["ordres"] = _etape_isolee("ordres", lambda: ordres.confirmer_par_banque(
+            _movements_geres(_debits_des_ordres())))
+
+    if zitouna:
+        for cle, fn in (("depenses", lambda: run_depenses_recurrentes(insert=True)),
                         ("contrats", lambda: run_contrats(insert=True)),
                         # CHEQUES IMPAYES (decision utilisateur 16/09/2026) : un debit « Cheque
                         # repris » bascule le paiement du cheque sur « Chèques sans provision »,
@@ -1409,16 +1410,14 @@ def run_contrats(insert=True):
 
 @frappe.whitelist()
 def run_ordres():
-    """Confronte les ordres de paiement en attente aux debits du releve.
+    """Confirme les ordres en attente et règle les écritures au débit de leur banque.
 
-    Ne cree ni ne modifie aucune ecriture : seuls les ordres passent a « Vire ». Un ordre encore
-    en attente apres sa date prevue remonte en alerte.
+    Un ordre encore en attente après la fenêtre de confirmation remonte en alerte.
     """
     frappe.only_for("System Manager")
-    from bank_retenue_sync.bank import registry
     from bank_retenue_sync.expenses import ordres
 
-    res = ordres.confirmer_par_banque(registry.registry_as_movements())
+    res = ordres.confirmer_par_banque(_debits_des_ordres())
     res["alertes"] = [dict(o) for o in ordres.alertes()]
     frappe.db.commit()
     return res

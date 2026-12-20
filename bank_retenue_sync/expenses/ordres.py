@@ -64,12 +64,23 @@ def ordres_en_attente(date_max=None) -> list:
                 "journal_entry", "periode", "type_depense", "beneficiaire"])
 
 
-def _debit_compatible(ordre, mouvement):
-    """Un débit ordinaire du registre ne suffit jamais à désigner une traite.
+def _date_prevue(ordre):
+    """Sans échéance, une traite n’a pas de fenêtre. getdate(None) donnerait aujourd’hui."""
+    if ordre.get("type_depense") == "Traite bancaire" and not ordre.get("date_prevue"):
+        return None
+    return getdate(ordre.get("date_prevue"))
 
-    En attendant le premier libellé réel, seule une association explicite à un
-    ordre est recevable. Le registre historique sans banque est celui de Zitouna.
-    """
+
+def _montant_et_banque_traite(ordre, mouvement):
+    """Au millime, sur le compte de l’ordre (Zitouna pour les anciens ordres)."""
+    from bank_retenue_sync.expenses import reglement
+
+    return (flt(mouvement["debit"], 3) == flt(ordre.get("montant"), 3)
+            and bool(reglement.compte_debit_traite(ordre, mouvement)))
+
+
+def _debit_compatible(ordre, mouvement):
+    """Un lien explicite réserve le débit à sa traite. Le registre ordinaire n’en porte pas."""
     from bank_retenue_sync.bank import registry
     from bank_retenue_sync.expenses import reglement
 
@@ -77,9 +88,8 @@ def _debit_compatible(ordre, mouvement):
     if ordre.get("type_depense") != "Traite bancaire":
         return (not cible and mouvement.get("banque") in (None, "", registry.BANQUE_DEFAUT)
                 and mouvement.get("compte_banque") in (None, "", reglement.BANK_ACCOUNT))
-    return bool(cible and cible == ordre.get("name") and ordre.get("journal_entry")
-                and flt(mouvement["debit"], 3) == flt(ordre.get("montant"), 3)
-                and reglement.compte_debit_traite(ordre, mouvement))
+    return bool((not cible or cible == ordre.get("name")) and ordre.get("journal_entry")
+                and _montant_et_banque_traite(ordre, mouvement))
 
 
 def ordre_en_attente_pour(m: dict, ordres: list = None, fenetre: int = FENETRE_JOURS):
@@ -103,8 +113,8 @@ def ordre_en_attente_pour(m: dict, ordres: list = None, fenetre: int = FENETRE_J
     for o in (ordres if ordres is not None else ordres_en_attente()):
         if abs(flt(o.get("montant"), 3) - debit) > TOLERANCE_MONTANT:
             continue
-        prevue = getdate(o.get("date_prevue"))
-        if prevue - timedelta(days=fenetre) <= jour <= prevue + timedelta(days=fenetre) and _debit_compatible(o, m):
+        prevue = _date_prevue(o)
+        if prevue and abs((jour - prevue).days) <= fenetre and _debit_compatible(o, m):
             return o
     return None
 
@@ -131,6 +141,34 @@ def _confirmer_traite(ordre, mouvement, valeurs, detail):
     return True
 
 
+def _choisir_debit(ordre, debits, consommes, fenetre):
+    """Retourne le débit disponible le plus proche de l’échéance ou le motif d’attente."""
+    from bank_retenue_sync.bank import registry
+
+    prevue = _date_prevue(ordre)
+    if not prevue:
+        return None, "échéance absente de l’ordre"
+    debut, fin = prevue - timedelta(days=fenetre), prevue + timedelta(days=fenetre)
+    candidats = [
+        m for m in debits
+        if debut <= getdate(m["date"]) <= fin
+        and abs(flt(m["debit"], 3) - flt(ordre.montant, 3)) <= TOLERANCE_MONTANT
+    ]
+    compatibles = [m for m in candidats if _debit_compatible(ordre, m)]
+    libres = [m for m in compatibles if registry.movement_key(m, m.get("banque")) not in consommes]
+    if libres:
+        return min(libres, key=lambda m: abs((getdate(m["date"]) - prevue).days)), None
+    if ordre.type_depense != "Traite bancaire":
+        return None, "aucun debit du montant attendu dans la fenetre"
+    if compatibles:
+        return None, "débit déjà consommé par un autre ordre"
+    if not any(_montant_et_banque_traite(ordre, m) for m in candidats):
+        return None, "aucun débit identifié pour cette traite sur sa banque"
+    if not ordre.journal_entry:
+        return None, "écriture de la traite absente de l’ordre"
+    return None, "débit réservé à un autre ordre"
+
+
 def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
                          regler_ecritures: bool = True) -> dict:
     """Confronte les ordres en attente aux debits du releve.
@@ -143,7 +181,8 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
     notes d'honoraire (cf. expenses/reglement.py), a une difference pres qui le rend plus sur :
     ici le rapprochement est deja fait (l'ordre porte le lien vers l'ecriture ET vers le
     mouvement), la ou `reglement` doit le retrouver par le seul montant.
-    Les traites exigent un mouvement identifié (champ interne ordre_traite).
+    Pour une traite, le montant exact et la date sur sa banque suffisent, sauf si le
+    débit est déjà consommé ou explicitement réservé à un autre ordre.
     Un transfert distinct préserve les factures et les autres échéances d'une dépense.
     Le passer a False rend a cette fonction son ancien contrat : ne toucher qu'aux statuts.
     """
@@ -161,20 +200,8 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
             pluck="mouvement", limit_page_length=0))
 
     for o in ordres:
-        prevue = getdate(o.date_prevue)
-        debut, fin = prevue - timedelta(days=fenetre), prevue + timedelta(days=fenetre)
-        exacts = [
-            m for m in debits
-            if debut <= getdate(m["date"]) <= fin
-            and abs(flt(m["debit"], 3) - flt(o.montant, 3)) <= TOLERANCE_MONTANT
-            and _debit_compatible(o, m)
-            and registry.movement_key(m, m.get("banque")) not in consommes
-        ]
-
-        if exacts:
-            # Le plus proche de la date prevue : deux salaires du meme montant ne peuvent pas
-            # exister, mais deux echeances du meme montant a un mois d'ecart, si.
-            m = min(exacts, key=lambda x: abs((getdate(x["date"]) - prevue).days))
+        m, raison = _choisir_debit(o, debits, consommes, fenetre)
+        if m:
             cle = registry.movement_key(m, m.get("banque"))
             consommes.add(cle)
             valeurs = {
@@ -209,9 +236,7 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
 
         out["en_attente"] += 1
         out["detail"].append({"ordre": o.name, "statut": STATUT_ATTENTE, "libelle": o.libelle,
-                              "date_prevue": str(prevue),
-                              "raison": "aucun débit identifié pour cette traite sur sa banque"
-                              if o.type_depense == "Traite bancaire" else "aucun debit du montant attendu dans la fenetre"})
+                              "date_prevue": str(o.date_prevue or ""), "raison": raison})
     return out
 
 

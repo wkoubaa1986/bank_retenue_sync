@@ -64,13 +64,13 @@ class TestVerificationBancaire(unittest.TestCase):
         self.especes = self.remplacer(O, "process_versements_especes", {})
         self.declarations = self.remplacer(O, "process_declarations", [])
         self.cnss = self.remplacer(O, "process_cnss", [])
-        self.remplacer(O, "_movements_geres", [])
-        self.remplacer(registry, "registry_as_movements", [])
+        self.geres = self.remplacer(O, "_movements_geres", [])
+        self.registre = self.remplacer(registry, "registry_as_movements", [])
         self.ordres = self.remplacer(ordres, "confirmer_par_banque", {})
         self.remplacer(O, "run_depenses_recurrentes", [])
         self.remplacer(O, "run_contrats", [])
-        self.remplacer(impayes, "process_impayes", [])
-        self.remplacer(reglement, "process_reglements", [])
+        self.impayes = self.remplacer(impayes, "process_impayes", [])
+        self.reglements = self.remplacer(reglement, "process_reglements", [])
         self.remplacer(O, "_recharge_carte_importee", True)
         self.carte = self.remplacer(O, "run_cartes", {})
         self.frais = self.remplacer(fees, "process_fees", [])
@@ -79,6 +79,34 @@ class TestVerificationBancaire(unittest.TestCase):
 
     def remplacer(self, module, nom, retour):
         return self.enterContext(patch.object(module, nom, return_value=retour))
+
+    def test_seuls_les_ordres_recoivent_les_deux_registres(self):
+        zitouna = dict(banque="Zitouna", debit=120)
+        biat = dict(banque="BIAT", debit=120)
+        ancien = dict(banque="BIAT", debit=130)
+        self.registre.side_effect = lambda banque=None, **kw: [biat, ancien] if banque == "BIAT" else [zitouna]
+        self.geres.side_effect = lambda lignes: [m for m in lignes if m != ancien]
+        O.run_verification_bancaire()
+        self.ordres.assert_called_once_with([zitouna, biat])
+        for traitement in (self.impayes, self.reglements, self.frais):
+            traitement.assert_called_once_with([zitouna], insert=True)
+
+    def test_verification_des_ordres_meme_si_seule_la_biat_a_des_mouvements(self):
+        self.db.count = lambda dt, filtres: int(filtres["banque"] == "BIAT")
+        biat = dict(banque="BIAT", debit=125)
+        self.registre.side_effect = lambda banque=None, **kw: [biat] if banque == "BIAT" else []
+        self.geres.side_effect = lambda lignes: lignes
+        out = O.run_verification_bancaire()
+        self.ordres.assert_called_once_with([biat])
+        self.assertIn("ordres", out)
+        for traitement in (self.creation, self.impayes, self.reglements, self.frais):
+            traitement.assert_not_called()
+
+    def test_passage_dedie_aux_ordres_lit_aussi_la_biat(self):
+        self.remplacer(ordres, "alertes", [])
+        self.registre.side_effect = lambda banque=None, **kw: [dict(banque=banque, debit=1)]
+        O.run_ordres()
+        self.ordres.assert_called_once_with([dict(banque="Zitouna", debit=1), dict(banque="BIAT", debit=1)])
 
     def soumettre(self, nom):
         self.db.etat[nom] = "soumis"
