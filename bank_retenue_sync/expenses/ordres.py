@@ -294,7 +294,11 @@ def _choisir_debit(ordre, debits, consommes, fenetre):
         # premier débit vient d'être affecté, examiner aussi les suivants.
         ligne = frappe.db.get_value(registry.DOCTYPE, cle, ["name", "ignore_manuel", "lien_manuel"],
                                     as_dict=True, for_update=True)
-        if ligne and (ligne.ignore_manuel or ligne.lien_manuel or ordre_vire(cle, verrouiller=True)):
+        # Un débit arbitré à la main (rattaché ou ignoré) ne déclenche jamais le transfert d'une
+        # traite. Un salaire ou un loyer reste confirmé comme avant : son ordre ne crée aucune
+        # écriture, et un rattachement manuel du débit ne doit pas le laisser « En attente ».
+        arbitre = ligne and (ligne.ignore_manuel or ligne.lien_manuel)
+        if ligne and (ordre_vire(cle, verrouiller=True) or (arbitre and ordre.type_depense == TYPE_TRAITE)):
             continue
         return (m, cle if ligne else None), None
     if compatibles:

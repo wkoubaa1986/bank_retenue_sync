@@ -131,6 +131,18 @@ class TestRattachementTraite(BaseTraite):
         self.rattacher()
         self.assertEqual(self.ordre.mouvement, self.doc.name)
 
+    def test_debit_arbitre_a_la_main_salaire_confirme_traite_en_attente(self):
+        for champ in ("lien_manuel", "ignore_manuel"):
+            with patch.dict(self.doc, {champ: 1}):
+                # Traite : jamais de transfert automatique sur un débit rattaché ou ignoré à la main.
+                self.assertEqual(ordres.confirmer_par_banque([self.doc])["vires"], 0)
+                self.assertEqual(self.ordre.statut, "En attente")
+                # Salaire, loyer : l'ordre est confirmé comme avant le rattachement des traites.
+                with patch.dict(self.ordre, type_depense="Salaire"):
+                    self.assertEqual(ordres.confirmer_par_banque([self.doc])["vires"], 1)
+                    self.assertEqual((self.ordre.statut, self.ordre.mouvement), ("Vire", self.doc.name))
+                self.ordre.update(statut="En attente", mouvement=None)
+
     def test_refus_ordre_deja_vire_annule_ou_non_traite(self):
         for statut, nature in (("Annule", ordres.TYPE_TRAITE), ("Vire", ordres.TYPE_TRAITE),
                                ("En attente", "Salaire")):
