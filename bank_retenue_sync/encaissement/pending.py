@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 
 import frappe
-from frappe.utils import add_days, flt, getdate
+from frappe.utils import add_days, flt, get_datetime, getdate
 
 COMPANY = "Aquaworld & Servicing"
 CHEQUE_ACCOUNT = "Chèques - A&S"
@@ -84,32 +84,75 @@ def _extract_aramex_number(reference_no: str):
     return m.group(1) if m else None
 
 
+#: La table des dettes soldees : ses lignes nomment la PE de DETTE (« Dettes - A&S »), que le
+#: traitement de l'encaissement supprime a la validation.
+_TABLE_DETTES = "Liste Dettes"
+
+
+def nom_repris(table: str, docstatus_encaissement, ligne_creee, paiement_cree) -> bool:
+    """Vrai si la ligne d'encaissement ne designe PAS le paiement qui porte aujourd'hui son nom. Pur.
+
+    ⚠️ UN NOM DE PAIEMENT PEUT RESSERVIR. A la validation d'un encaissement de dettes, le traitement
+    supprime la PE de dette et cree le reglement recu ; si la dette supprimee etait la DERNIERE PE
+    numerotee, Frappe rend son numero a la serie et le nouveau reglement le reprend. La ligne
+    « Liste Dettes », qui nommait la dette, semble alors designer le cheque recu.
+    Cas reel : FM WATER PLUS, 16/12/2026 — dette ACC-PAY-2026-09024 (SAL-ORD-2026-05106, creee quelques
+    minutes plus tot) soldee par le cheque 4001112 dans ENC-16-12-2026-00003 ; le cheque de 1 700,500
+    nait 4 secondes plus tard sous le MEME nom ACC-PAY-2026-09024, passe pour « deja encaisse », sort du
+    portefeuille, et la remise 90029256 creditee le 21/12 reste bloquee « Sans pièce ».
+
+    Le signe sur : un paiement cree APRES la ligne qui le nomme n'est pas celui que la ligne designait.
+    Limite aux dettes d'un encaissement VALIDE — sur un brouillon, une ligne de cheque, de traite ou
+    de colis Aramex peut legitimement etre reorientee vers une PE plus recente
+    (`ecarts._maj_ligne_brouillon`)."""
+    if table != _TABLE_DETTES or int(docstatus_encaissement or 0) != 1:
+        return False
+    if not ligne_creee or not paiement_cree:
+        return False
+    return get_datetime(paiement_cree) > get_datetime(ligne_creee)
+
+
 def already_encaissed_refs() -> set:
     """Ensemble des `ref_paiement` deja presents dans un Encaissement Paiement non annule
-    (brouillon docstatus=0 OU soumis docstatus=1). Empeche de re-encaisser une meme PE."""
-    consumed: set = set()
+    (brouillon docstatus=0 OU soumis docstatus=1). Empeche de re-encaisser une meme PE.
+    Un nom repris par un reglement plus recent que la ligne n'en fait pas partie (`nom_repris`)."""
+    lignes = []
     for child in _ENCAISSEMENT_CHILD_TABLES:
         if not frappe.db.exists("DocType", child):
             continue
-        rows = frappe.get_all(
+        for r in frappe.get_all(
             child,
             filters={"ref_paiement": ["is", "set"], "parenttype": "Encaissement Paiement"},
-            fields=["ref_paiement", "parent"],
+            fields=["ref_paiement", "parent", "creation"],
+        ):
+            if r["ref_paiement"]:
+                lignes.append((child, r))
+    if not lignes:
+        return set()
+    parents = {r["parent"] for _t, r in lignes}
+    vivants = {
+        d["name"]: d["docstatus"]
+        for d in frappe.get_all(
+            "Encaissement Paiement",
+            filters={"name": ["in", list(parents)], "docstatus": ["!=", 2]},
+            fields=["name", "docstatus"],
         )
-        if not rows:
+    }
+    # Date de creation des seuls paiements que nomme une dette d'un encaissement valide : c'est la
+    # que le nom peut avoir ete repris.
+    a_dater = {r["ref_paiement"] for t, r in lignes
+               if t == _TABLE_DETTES and vivants.get(r["parent"]) == 1}
+    crees = {}
+    if a_dater:
+        crees = {p["name"]: p["creation"] for p in frappe.get_all(
+            "Payment Entry", filters={"name": ["in", list(a_dater)]}, fields=["name", "creation"])}
+    consumed: set = set()
+    for table, r in lignes:
+        if r["parent"] not in vivants:
             continue
-        parents = {r["parent"] for r in rows}
-        alive = {
-            d["name"]
-            for d in frappe.get_all(
-                "Encaissement Paiement",
-                filters={"name": ["in", list(parents)], "docstatus": ["!=", 2]},
-                fields=["name"],
-            )
-        }
-        for r in rows:
-            if r["ref_paiement"] and r["parent"] in alive:
-                consumed.add(r["ref_paiement"])
+        if nom_repris(table, vivants[r["parent"]], r.get("creation"), crees.get(r["ref_paiement"])):
+            continue
+        consumed.add(r["ref_paiement"])
     return consumed
 
 

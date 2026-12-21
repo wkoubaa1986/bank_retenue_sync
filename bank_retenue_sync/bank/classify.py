@@ -160,6 +160,10 @@ class LinkContext:
     #     correction se fera au prochain passage BIAT) ou par le seul montant (proposition, bouton « Basculer »).
     corrections: dict = field(default_factory=dict)
     bascules: dict = field(default_factory=dict)
+    # {ecriture -> (debit, credit) sur les comptes de banque} pour les ecritures de `je_par_reference` :
+    # une piece qui ne fait qu'entrer de l'argent n'explique pas une sortie (`_du_bon_sens`).
+    # Vide = index non charge : rien n'est ecarte.
+    je_sens_banque: dict = field(default_factory=dict)
 
 
 def _bascules_zitouna() -> tuple:
@@ -215,13 +219,16 @@ def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
     cheque_index = lookup.cheque_no_index(pieces_from, date_to)
     _impayes = pending.impayes_par_cle_bancaire()
     corrections, bascules = _bascules_zitouna()
+    je_par_reference = _sans_ecritures_de_frais(
+        lookup.journal_entries_by_bank_reference(refs, pieces_from, date_to), cheque_index)
     return LinkContext(
         corrections=corrections,
         bascules=bascules,
         consumed=pending.consumed_bank_keys(),
         booked=pending.bank_refs_already_booked(refs),
-        je_par_reference=_sans_ecritures_de_frais(
-            lookup.journal_entries_by_bank_reference(refs, pieces_from, date_to), cheque_index),
+        je_par_reference=je_par_reference,
+        je_sens_banque=lookup.sens_bancaire_des_ecritures(
+            {n for noms in je_par_reference.values() for n in noms}),
         cheque_no_index=cheque_index,
         pe_par_reference=lookup.payment_entries_by_bank_reference(refs),
         pe_bancaires=lookup.payment_entries_bancaires(pieces_from, date_to),
@@ -585,6 +592,32 @@ def _expliquer_impaye(ctx: Classification, cle: str, context: LinkContext) -> bo
     return True
 
 
+def _du_bon_sens(noms, m: dict, context: LinkContext) -> list:
+    """Les ecritures citant la reference qui PEUVENT expliquer ce mouvement. Pur.
+
+    ⚠️ CITER LA REFERENCE NE SUFFIT PAS. Le credit « DEBLOCAGE HAMECH JEDYA IJARA HJLD2635200082 » se
+    comptabilise par une ecriture dont la remarque reprend ce libelle — donc « LD2635200082 », la
+    reference des six debits du premier loyer preleves le meme jour (18/12/2026). Ces debits
+    ressortaient « Identifié » sur l'ecriture du deblocage, qui fait ENTRER 70 000 en banque, et le
+    premier loyer n'etait plus reclame. Une ecriture qui ne fait qu'entrer de l'argent en banque
+    n'est jamais la piece d'un debit du releve ; une qui ne fait qu'en sortir, jamais celle d'un credit.
+    Une ecriture qui touche la banque dans les deux sens (virement entre banques), qui n'y touche pas,
+    ou dont le sens n'est pas connu (brouillon, index non charge) est gardee : comportement inchange."""
+    sens = getattr(context, "je_sens_banque", None) or {}
+    if not sens or not noms:
+        return list(noms or [])
+    sortie = flt(m.get("debit"), 3) > 0
+    gardes = []
+    for nom in noms:
+        entre, sort = sens.get(nom, (0.0, 0.0))
+        if sortie and entre > 0 and not sort:
+            continue
+        if not sortie and sort > 0 and not entre:
+            continue
+        gardes.append(nom)
+    return gardes
+
+
 def _resoudre_journal(rule, m, ctx: Classification, context: LinkContext, absent: str = None):
     """Statut d'un mouvement cense correspondre a une piece comptable.
 
@@ -598,7 +631,7 @@ def _resoudre_journal(rule, m, ctx: Classification, context: LinkContext, absent
     from bank_retenue_sync.expenses import lookup
 
     ref = (m.get("reference") or "").strip().upper()
-    noms = context.je_par_reference.get(ref) or []
+    noms = _du_bon_sens(context.je_par_reference.get(ref) or [], m, context)
     correction = next((n for n in noms if n in (context.corrections or {})), None)
     if correction:
         # Depense saisie sur la BIAT, payee par Zitouna : la correction de banque porte ce debit.
@@ -885,7 +918,7 @@ def _absorber_ecart(c: Classification, m: dict, context: LinkContext, ecart: flo
     return True
 
 
-def _journal_citant(cle: str, context: LinkContext, montant=None):
+def _journal_citant(cle: str, context: LinkContext, montant=None, m: dict = None):
     """Ecriture de journal citant cette cle, avec le montant qu'elle sort de la banque.
 
     `cle` est soit un n° de cheque extrait du libelle, soit la REFERENCE BANCAIRE du mouvement.
@@ -902,6 +935,9 @@ def _journal_citant(cle: str, context: LinkContext, montant=None):
     if not cle:
         return None
     noms = (context.je_par_reference or {}).get(str(cle).strip().upper()) or []
+    if m is not None:
+        # Une ecriture qui ne fait qu'entrer de l'argent n'est pas la piece d'une sortie (`_du_bon_sens`).
+        noms = _du_bon_sens(noms, m, context)
     montants = {e["voucher_no"]: e["montant"] for e in (context.ecritures_bancaires or [])}
     if len(noms) == 1:
         return {"voucher_no": noms[0], "montant": montants.get(noms[0]), "pieces": list(noms)}
@@ -1104,7 +1140,7 @@ def classify_one(m: dict, context: LinkContext, rules=None) -> Classification:
         # CATEGORISER (donc aux cumuls et aux rapports), pas a rapprocher.
         c.statut = STATUT_A_VERIFIER
         c.raison = "libelle inconnu : aucune regle ne le reconnait (a ajouter dans bank/rules.py)"
-        je = _journal_citant(c.reference, context, montant=debit or credit)
+        je = _journal_citant(c.reference, context, montant=debit or credit, m=m)
         pe_cite = _paiement_citant(c.reference, context)
         if je:
             c.statut = STATUT_IDENTIFIE
@@ -1196,8 +1232,8 @@ def classify_one(m: dict, context: LinkContext, rules=None) -> Classification:
             # Dernier recours : une ECRITURE DE JOURNAL citant le n° de cheque. Tous les
             # reglements ne passent pas par une Payment Entry — certains sont saisis en direct,
             # avec le numero dans la remarque.
-            je = (_journal_citant(c.numero, context, montant=debit or credit)
-                  or _journal_citant(c.reference, context, montant=debit or credit))
+            je = (_journal_citant(c.numero, context, montant=debit or credit, m=m)
+                  or _journal_citant(c.reference, context, montant=debit or credit, m=m))
             pe_cite = _paiement_citant(c.reference, context)
             if je:
                 c.statut = STATUT_IDENTIFIE

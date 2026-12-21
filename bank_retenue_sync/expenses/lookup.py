@@ -73,6 +73,24 @@ def journal_entries_by_bank_reference(references, date_from=None, date_to=None) 
     return index
 
 
+def sens_bancaire_des_ecritures(noms) -> dict:
+    """{ecriture -> (debit, credit)} cumules sur les comptes de BANQUE de la societe, pour ces ecritures.
+
+    Sert a ecarter une piece qui cite une reference sans pouvoir expliquer le mouvement : une ecriture
+    qui ne fait qu'ENTRER de l'argent en banque n'est pas la piece d'une SORTIE, et inversement
+    (`classify._du_bon_sens`). Une ecriture en brouillon, ou qui ne touche aucune banque, n'y figure pas."""
+    noms = sorted({n for n in (noms or []) if n})
+    if not noms:
+        return {}
+    rows = frappe.db.sql(
+        """select gl.voucher_no, sum(gl.debit) as debit, sum(gl.credit) as credit
+           from `tabGL Entry` gl join `tabAccount` a on a.name = gl.account
+           where gl.voucher_type = 'Journal Entry' and gl.is_cancelled = 0 and gl.company = %(company)s
+             and a.account_type = 'Bank' and gl.voucher_no in %(noms)s
+           group by gl.voucher_no""", {"company": COMPANY, "noms": tuple(noms)}, as_dict=1)
+    return {r.voucher_no: (flt(r.debit, 3), flt(r.credit, 3)) for r in rows}
+
+
 def payment_entries_by_bank_reference(references) -> dict:
     """{reference bancaire -> [noms de Payment Entry]} citant la reference dans leur libelle,
     QUEL QUE SOIT le compte. Sert aux flux qui deplacent un paiement HORS de la banque en citant

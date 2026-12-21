@@ -55,3 +55,5 @@ bank_retenue_sync.patches.ras_regularisation_auto_rallumee
 bank_retenue_sync.patches.retenue_tva_des_certificats
 # Envois au comptable : ERPNext aligné sur la boîte aquaworld.servicing (juillet à octobre partis à la main en RAR, envoi à part du 10/09, adresse du comptable) (17/12/2026).
 bank_retenue_sync.patches.envois_comptable_alignes_sur_gmail
+# Leasing Jaecoo LD2635200082 : deblocage et premier loyer du 18/12/2026 comptabilises (modele de mai), contrat declare pour les loyers suivants ; cheque FM WATER PLUS 4001112 remis au brouillon de la remise 90029256 (21/12/2026).
+bank_retenue_sync.patches.leasing_jaecoo_mise_en_place
