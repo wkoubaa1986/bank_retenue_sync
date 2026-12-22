@@ -211,7 +211,9 @@ def message_alerte(lignes: list) -> str:
     if a_virer:
         biat = RIB_TOTAL[0]
         texte += ("<br><br>Virement à faire à TotalEnergies Marketing Tunisie : <b>%s DT</b><br>%s %s : <b>%s</b>"
-                  "<br>Puis Banque › Cartes carburant pour le suivi." % (dt(a_virer), biat["banque"], biat["agence"], biat["rib"]))
+                  "<br>Ne saisissez pas de dépense pour ce virement : une fois la demande de recharge déposée sur le "
+                  "portail, il est comptabilisé tout seul (Banque › Cartes carburant)."
+                  % (dt(a_virer), biat["banque"], biat["agence"], biat["rib"]))
     return texte
 
 
@@ -398,4 +400,15 @@ def passage() -> dict:
         lecture = rafraichir()
     except ServiceSansRobot:
         return {"statut": "service pas à jour"}             # ni erreur ni bruit : l'écran le dit
-    return {"statut": "lu", "lecture": lecture, "alerte": alerter()}
+    return {"statut": "lu", "lecture": lecture, "virements": comptabiliser_virements(), "alerte": alerter()}
+
+
+def comptabiliser_virements() -> list:
+    """Les virements émis que le portail désigne comme des recharges (`carburant.virement`). Jamais fatal : un
+    incident de comptabilisation ne doit ni cacher la lecture des soldes ni retenir l'alerte."""
+    try:
+        from bank_retenue_sync.carburant import virement
+        return virement.comptabiliser()
+    except Exception:
+        frappe.log_error(title="Recharges Total : virements", message=frappe.get_traceback())
+        return []

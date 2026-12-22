@@ -25,6 +25,7 @@ class CartesCarburant {
     this.$root.on("click", '[data-action="reessayer"]', () => this.actualiser(1));
     this.$root.on("click", '[data-action="copier"]', (ev) => this.copier($(ev.currentTarget).attr("data-rib")));
     this.$root.on("click", '[data-action="regler"]', (ev) => this.regler($(ev.currentTarget).attr("data-numero")));
+    this.$root.on("click", '[data-action="corriger"]', (ev) => this.corriger($(ev.currentTarget).attr("data-piece")));
     this.charger();
   }
 
@@ -63,6 +64,16 @@ class CartesCarburant {
     } else if (d.cartes.length && !p.suspendu && niveaux.some((n) => n === "ok")) {
       bandeau += `<div class="cc-bandeau ok"><div class="gros">✅ ${__("Les cartes ont assez de solde")}</div></div>`;
     }
+    if (d.a_reclasser.length) {
+      bandeau += `<div class="cc-bandeau attente">
+        <div class="gros">${__("{0} recharge(s) comptée(s) en dépense : {1} DT", [d.a_reclasser.length, cc_dt(d.total_a_reclasser)])}</div>
+        <div class="petit">${__("Une recharge n’est pas une dépense : c’est la facture mensuelle de Total qui compte le carburant. Sans correction, il sera compté deux fois.")}</div>
+        <table class="cc-reclasser">${d.a_reclasser.map((x) => `<tr>
+          <td>${cc_jour(x.date)}</td><td class="n"><b>${cc_dt(x.montant)}</b></td>
+          <td><a href="/app/journal-entry/${encodeURIComponent(x.piece)}" target="_blank">${cc_esc(x.piece)}</a><br><span class="b">${cc_esc(x.compte)}</span></td>
+          <td>${d.peut_regler ? `<button type="button" class="btn btn-warning btn-xs" data-action="corriger" data-piece="${cc_esc(x.piece)}">${__("Corriger")}</button>` : ""}</td>
+        </tr>`).join("")}</table></div>`;
+    }
     this.$root.find("[data-bandeau]").html(bandeau);
 
     const tuiles = d.cartes.map((c) => {
@@ -95,11 +106,11 @@ class CartesCarburant {
       const classe = r.echec ? "echec" : (r.finie ? "" : "attente");
       return `<tr><td>${cc_quand(r.date_demande)}</td><td>${cc_esc(r.court)}</td><td>${cc_esc(r.mode)}</td>
         <td class="n">${cc_dt(r.montant)}</td><td class="${classe}">${cc_esc(etat)}${r.motif ? " · " + cc_esc(r.motif) : ""}</td>
-        <td>${cc_esc(r.demande)}</td></tr>`;
+        <td>${cc_esc(r.demande)}</td><td>${this.compta(r.compta)}</td></tr>`;
     });
     this.$root.find("[data-hist]").html(hist.length
       ? `<table><thead><tr><th>${__("Date")}</th><th>${__("Carte")}</th><th>${__("Payée par")}</th><th class="n">${__("Montant (DT)")}</th>
-           <th>${__("État")}</th><th>${__("Demande")}</th></tr></thead><tbody>${hist.join("")}</tbody></table>`
+           <th>${__("État")}</th><th>${__("Demande")}</th><th>${__("Banque")}</th></tr></thead><tbody>${hist.join("")}</tbody></table>`
       : `<div class="cc-vide">${__("Aucune recharge connue.")}</div>`);
   }
 
@@ -110,6 +121,30 @@ class CartesCarburant {
     } finally {
       this.charger();
     }
+  }
+
+  compta(v) {
+    if (!v) return "";
+    const lien = v.piece ? `<a href="/app/journal-entry/${encodeURIComponent(v.piece)}" target="_blank">${cc_esc(v.piece)}</a>` : "";
+    const banque = cc_esc(v.banque || "");
+    if (v.statut === "comptabilisee") return `✅ ${banque} · ${lien}`;
+    if (v.statut === "en_charge") return `<span class="attente">⚠️ ${banque} · ${__("comptée en dépense")} (${lien})</span>`;
+    if (v.statut === "a_comptabiliser") return `<span class="attente">${banque} · ${__("virement vu, écriture au prochain passage")}</span>`;
+    if (v.statut === "attend") return `<span class="attente">${__("virement pas encore vu au relevé")}</span>`;
+    if (v.statut === "ambigu") return `<span class="echec">${__("plusieurs virements possibles : à rattacher à la main")}</span>`;
+    return lien;
+  }
+
+  corriger(piece) {
+    const x = this.d.a_reclasser.find((y) => y.piece === piece);
+    if (!x) return;
+    frappe.confirm(
+      __("Reporter {0} DT de « {1} » vers le compte « Carte Total » ? L’écriture {2} reste intacte.", [cc_dt(x.montant), cc_esc(x.compte), cc_esc(x.piece)]),
+      async () => {
+        const r = (await frappe.call({ method: CC_API + "corriger_recharge", args: { piece }, freeze: true })).message;
+        frappe.show_alert({ message: __("Corrigé par {0}", [r.je]), indicator: "green" });
+        this.charger();
+      });
   }
 
   copier(rib) {

@@ -61,9 +61,18 @@ def situation():
     ordre = {"a_recharger": 0, "bloquee": 1, "en_cours": 2, "inconnu": 3, "ok": 4, "non_suivie": 5}
     cartes.sort(key=lambda x: (ordre.get(x["verdict"]["niveau"], 9), x["numero"]))
     etat = T.etat_passage()
+    try:
+        from bank_retenue_sync.carburant import virement
+        compta = virement.situation(maintenant)
+    except Exception:
+        frappe.log_error(title="Cartes carburant : lien bancaire", message=frappe.get_traceback())
+        compta = {"virements": [], "a_reclasser": []}
+    par_demande = {v["demande"]: v for v in compta["virements"]}
     return {
+        "a_reclasser": compta["a_reclasser"], "total_a_reclasser": flt(sum(x["montant"] for x in compta["a_reclasser"]), 3),
         "cartes": cartes, "a_virer": flt(a_virer, 3), "rib": list(T.RIB_TOTAL),
         "recharges": [{**r, "court": "…" + str(r["carte"])[-6:], "echec": T.echec(r.get("etat")) or T.echec(r.get("etat_demande")),
+                       "compta": par_demande.get(str(r["demande"])),
                        "finie": T.fini(r.get("etat")) or T.fini(r.get("etat_demande"))} for r in recharges[:HISTORIQUE]],
         "reglages": regl, "peut_regler": any(r in frappe.get_roles() for r in ROLES_REGLAGE),
         "passage": {"dernier_succes": etat.get("dernier_succes"), "dernier_essai": etat.get("dernier_essai"),
@@ -104,3 +113,16 @@ def regler_carte(numero: str, vehicule: str = "", conducteur: str = "", seuil=0,
                 "montant_recharge": montant, "suivie": 1 if cint(suivie) else 0})
     doc.save(ignore_permissions=True)
     return {"ok": 1}
+
+
+@frappe.whitelist()
+def corriger_recharge(piece: str):
+    """« Corriger » : une recharge saisie en dépense (donc en charge) est reportée sur « Carte Total - A&S ».
+    La pièce doit figurer dans la liste que l'écran vient d'afficher : on ne reclasse pas n'importe quelle écriture."""
+    _acces(reglage=True)
+    from bank_retenue_sync.carburant import virement
+
+    if piece not in {x["piece"] for x in virement.situation()["a_reclasser"]}:
+        frappe.throw(_("Cette écriture n’est pas (ou plus) une recharge à corriger."))
+    je = virement.reclasser(piece, par=frappe.session.user)
+    return {"je": je.name, "piece": piece}
