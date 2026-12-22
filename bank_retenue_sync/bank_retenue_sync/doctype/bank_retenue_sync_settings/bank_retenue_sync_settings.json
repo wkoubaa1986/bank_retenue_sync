@@ -95,6 +95,7 @@
   "section_cartes_carburant",
   "total_cartes_actif",
   "total_depot_auto",
+  "total_virement_auto",
   "column_break_cartes_carburant",
   "total_seuil_defaut",
   "total_recharge_defaut"
@@ -685,6 +686,13 @@
    "description": "Après chaque relevé BIAT, un virement parti sur un compte de TotalEnergies reçoit sa demande de recharge sur le portail, avec l’avis de la banque. La carte est lue dans le motif du virement (« Recharge carte 000300 »). Rien n’est payé : le virement est déjà parti."
   },
   {
+   "default": "0",
+   "fieldname": "total_virement_auto",
+   "fieldtype": "Check",
+   "label": "Préparer le virement BIAT quand une carte passe sous son seuil (robot)",
+   "description": "Le robot saisit le virement vers TotalEnergies dans MyBIAT et le soumet sans le valider : vous le validez dans l’application MyBIAT Corporate. Un virement par carte ; jamais un second tant que le premier attend ou n’a pas rechargé la carte. Décoché, le bouton « Préparer le virement » de la page reste disponible."
+  },
+  {
    "fieldname": "column_break_cartes_carburant",
    "fieldtype": "Column Break"
   },
@@ -701,7 +709,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-22 13:30:00.000000",
+ "modified": "2026-12-22 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Bank Retenue Sync Settings",

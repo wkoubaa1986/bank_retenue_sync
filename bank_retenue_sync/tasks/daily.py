@@ -108,7 +108,8 @@ def cartes_carburant_job(manuel: int = 0):
         if manuel:
             try:
                 return {"statut": "lu", "lecture": total.rafraichir(), "depots": total.deposer_demandes(),
-                        "virements": total.comptabiliser_virements(), "alerte": total.alerter()}
+                        "virements": total.comptabiliser_virements(), "ordres": total.preparer_virements(),
+                        "alerte": total.alerter()}
             except total.ServiceSansRobot:
                 return {"statut": "service pas a jour"}
         return total.passage()
@@ -190,9 +191,13 @@ def _demander_recharges_total():
 
 
 def recharges_total_job():
-    from bank_retenue_sync.carburant import depot
+    from bank_retenue_sync.carburant import depot, ordre
 
-    return _safe("recharges_total", depot.passage)
+    def travail():
+        # D'abord l'etat des virements prepares (valide ? refuse ?), relu avec le releve ; puis les demandes.
+        return {"ordres": ordre.suivre(), "depots": depot.passage()}
+
+    return _safe("recharges_total", travail)
 
 
 def _passage_biat() -> dict:

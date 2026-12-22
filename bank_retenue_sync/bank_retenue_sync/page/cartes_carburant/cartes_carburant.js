@@ -28,6 +28,7 @@ class CartesCarburant {
     this.$root.on("click", '[data-action="regler"]', (ev) => this.regler($(ev.currentTarget).attr("data-numero")));
     this.$root.on("click", '[data-action="corriger"]', (ev) => this.corriger($(ev.currentTarget).attr("data-piece")));
     this.$root.on("click", '[data-action="choisir"]', (ev) => this.choisir($(ev.currentTarget).attr("data-identifiant")));
+    this.$root.on("click", '[data-action="preparer"]', (ev) => this.preparer($(ev.currentTarget).attr("data-numero")));
     this.charger();
   }
 
@@ -50,6 +51,17 @@ class CartesCarburant {
       bandeau += `<div class="cc-bandeau attente"><div class="gros">⚠️ ${__("Dernière lecture échouée")}</div>
         <div class="petit">${cc_esc(p.erreur)}</div></div>`;
     }
+    // Les virements que le robot a préparés dans MyBIAT : il ne reste qu'à les valider sur le téléphone.
+    (d.virements_prepares || []).forEach((v) => {
+      const titre = v.niveau === "a_approuver" ? `📱 ${__("Virement de {0} DT à valider sur votre téléphone", [cc_dt(v.montant)])}`
+        : v.niveau === "a_verifier" ? `⚠️ ${__("Virement de {0} DT à vérifier dans MyBIAT", [cc_dt(v.montant)])}`
+        : `⏳ ${__("Le robot prépare le virement de {0} DT…", [cc_dt(v.montant)])}`;
+      const suite = v.niveau === "a_approuver"
+        ? __("Carte {0}. Ouvrez l’application MyBIAT Corporate et validez-le. Ensuite tout suit : la demande de recharge est déposée chez Total au relevé suivant.", [v.court])
+        : v.niveau === "a_verifier" ? `${cc_esc(v.texte)}` : __("Carte {0}. Cela prend une à deux minutes.", [v.court]);
+      bandeau += `<div class="cc-bandeau ${v.niveau === "a_approuver" ? "agir" : "attente"}"><div class="gros">${titre}</div>
+        <div class="petit">${suite}</div></div>`;
+    });
     if (d.a_virer > 0) {
       const biat = d.rib[0], autres = d.rib.slice(1);
       bandeau += `<div class="cc-bandeau agir">
@@ -59,9 +71,13 @@ class CartesCarburant {
         <table class="cc-virements">${d.virements_a_faire.map((v) => `<tr>
           <td>${cc_esc(v.vehicule || __("Carte"))} <span class="b">${cc_esc(v.court)}</span></td>
           <td class="n"><b>${cc_dt(v.montant)} DT</b></td>
-          <td>${__("Motif")} : « ${cc_esc(v.motif)} »</td></tr>`).join("")}</table>
-        <div class="petit">${d.depot_auto
-          ? __("Bénéficiaire : TotalEnergies Marketing Tunisie. Faites le virement depuis la BIAT avec ce motif : la demande de recharge est déposée toute seule après le relevé suivant, avec l’avis de la banque.")
+          <td>${__("Motif")} : « ${cc_esc(v.motif)} »</td>
+          <td>${d.peut_regler ? `<button type="button" class="btn btn-danger btn-xs" data-action="preparer" data-numero="${cc_esc(v.numero)}">🏦 ${__("Préparer le virement")}</button>` : ""}</td></tr>
+          ${v.incident ? `<tr><td colspan="4" class="b">${cc_esc(v.incident)}</td></tr>` : ""}`).join("")}</table>
+        <div class="petit">${d.virement_auto
+          ? __("Le robot prépare ce virement dans MyBIAT à la prochaine lecture des cartes ; vous n’aurez qu’à le valider dans l’application MyBIAT Corporate. Pour ne pas attendre : « Préparer le virement ».")
+          : d.depot_auto
+          ? __("Bénéficiaire : TotalEnergies Marketing Tunisie. « Préparer le virement » : le robot le saisit dans MyBIAT et vous le validez sur votre téléphone. Ou faites-le vous-même depuis la BIAT avec ce motif. Ensuite, la demande de recharge est déposée toute seule après le relevé suivant.")
           : __("Bénéficiaire : TotalEnergies Marketing Tunisie. Après chaque virement, déposez la demande de recharge de la carte sur le portail, avec l’avis de virement.")}</div>
         <div class="cc-rib"><div><div class="b">${cc_esc(biat.banque)} · ${cc_esc(biat.agence)}</div><div class="n">${cc_esc(biat.rib)}</div></div>
           <button type="button" class="btn btn-default btn-sm" data-action="copier" data-rib="${cc_esc(biat.rib)}">📋 ${__("Copier le RIB")}</button></div>
@@ -71,7 +87,10 @@ class CartesCarburant {
     } else if (niveaux.includes("en_cours")) {
       bandeau += `<div class="cc-bandeau attente"><div class="gros">⏳ ${__("Recharge en cours chez Total")}</div>
         <div class="petit">${__("Rien à faire : le solde montera dès que Total aura traité la demande.")}</div></div>`;
-    } else if (d.cartes.length && !p.suspendu && niveaux.some((n) => n === "ok")) {
+    } else if (niveaux.includes("virement_parti")) {
+      bandeau += `<div class="cc-bandeau attente"><div class="gros">⏳ ${__("Virement validé, recharge à venir")}</div>
+        <div class="petit">${__("Rien à faire : la demande de recharge est déposée chez Total au prochain relevé BIAT, avec l’avis de la banque.")}</div></div>`;
+    } else if (d.cartes.length && !p.suspendu && niveaux.some((n) => n === "ok") && !(d.virements_prepares || []).length) {
       bandeau += `<div class="cc-bandeau ok"><div class="gros">✅ ${__("Les cartes ont assez de solde")}</div></div>`;
     }
     if (d.a_reclasser.length) {
@@ -90,7 +109,7 @@ class CartesCarburant {
       const qui = c.vehicule || c.conducteur_nom || (c.matricule && c.matricule !== "HORS PARC" ? c.matricule : "") || __("Carte sans véhicule");
       const lignes = [];
       if (c.vehicule && c.conducteur_nom) lignes.push(cc_esc(c.conducteur_nom));
-      if (c.verdict.niveau === "en_cours" || c.verdict.niveau === "bloquee") lignes.push(cc_esc(c.verdict.texte));
+      if (["en_cours", "bloquee", "a_approuver", "a_verifier", "virement_parti", "en_preparation"].includes(c.verdict.niveau)) lignes.push(cc_esc(c.verdict.texte));
       if (c.suivie && c.valide) lignes.push(`${__("Seuil")} <b>${cc_dt(c.seuil)}</b> · ${__("recharge")} <b>${cc_dt(c.montant)}</b>`);
       if (c.releves > 1) lignes.push(`${__("Dépensé sur 30 jours")} : <b>${cc_dt(c.conso_30j)} DT</b> · ${__("ce mois")} : <b>${cc_dt(c.conso_mois)} DT</b>`);
       if (c.derniere_recharge) lignes.push(`${__("Dernière recharge")} : <b>${cc_dt(c.derniere_recharge.montant)} DT</b> ${__("le")} ${cc_jour(c.derniere_recharge.date)}`);
@@ -208,13 +227,27 @@ class CartesCarburant {
     frappe.utils.copy_to_clipboard(brut);
   }
 
+  preparer(numero) {
+    const v = this.d.virements_a_faire.find((x) => x.numero === numero);
+    if (!v) return;
+    frappe.confirm(
+      __("Le robot va préparer dans MyBIAT un virement de <b>{0} DT</b> vers TotalEnergies pour la carte <b>{1}</b> (motif « {2} »).<br><br>Il ne le valide pas : vous le validerez dans l’application MyBIAT Corporate.", [cc_dt(v.montant), cc_esc(v.court), cc_esc(v.motif)]),
+      async () => {
+        await frappe.call({ method: CC_API + "preparer_virement", args: { numero }, freeze: true });
+        frappe.show_alert({ message: __("Le robot prépare le virement : une à deux minutes."), indicator: "blue" });
+        this.charger();
+      });
+  }
+
   regler(numero) {
     const c = this.d.cartes.find((x) => x.numero === numero);
     if (!c) return;
     const dlg = new frappe.ui.Dialog({
       title: __("Carte {0}", [c.court]),
       fields: [
-        { fieldname: "vehicule", fieldtype: "Data", label: __("Véhicule"), default: c.vehicule || "" },
+        { fieldname: "vehicule", fieldtype: "Autocomplete", label: __("Véhicule"), default: c.vehicule || "",
+          options: this.d.vehicules || [], ignore_validation: 1, max_items: 40,
+          description: __("Choisissez dans la liste des véhicules, ou écrivez librement.") },
         { fieldname: "conducteur", fieldtype: "Link", options: "Employee", label: __("Conducteur habituel"), default: c.conducteur || "" },
         { fieldname: "seuil", fieldtype: "Float", precision: 3, label: __("Seuil d’alerte (DT)"), default: c.seuil_propre || 0,
           description: __("0 = le seuil par défaut ({0} DT)", [cc_dt(this.d.reglages.seuil)]) },

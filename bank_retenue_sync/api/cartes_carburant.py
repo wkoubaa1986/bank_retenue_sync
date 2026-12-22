@@ -53,13 +53,15 @@ def situation():
             "seuil": regle["seuil"], "montant": regle["montant"],
             "seuil_propre": flt(c.get("seuil")), "montant_propre": flt(c.get("montant_recharge")),
             "verdict": v,
+            "ordre_statut": c.get("ordre_statut"), "ordre_detail": c.get("ordre_detail"), "ordre_le": c.get("ordre_le"),
             "conso_30j": T.consommation(releves, siennes, maintenant - timedelta(days=30), maintenant),
             "conso_mois": T.consommation(releves, siennes, debut_mois, maintenant),
             "releves": len(releves),
             "derniere_recharge": next(({"date": r["date_demande"], "montant": r["montant"], "mode": r["mode"]}
                                        for r in siennes if str(r.get("etat") or "").lower().startswith("recharg")), None),
         })
-    ordre = {"a_recharger": 0, "bloquee": 1, "en_cours": 2, "inconnu": 3, "ok": 4, "non_suivie": 5}
+    ordre = {"a_verifier": 0, "a_approuver": 0, "a_recharger": 0, "en_preparation": 1, "bloquee": 1, "virement_parti": 2,
+             "en_cours": 2, "inconnu": 3, "ok": 4, "non_suivie": 5}
     cartes.sort(key=lambda x: (ordre.get(x["verdict"]["niveau"], 9), x["numero"]))
     etat = T.etat_passage()
     try:
@@ -74,26 +76,50 @@ def situation():
         depot_auto = depot.actif()
     except Exception:
         depot_auto = False
+    try:
+        from bank_retenue_sync.carburant import ordre as O
+        virement_auto = O.actif()
+    except Exception:
+        virement_auto = False
     return {
         "a_reclasser": compta["a_reclasser"], "total_a_reclasser": flt(sum(x["montant"] for x in compta["a_reclasser"]), 3),
         "cartes": cartes, "a_virer": flt(a_virer, 3), "rib": list(T.RIB_TOTAL),
         # Un virement PAR CARTE (décision du 22/12/2026) : l'écran les liste, il n'additionne pas.
         "virements_a_faire": [{"numero": c["numero"], "court": c["court"], "vehicule": c["vehicule"],
-                               "montant": c["verdict"]["montant"], "motif": T.motif_virement(c)}
+                               "montant": c["verdict"]["montant"], "motif": T.motif_virement(c),
+                               # pourquoi le robot ne l'a pas préparé (refus sur le téléphone, incident)
+                               "incident": c.get("ordre_detail") if c.get("ordre_statut") in ("refuse", "erreur") else None}
                               for c in cartes if c["verdict"]["niveau"] == "a_recharger"],
         "recharges": [{**r, "court": "…" + str(r["carte"])[-6:], "echec": T.echec(r.get("etat")) or T.echec(r.get("etat_demande")),
                        "compta": par_demande.get(str(r["demande"])),
                        "finie": T.fini(r.get("etat")) or T.fini(r.get("etat_demande"))} for r in recharges[:HISTORIQUE]],
         # Les virements BIAT partis chez Total, et où en est leur demande de recharge (dernier passage).
         "depots": [{**x, "court": ("…" + str(x["carte"])[-6:]) if x.get("carte") else ""} for x in etat.get("depots") or []],
-        "depots_le": etat.get("depots_le"), "depot_auto": depot_auto,
+        "depots_le": etat.get("depots_le"), "depot_auto": depot_auto, "virement_auto": virement_auto,
+        # Les virements que le robot a préparés (ou tenté) et qui demandent un geste : valider, vérifier.
+        "virements_prepares": [{"numero": c["numero"], "court": c["court"], "vehicule": c["vehicule"],
+                                "niveau": c["verdict"]["niveau"], "montant": c["verdict"].get("montant"),
+                                "texte": c["verdict"]["texte"], "le": c.get("ordre_le")}
+                               for c in cartes if c["verdict"]["niveau"] in ("a_approuver", "a_verifier", "en_preparation")],
         "cartes_valides": [{"numero": c["numero"], "libelle": " · ".join(p for p in (c["court"], c.get("vehicule")) if p)}
                            for c in cartes if c["valide"]],
         "reglages": regl, "peut_regler": any(r in frappe.get_roles() for r in ROLES_REGLAGE),
+        "vehicules": _vehicules(),
         "passage": {"dernier_succes": etat.get("dernier_succes"), "dernier_essai": etat.get("dernier_essai"),
                     "reussi": cint(etat.get("reussi")), "erreur": etat.get("erreur"), "suspendu": cint(etat.get("suspendu")),
                     "en_cours": cint(etat.get("en_cours")), "demande_le": etat.get("demande_le")},
     }
+
+
+def _vehicules() -> list:
+    """Les véhicules d'ERPNext (fiches « Vehicle »), pour le choix dans « Régler » : « plaque · modèle ».
+    Simple aide à la saisie : le champ de la carte reste un texte libre."""
+    try:
+        lus = frappe.get_all("Vehicle", fields=["license_plate", "model"], order_by="license_plate asc", limit_page_length=300)
+    except Exception:
+        return []
+    return [" · ".join(x for x in ((v.license_plate or "").strip(), (v.model or "").strip()) if x and x != "0")
+            for v in lus if (v.license_plate or "").strip()]
 
 
 @frappe.whitelist()
@@ -174,3 +200,36 @@ def deposer_demande_job(identifiant: str, carte: str, par: str = None):
     finally:
         T._noter_passage(en_cours=0)
         frappe.db.commit()
+
+
+@frappe.whitelist()
+def preparer_virement(numero: str):
+    """« Préparer le virement » : le robot saisit dans MyBIAT le virement de recharge de CETTE carte et le soumet
+    sans le valider — la validation se fait dans l'application MyBIAT Corporate. Geste réservé aux gestionnaires ;
+    le service bancaire tient lui-même le compte bénéficiaire, les plafonds et l'absence de doublon."""
+    _acces(reglage=True)
+    if not frappe.db.exists(T.DOCTYPE_CARTE, numero):
+        frappe.throw(_("Carte inconnue."))
+    carte = next((c for c in situation()["virements_a_faire"] if c["numero"] == numero), None)
+    if not carte:
+        frappe.throw(_("Cette carte n’attend pas (ou plus) de virement."))
+    T._noter_passage(en_cours=1, demande_le=frappe.utils.now())
+    frappe.enqueue("bank_retenue_sync.api.cartes_carburant.preparer_virement_job", queue="long", timeout=1200,
+                   job_id="brs-virement_total-%s" % numero, deduplicate=True, numero=numero, par=frappe.session.user)
+    return {"demande": 1, "montant": carte["montant"]}
+
+
+def preparer_virement_job(numero: str, par: str | None = None):
+    from bank_retenue_sync.carburant import ordre
+
+    try:
+        return ordre.preparer_pour(numero, par=par)
+    except Exception:
+        frappe.log_error(title="Cartes carburant : virement préparé", message=frappe.get_traceback())
+        raise
+    finally:
+        try:
+            T._noter_passage(en_cours=0)
+            frappe.db.commit()
+        except Exception:
+            pass

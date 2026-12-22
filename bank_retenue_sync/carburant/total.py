@@ -32,6 +32,10 @@ ETATS_ECHEC = ("annulée", "annulee", "refusée", "refusee", "doublon", "erreur 
 #: abandonné reste « Déposée » pour toujours : demande 973100 du 05/09/2026).
 JOURS_DEMANDE_OUVERTE = 10
 JOURS_RAPPEL = 2
+# Le virement préparé par le robot (`carburant.ordre`) : ce qui retient d'en demander un autre.
+MINUTES_PREPARATION = 45                # au-delà, une préparation sans nouvelles est « à vérifier »
+JOURS_A_VERIFIER = 5
+JOURS_VIREMENT_SANS_RECHARGE = 30       # un virement validé retient tant que la carte n'est pas rechargée
 #: Comptes de TotalEnergies Marketing Tunisie pour un virement (page « RIB Bancaire » du portail, lue le 22/12/2026).
 RIB_TOTAL = (
     {"banque": "BIAT", "agence": "El Menzah", "rib": "08 008 00067 10 00100 4 68"},
@@ -120,9 +124,47 @@ def recharge_en_cours(carte: str, recharges: list, maintenant: datetime) -> dict
     return max(ouvertes, key=lambda x: x[0])[1] if ouvertes else None
 
 
+def ordre_qui_retient(carte: dict, recharges: list, maintenant: datetime) -> dict | None:
+    """Le virement déjà préparé (ou validé) pour cette carte, qui interdit d'en demander un autre : un verdict, ou
+    None. JAMAIS DEUX VIREMENTS POUR LA MÊME RECHARGE : un virement en attente de validation retient sans limite
+    de durée ; un virement validé retient jusqu'à ce que Total ait rechargé la carte."""
+    statut, le = carte.get("ordre_statut"), _quand(carte.get("ordre_le"))
+    if not statut or le is None:
+        return None
+    montant, age, jour = _nombre(carte.get("ordre_montant")), maintenant - le, le.strftime("%d-%m")
+    if statut == "en_preparation" and age <= timedelta(minutes=MINUTES_PREPARATION):
+        return {"niveau": "en_preparation", "montant": montant, "titre": "Virement en préparation",
+                "texte": "Le robot prépare le virement de %s DT dans MyBIAT" % dt(montant)}
+    if statut in ("en_preparation", "incertain"):
+        if age > timedelta(days=JOURS_A_VERIFIER):
+            return None
+        return {"niveau": "a_verifier", "montant": montant, "titre": "Virement à vérifier dans MyBIAT",
+                "texte": "Virement de %s DT du %s : le robot n’a pas eu de réponse. Vérifiez « Suivi des virements » "
+                         "dans MyBIAT avant d’en refaire un." % (dt(montant), jour)}
+    if statut == "a_approuver":
+        return {"niveau": "a_approuver", "montant": montant, "titre": "Virement de %s DT à valider" % dt(montant),
+                "texte": "Virement de %s DT préparé le %s : validez-le dans l’application MyBIAT Corporate"
+                         % (dt(montant), jour)}
+    if statut == "execute":
+        if age > timedelta(days=JOURS_VIREMENT_SANS_RECHARGE):
+            return None
+        numero = carte.get("numero") or carte.get("name")
+        for r in recharges or []:
+            quand = _quand(r.get("date_demande"))
+            if r.get("carte") == numero and quand and quand >= le - timedelta(hours=1) \
+                    and str(r.get("etat") or "").lower().startswith("recharg"):
+                return None                             # cette recharge-là est faite : la suivante est une autre
+        return {"niveau": "virement_parti", "montant": montant, "titre": "Virement de %s DT parti" % dt(montant),
+                "texte": "Virement de %s DT validé le %s : %s" % (
+                    dt(montant), jour, "la demande de recharge suit au prochain relevé BIAT"
+                    if age <= timedelta(days=3) else "carte pas encore rechargée, à voir avec Total")}
+    return None                                         # refusé, incident : rien n'est parti
+
+
 def verdict(carte: dict, regle: dict, recharges: list, maintenant: datetime) -> dict:
     """CE QU'IL Y A À FAIRE pour une carte. -> {niveau, texte, montant?}
-    niveaux : `ok`, `a_recharger`, `en_cours`, `bloquee`, `inconnu`, `non_suivie`."""
+    niveaux : `ok`, `a_recharger`, `en_cours`, `bloquee`, `inconnu`, `non_suivie`, et, quand un virement a été
+    préparé par le robot : `en_preparation`, `a_approuver`, `a_verifier`, `virement_parti`."""
     if not carte.get("suivie"):
         return {"niveau": "non_suivie", "texte": "Carte non suivie" if carte.get("valide")
                 else "Carte bloquée chez Total, non suivie"}
@@ -140,6 +182,9 @@ def verdict(carte: dict, regle: dict, recharges: list, maintenant: datetime) -> 
                     dt(cours.get("montant")), cours.get("demande"),
                     (cours.get("etat_demande") or cours.get("etat") or "déposée").lower())}
     if solde < regle["seuil"]:
+        retenu = ordre_qui_retient(carte, recharges, maintenant)
+        if retenu:
+            return retenu
         return {"niveau": "a_recharger", "montant": regle["montant"],
                 "titre": "À recharger : %s DT" % dt(regle["montant"]),
                 "texte": "À recharger : %s DT (solde %s DT, seuil %s DT)" % (
@@ -148,8 +193,9 @@ def verdict(carte: dict, regle: dict, recharges: list, maintenant: datetime) -> 
 
 
 def doit_alerter(niveau: str, alerte_le, maintenant: datetime) -> bool:
-    """Une alerte à l'entrée sous le seuil (ou au blocage), puis un rappel tous les JOURS_RAPPEL jours."""
-    if niveau not in ("a_recharger", "bloquee"):
+    """Une alerte à l'entrée sous le seuil (ou au blocage), puis un rappel tous les JOURS_RAPPEL jours. Un virement
+    préparé qui attend sa validation (ou une vérification) est rappelé de la même façon."""
+    if niveau not in ("a_recharger", "bloquee", "a_approuver", "a_verifier"):
         return False
     derniere = _quand(alerte_le)
     return derniere is None or maintenant - derniere >= timedelta(days=JOURS_RAPPEL)
@@ -207,6 +253,20 @@ def nom_court(carte: dict) -> str:
 def motif_virement(carte: dict) -> str:
     """Le motif à écrire sur le virement : il dit la carte, puisqu'on vire CARTE PAR CARTE (décision du 22/12/2026)."""
     return "Recharge carte " + str(carte.get("numero") or "")[-6:]
+
+
+def sujet_alerte(verdicts: list) -> str:
+    """Le titre de l'alerte : ce qu'il y a de plus pressant à faire."""
+    niveaux = [v["niveau"] for v in verdicts]
+    montants = [_nombre(v.get("montant")) for v in verdicts if v["niveau"] == "a_recharger"]
+    if montants:
+        return ("%s DT à virer" % dt(sum(montants))) if len(montants) == 1 \
+            else "%d virements à faire (%s DT)" % (len(montants), dt(sum(montants)))
+    if "a_approuver" in niveaux:
+        return "virement à valider dans l’application MyBIAT"
+    if "a_verifier" in niveaux:
+        return "virement à vérifier dans MyBIAT"
+    return "carte bloquée"
 
 
 def message_alerte(lignes: list) -> str:
@@ -351,7 +411,9 @@ def rafraichir(timeout: int = 600, force: bool = False) -> dict:
 def _cartes() -> list:
     return frappe.get_all(DOCTYPE_CARTE, fields=["name", "numero", "nom_portail", "matricule", "suivie", "vehicule",
                                                  "conducteur", "seuil", "montant_recharge", "etat_portail", "valide",
-                                                 "solde", "solde_le", "lu_le", "alerte_le"], order_by="numero")
+                                                 "solde", "solde_le", "lu_le", "alerte_le", "ordre_virement",
+                                                 "ordre_le", "ordre_montant", "ordre_statut", "ordre_detail"],
+                          order_by="numero")
 
 
 def _recharges(depuis=None) -> list:
@@ -376,7 +438,7 @@ def alerter(maintenant: datetime | None = None) -> dict:
     l'entrée, un rappel tous les deux jours, plus rien dès qu'une recharge est en cours ou créditée."""
     maintenant = maintenant or frappe.utils.now_datetime()
     regl = reglages()
-    recharges = _recharges(maintenant - timedelta(days=JOURS_DEMANDE_OUVERTE + 1))
+    recharges = _recharges(maintenant - timedelta(days=JOURS_VIREMENT_SANS_RECHARGE + 2))
     a_dire, calmes = [], []
     for c in _cartes():
         v = verdict(c, reglage(c, regl["seuil"], regl["recharge"]), recharges, maintenant)
@@ -390,8 +452,7 @@ def alerter(maintenant: datetime | None = None) -> dict:
         return {"statut": "rien à dire", "cartes": 0}
     montants = [_nombre(x["verdict"].get("montant")) for x in a_dire if x["verdict"]["niveau"] == "a_recharger"]
     a_virer = sum(montants)
-    sujet = "%s — %s" % (SUJET_ALERTE, "carte bloquée" if not montants else ("%s DT à virer" % dt(a_virer))
-                         if len(montants) == 1 else "%d virements à faire (%s DT)" % (len(montants), dt(a_virer)))
+    sujet = "%s — %s" % (SUJET_ALERTE, sujet_alerte([x["verdict"] for x in a_dire]))
     message = message_alerte(a_dire)
     destinataires = _destinataires()
     for user in destinataires:
@@ -413,7 +474,7 @@ def passage() -> dict:
     except ServiceSansRobot:
         return {"statut": "service pas à jour"}             # ni erreur ni bruit : l'écran le dit
     return {"statut": "lu", "lecture": lecture, "depots": deposer_demandes(), "virements": comptabiliser_virements(),
-            "alerte": alerter()}
+            "ordres": preparer_virements(), "alerte": alerter()}
 
 
 def deposer_demandes() -> dict:
@@ -424,6 +485,17 @@ def deposer_demandes() -> dict:
         return depot.passage()
     except Exception as e:
         frappe.log_error(title="Recharges Total : dépôt des demandes", message=frappe.get_traceback())
+        return {"statut": "erreur", "erreur": str(e)[:200]}
+
+
+def preparer_virements() -> dict:
+    """Le virement BIAT de chaque carte passée sous son seuil, préparé par le robot et laissé à valider
+    (`carburant.ordre`). AVANT l'alerte : elle dira « à valider » plutôt que « à faire ». Jamais fatal."""
+    try:
+        from bank_retenue_sync.carburant import ordre
+        return ordre.passage()
+    except Exception as e:
+        frappe.log_error(title="Recharges Total : virement préparé", message=frappe.get_traceback())
         return {"statut": "erreur", "erreur": str(e)[:200]}
 
 

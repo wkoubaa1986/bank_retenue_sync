@@ -22,7 +22,14 @@
   "column_break_portail",
   "solde_le",
   "lu_le",
-  "alerte_le"
+  "alerte_le",
+  "section_ordre",
+  "ordre_statut",
+  "ordre_montant",
+  "ordre_le",
+  "column_break_ordre",
+  "ordre_virement",
+  "ordre_detail"
  ],
  "fields": [
   {
@@ -136,11 +143,52 @@
    "fieldtype": "Datetime",
    "label": "Dernière alerte",
    "read_only": 1
+  },
+  {
+   "fieldname": "section_ordre",
+   "fieldtype": "Section Break",
+   "label": "Virement préparé par le robot (BIAT)"
+  },
+  {
+   "fieldname": "ordre_statut",
+   "fieldtype": "Select",
+   "label": "État du virement",
+   "read_only": 1,
+   "options": "\nen_preparation\na_approuver\nexecute\nrefuse\nincertain\nerreur"
+  },
+  {
+   "fieldname": "ordre_montant",
+   "fieldtype": "Float",
+   "precision": "3",
+   "label": "Montant du virement",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ordre_le",
+   "fieldtype": "Datetime",
+   "label": "Virement du",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_ordre",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "ordre_virement",
+   "fieldtype": "Data",
+   "label": "Ordre MyBIAT",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ordre_detail",
+   "fieldtype": "Small Text",
+   "label": "Détail",
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-22 10:00:00.000000",
+ "modified": "2026-12-22 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "BRS Carte Carburant",
