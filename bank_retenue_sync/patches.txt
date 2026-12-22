@@ -61,3 +61,5 @@ bank_retenue_sync.patches.leasing_jaecoo_mise_en_place
 bank_retenue_sync.patches.cartes_carburant_reglages
 # Cartes carburant TotalEnergies : depot automatique de la demande de recharge apres un virement BIAT, allume (22/12/2026).
 bank_retenue_sync.patches.cartes_carburant_depot_auto
+# Cartes carburant TotalEnergies : les trois recharges de decembre 2026 saisies en charge (ACC-JV-2026-01142, 01149, 01196 ; 1 300 DT) reportees sur « Carte Total - A&S », comme sur le dev (22/12/2026).
+bank_retenue_sync.patches.recharges_total_decembre_2026
