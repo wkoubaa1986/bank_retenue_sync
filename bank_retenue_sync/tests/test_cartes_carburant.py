@@ -80,14 +80,21 @@ class TestAlerte(unittest.TestCase):
         for niveau in ("ok", "en_cours", "inconnu", "non_suivie"):
             self.assertFalse(T.doit_alerter(niveau, None, MAINTENANT), niveau)
 
-    def test_le_message_additionne_et_donne_le_rib(self):
+    def test_le_message_liste_un_virement_par_carte(self):
+        """Décision du 22/12/2026 : « on va faire carte par carte » — jamais de total à virer en une fois."""
         lignes = [{"carte": carte(B, solde=3.0, vehicule="Partner 121"), "verdict": T.verdict(carte(B, solde=3.0), REGLE, [], MAINTENANT)},
                   {"carte": carte(A, solde=40.0, matricule="HORS PARC"), "verdict": T.verdict(carte(A, solde=40.0), {"seuil": 100.0, "montant": 250.0}, [], MAINTENANT)}]
         m = T.message_alerte(lignes)
         self.assertIn("…000300 · Partner 121", m)
         self.assertIn("<b>…000201</b>", m)                      # « HORS PARC » n'est pas un nom de véhicule
-        self.assertIn("<b>550,000 DT</b>", m)
+        self.assertIn("Un virement PAR CARTE", m)
+        self.assertIn("• <b>300,000 DT</b> — motif « Recharge carte 000300 »", m)
+        self.assertIn("• <b>250,000 DT</b> — motif « Recharge carte 000201 »", m)
+        self.assertNotIn("550,000", m)
         self.assertIn("08 008 00067 10 00100 4 68", m)
+        une = T.message_alerte(lignes[:1])
+        self.assertIn("Virement à faire à TotalEnergies", une)
+        self.assertNotIn("PAR CARTE", une)
         seule = T.message_alerte([{"carte": carte(valide=0), "verdict": {"niveau": "bloquee", "texte": "Carte bloquée chez Total : X"}}])
         self.assertNotIn("Virement", seule)
 

@@ -51,8 +51,14 @@ class CartesCarburant {
     if (d.a_virer > 0) {
       const biat = d.rib[0], autres = d.rib.slice(1);
       bandeau += `<div class="cc-bandeau agir">
-        <div class="gros">${__("Virement à faire à Total : {0} DT", [cc_dt(d.a_virer)])}</div>
-        <div class="petit">${__("Bénéficiaire : TotalEnergies Marketing Tunisie. Après le virement, déposez la demande de recharge sur le portail avec l’avis de virement.")}</div>
+        <div class="gros">${d.virements_a_faire.length > 1
+          ? __("{0} virements à faire à Total, un par carte", [d.virements_a_faire.length])
+          : __("Virement à faire à Total : {0} DT", [cc_dt(d.a_virer)])}</div>
+        <table class="cc-virements">${d.virements_a_faire.map((v) => `<tr>
+          <td>${cc_esc(v.vehicule || __("Carte"))} <span class="b">${cc_esc(v.court)}</span></td>
+          <td class="n"><b>${cc_dt(v.montant)} DT</b></td>
+          <td>${__("Motif")} : « ${cc_esc(v.motif)} »</td></tr>`).join("")}</table>
+        <div class="petit">${__("Bénéficiaire : TotalEnergies Marketing Tunisie. Après chaque virement, déposez la demande de recharge de la carte sur le portail, avec l’avis de virement.")}</div>
         <div class="cc-rib"><div><div class="b">${cc_esc(biat.banque)} · ${cc_esc(biat.agence)}</div><div class="n">${cc_esc(biat.rib)}</div></div>
           <button type="button" class="btn btn-default btn-sm" data-action="copier" data-rib="${cc_esc(biat.rib)}">📋 ${__("Copier le RIB")}</button></div>
         <details class="cc-autres"><summary>${__("Autres banques de Total")}</summary>

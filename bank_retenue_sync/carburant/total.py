@@ -198,22 +198,32 @@ def consommation(releves: list, recharges: list, debut: datetime, fin: datetime)
     return round(total, 3)
 
 
+def nom_court(carte: dict) -> str:
+    """« …000300 · Partner » : les six derniers chiffres, puis le véhicule (ou le matricule du portail)."""
+    matricule = carte.get("matricule") if str(carte.get("matricule") or "").upper() != "HORS PARC" else ""
+    return " · ".join(p for p in ("…" + str(carte.get("numero") or "")[-6:], carte.get("vehicule") or matricule) if p)
+
+
+def motif_virement(carte: dict) -> str:
+    """Le motif à écrire sur le virement : il dit la carte, puisqu'on vire CARTE PAR CARTE (décision du 22/12/2026)."""
+    return "Recharge carte " + str(carte.get("numero") or "")[-6:]
+
+
 def message_alerte(lignes: list) -> str:
-    """Le texte de l'alerte (HTML court) pour les cartes à recharger ou bloquées. `lignes` : [{carte, verdict}]."""
-    a_virer = sum(_nombre(x["verdict"].get("montant")) for x in lignes if x["verdict"]["niveau"] == "a_recharger")
-    corps = []
-    for x in lignes:
-        c, v = x["carte"], x["verdict"]
-        matricule = c.get("matricule") if str(c.get("matricule") or "").upper() != "HORS PARC" else ""
-        nom = " · ".join(p for p in ("…" + str(c.get("numero") or "")[-6:], c.get("vehicule") or matricule) if p)
-        corps.append("<b>%s</b> : %s" % (nom, v["texte"]))
-    texte = "<br>".join(corps)
+    """Le texte de l'alerte (HTML court) pour les cartes à recharger ou bloquées. `lignes` : [{carte, verdict}].
+    UN VIREMENT PAR CARTE (décision du 22/12/2026) : jamais de total à virer en une fois."""
+    a_virer = [x for x in lignes if x["verdict"]["niveau"] == "a_recharger"]
+    texte = "<br>".join("<b>%s</b> : %s" % (nom_court(x["carte"]), x["verdict"]["texte"]) for x in lignes)
     if a_virer:
         biat = RIB_TOTAL[0]
-        texte += ("<br><br>Virement à faire à TotalEnergies Marketing Tunisie : <b>%s DT</b><br>%s %s : <b>%s</b>"
+        texte += "<br><br>" + ("Un virement PAR CARTE à TotalEnergies Marketing Tunisie :" if len(a_virer) > 1
+                               else "Virement à faire à TotalEnergies Marketing Tunisie :")
+        texte += "".join("<br>• <b>%s DT</b> — motif « %s »" % (dt(x["verdict"]["montant"]), motif_virement(x["carte"]))
+                         for x in a_virer)
+        texte += ("<br>%s %s : <b>%s</b>"
                   "<br>Ne saisissez pas de dépense pour ce virement : une fois la demande de recharge déposée sur le "
                   "portail, il est comptabilisé tout seul (Banque › Cartes carburant)."
-                  % (dt(a_virer), biat["banque"], biat["agence"], biat["rib"]))
+                  % (biat["banque"], biat["agence"], biat["rib"]))
     return texte
 
 
@@ -378,8 +388,10 @@ def alerter(maintenant: datetime | None = None) -> dict:
         frappe.db.set_value(DOCTYPE_CARTE, nom, "alerte_le", None, update_modified=False)
     if not a_dire:
         return {"statut": "rien à dire", "cartes": 0}
-    a_virer = sum(_nombre(x["verdict"].get("montant")) for x in a_dire if x["verdict"]["niveau"] == "a_recharger")
-    sujet = "%s — %s" % (SUJET_ALERTE, ("%s DT à virer" % dt(a_virer)) if a_virer else "carte bloquée")
+    montants = [_nombre(x["verdict"].get("montant")) for x in a_dire if x["verdict"]["niveau"] == "a_recharger"]
+    a_virer = sum(montants)
+    sujet = "%s — %s" % (SUJET_ALERTE, "carte bloquée" if not montants else ("%s DT à virer" % dt(a_virer))
+                         if len(montants) == 1 else "%d virements à faire (%s DT)" % (len(montants), dt(a_virer)))
     message = message_alerte(a_dire)
     destinataires = _destinataires()
     for user in destinataires:

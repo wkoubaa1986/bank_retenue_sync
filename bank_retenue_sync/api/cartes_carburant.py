@@ -71,6 +71,10 @@ def situation():
     return {
         "a_reclasser": compta["a_reclasser"], "total_a_reclasser": flt(sum(x["montant"] for x in compta["a_reclasser"]), 3),
         "cartes": cartes, "a_virer": flt(a_virer, 3), "rib": list(T.RIB_TOTAL),
+        # Un virement PAR CARTE (décision du 22/12/2026) : l'écran les liste, il n'additionne pas.
+        "virements_a_faire": [{"numero": c["numero"], "court": c["court"], "vehicule": c["vehicule"],
+                               "montant": c["verdict"]["montant"], "motif": T.motif_virement(c)}
+                              for c in cartes if c["verdict"]["niveau"] == "a_recharger"],
         "recharges": [{**r, "court": "…" + str(r["carte"])[-6:], "echec": T.echec(r.get("etat")) or T.echec(r.get("etat_demande")),
                        "compta": par_demande.get(str(r["demande"])),
                        "finie": T.fini(r.get("etat")) or T.fini(r.get("etat_demande"))} for r in recharges[:HISTORIQUE]],

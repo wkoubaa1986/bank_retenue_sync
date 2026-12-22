@@ -103,23 +103,55 @@ def _candidat(demande: dict, m: dict) -> bool:
 
 def apparier(demandes: list, mouvements: list) -> list:
     """Chaque demande face aux virements émis des deux banques. -> [{demande, statut, mouvement?, candidats?}]
-    statuts : `apparie` (un seul virement, qui ne répond qu'à cette demande), `attend` (aucun virement vu),
-    `ambigu` (plusieurs virements possibles, ou un virement pour plusieurs demandes : on ne tranche pas)."""
-    possibles = {d["demande"]: [m for m in mouvements or [] if _candidat(d, m)] for d in demandes or []}
-    courtises = {}
-    for demande, ms in possibles.items():
-        for m in ms:
-            courtises.setdefault(m["cle"], []).append(demande)
+    statuts : `apparie`, `attend` (aucun virement vu), `ambigu` (on ne tranche pas).
+
+    ON VIRE CARTE PAR CARTE (décision du 22/12/2026) : deux cartes rechargées de 300 le même jour donnent deux
+    demandes et deux virements du même montant. Chacun pourrait répondre à l'autre, mais l'écriture est la même
+    quel que soit le couple (Dr Carte Total / Cr banque, par virement) : autant de virements que de demandes dans le
+    groupe, on les marie dans l'ordre des dates. Un virement de plus ou de moins (un salaire du même montant, une
+    demande sans son virement) et tout le groupe reste `ambigu`."""
+    demandes, mouvements = list(demandes or []), list(mouvements or [])
+    possibles = {d["demande"]: [m for m in mouvements if _candidat(d, m)] for d in demandes}
+    # Groupes reliés par au moins une candidature (une demande et un virement qui peuvent se répondre).
+    groupe_de, groupes = {}, []
+    for d in demandes:
+        if not possibles[d["demande"]]:
+            continue
+        cles = {("d", d["demande"])} | {("m", m["cle"]) for m in possibles[d["demande"]]}
+        touches = [g for g in groupes if g & cles]
+        fusion = set(cles).union(*touches) if touches else set(cles)
+        groupes = [g for g in groupes if g not in touches] + [fusion]
+    for g in groupes:
+        for cle in g:
+            groupe_de[cle] = g
+    par_cle = {m["cle"]: m for m in mouvements}
+    maries = {}
+    for g in groupes:
+        ds = sorted((d for d in demandes if ("d", d["demande"]) in g), key=lambda d: (d["date"], d["demande"]))
+        ms = sorted((par_cle[c] for t, c in g if t == "m"), key=lambda m: (str(m.get("date")), str(m["cle"])))
+        if len(ds) == len(ms) and all(_candidat(d, m) for d, m in zip(ds, ms)):
+            maries.update({d["demande"]: m for d, m in zip(ds, ms)})
     out = []
-    for d in demandes or []:
-        ms = possibles[d["demande"]]
-        if not ms:
+    for d in demandes:
+        if not possibles[d["demande"]]:
             out.append({"demande": d, "statut": "attend"})
-        elif len(ms) == 1 and len(courtises[ms[0]["cle"]]) == 1:
-            out.append({"demande": d, "statut": "apparie", "mouvement": ms[0]})
+        elif d["demande"] in maries:
+            out.append({"demande": d, "statut": "apparie", "mouvement": maries[d["demande"]]})
         else:
-            out.append({"demande": d, "statut": "ambigu", "candidats": [m["cle"] for m in ms]})
+            out.append({"demande": d, "statut": "ambigu",
+                        "candidats": sorted(c for t, c in groupe_de[("d", d["demande"])] if t == "m")})
     return out
+
+
+def est_candidat(mouvement: dict, piece: dict | None) -> bool:
+    """Un virement déjà expliqué par AUTRE CHOSE (un salaire, un ordre de paiement, un fournisseur) ne répond à
+    aucune demande de recharge. Restent candidats : le virement sans pièce, celui dont la pièce touche « Carte
+    Total », et celui qu'une dépense de caisse explique (c'est là qu'une recharge se saisit par erreur)."""
+    if not mouvement.get("document_name"):
+        return True
+    if mouvement.get("document_type") != "Journal Entry" or not piece:
+        return False
+    return touche_la_carte(piece) or str(piece.get("cheque_no") or "").startswith(("Dépense caisse — ", PREFIXE_RECHARGE))
 
 
 def touche_la_carte(piece: dict) -> bool:
@@ -171,6 +203,16 @@ def _mouvements(depuis) -> list:
                           order_by="date asc", limit_page_length=0)
 
 
+def _virements_candidats(depuis) -> list:
+    """Les virements émis qui peuvent répondre à une demande de recharge (`est_candidat`)."""
+    out = []
+    for m in _mouvements(depuis):
+        piece = _piece(m["document_name"]) if m.get("document_type") == "Journal Entry" and m.get("document_name") else None
+        if est_candidat(m, piece):
+            out.append(m)
+    return out
+
+
 def _demandes(depuis) -> list:
     return demandes_par_virement(frappe.get_all(
         "BRS Recharge Carte Carburant", filters={"date_demande": [">=", depuis]},
@@ -204,7 +246,7 @@ def situation(maintenant: datetime | None = None) -> dict:
     depuis = (maintenant - timedelta(days=PROFONDEUR_JOURS)).date()
     reclasses = _reclassements()
     virements, a_reclasser, vues = [], [], set()
-    for a in apparier(_demandes(depuis), _mouvements(depuis - timedelta(days=JOURS_AVANT))):
+    for a in apparier(_demandes(depuis), _virements_candidats(depuis - timedelta(days=JOURS_AVANT))):
         d, m = a["demande"], a.get("mouvement")
         ligne = {"demande": d["demande"], "date": d["date"], "total": d["total"], "statut": a["statut"]}
         if m:
@@ -254,7 +296,7 @@ def comptabiliser(insert: bool = True, maintenant: datetime | None = None) -> li
     comptes, bilan = _comptes(), []
     regles = engine.load_rules()
     en_attente = ordres.ordres_en_attente()
-    for a in apparier(_demandes(depuis), _mouvements(depuis - timedelta(days=JOURS_AVANT))):
+    for a in apparier(_demandes(depuis), _virements_candidats(depuis - timedelta(days=JOURS_AVANT))):
         m, d = a.get("mouvement"), a["demande"]
         if a["statut"] != "apparie" or m.get("document_name") or m.get("ignore_manuel"):
             continue

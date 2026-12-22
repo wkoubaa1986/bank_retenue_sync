@@ -77,6 +77,38 @@ class TestAppariement(unittest.TestCase):
         a = V.apparier(demandes, [mouvement()])
         self.assertEqual([x["statut"] for x in a], ["ambigu", "ambigu"])
 
+    def test_carte_par_carte_deux_virements_de_300_le_meme_jour(self):
+        """Décision du 22/12/2026 : un virement et une demande par carte. Autant de virements que de demandes du même
+        montant : mariés dans l'ordre, l'écriture étant la même quel que soit le couple."""
+        demandes = V.demandes_par_virement([
+            recharge("991500", "700000000000000201", total=300.0, date_demande="2026-12-22 10:00:00"),
+            recharge("991501", "700000000000000300", total=300.0, date_demande="2026-12-22 10:05:00")])
+        ms = [mouvement("b2", 300.0, "2026-12-22", "BIAT", "FT2635600000002\\TN1"),
+              mouvement("b1", 300.0, "2026-12-22", "BIAT", "FT2635600000001\\TN1")]
+        a = V.apparier(demandes, ms)
+        self.assertEqual([(x["demande"]["demande"], x["statut"], x["mouvement"]["cle"]) for x in a],
+                         [("991500", "apparie", "b1"), ("991501", "apparie", "b2")])
+        # un troisième virement de 300 (un salaire) : plus rien ne passe tout seul
+        a = V.apparier(demandes, ms + [mouvement("z9", 300.0, "2026-12-23")])
+        self.assertEqual([x["statut"] for x in a], ["ambigu", "ambigu"])
+        self.assertEqual(a[0]["candidats"], ["b1", "b2", "z9"])
+        # un seul virement vu pour l'instant : on attend le second
+        self.assertEqual([x["statut"] for x in V.apparier(demandes, ms[:1])], ["ambigu", "ambigu"])
+        # un groupe ambigu n'empêche pas une autre demande, d'un autre montant, de passer
+        autres = demandes + V.demandes_par_virement([recharge("991502", "x", total=450.0, date_demande="2026-12-22 11:00:00")])
+        a = V.apparier(autres, ms[:1] + [mouvement("b3", 450.0, "2026-12-22", "BIAT")])
+        self.assertEqual({x["demande"]["demande"]: x["statut"] for x in a},
+                         {"991500": "ambigu", "991501": "ambigu", "991502": "apparie"})
+
+    def test_un_virement_deja_explique_par_autre_chose_n_est_pas_candidat(self):
+        salaire = {"name": "ACC-JV-1", "cheque_no": "Salaire Untel 12-2026", "lignes": [{"account": "Salaire - A&S"}]}
+        self.assertTrue(V.est_candidat(mouvement(), None))
+        self.assertFalse(V.est_candidat(mouvement(document="ACC-JV-1"), salaire))
+        self.assertTrue(V.est_candidat(mouvement(document="ACC-JV-2026-01196"), piece()))
+        self.assertTrue(V.est_candidat(mouvement(document="ACC-JV-2"), piece(charge=V.COMPTE_CARTE, cheque_no="x")))
+        paiement = dict(mouvement(document="ACC-PAY-1"), document_type="Payment Entry")
+        self.assertFalse(V.est_candidat(paiement, None))
+
 
 class TestPieces(unittest.TestCase):
     def test_les_mots_d_une_recharge(self):
