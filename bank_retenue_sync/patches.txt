@@ -59,3 +59,5 @@ bank_retenue_sync.patches.envois_comptable_alignes_sur_gmail
 bank_retenue_sync.patches.leasing_jaecoo_mise_en_place
 # Cartes carburant TotalEnergies : releve automatique allume, alerte sous 100 DT, recharge de 300 DT — valeurs posees une fois, un Single jamais enregistre se lisant 0 (22/12/2026).
 bank_retenue_sync.patches.cartes_carburant_reglages
+# Cartes carburant TotalEnergies : depot automatique de la demande de recharge apres un virement BIAT, allume (22/12/2026).
+bank_retenue_sync.patches.cartes_carburant_depot_auto

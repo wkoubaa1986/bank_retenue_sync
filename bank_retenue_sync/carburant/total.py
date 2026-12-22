@@ -412,7 +412,19 @@ def passage() -> dict:
         lecture = rafraichir()
     except ServiceSansRobot:
         return {"statut": "service pas à jour"}             # ni erreur ni bruit : l'écran le dit
-    return {"statut": "lu", "lecture": lecture, "virements": comptabiliser_virements(), "alerte": alerter()}
+    return {"statut": "lu", "lecture": lecture, "depots": deposer_demandes(), "virements": comptabiliser_virements(),
+            "alerte": alerter()}
+
+
+def deposer_demandes() -> dict:
+    """Les virements BIAT partis chez Total qui n'ont pas encore leur demande de recharge (`carburant.depot`).
+    Jamais fatal : un incident de dépôt ne doit ni cacher la lecture des soldes ni retenir l'alerte."""
+    try:
+        from bank_retenue_sync.carburant import depot
+        return depot.passage()
+    except Exception as e:
+        frappe.log_error(title="Recharges Total : dépôt des demandes", message=frappe.get_traceback())
+        return {"statut": "erreur", "erreur": str(e)[:200]}
 
 
 def comptabiliser_virements() -> list:

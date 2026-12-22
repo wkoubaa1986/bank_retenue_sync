@@ -2,7 +2,8 @@
 //
 // Une tuile par carte et UN verdict : solde suffisant, à recharger (et combien), recharge en cours, carte bloquée.
 // L'écran ne paie rien : il dit le virement à faire et donne le RIB de Total. Le calcul est côté serveur
-// (bank_retenue_sync.carburant.total), ici on peint.
+// (bank_retenue_sync.carburant.total), ici on peint. Après un virement BIAT, la demande de recharge est déposée
+// par le robot (carburant.depot) : l'écran dit où elle en est, et fait choisir la carte si le motif ne la dit pas.
 frappe.pages["cartes-carburant"].on_page_load = function (wrapper) {
   frappe.ui.make_app_page({ parent: wrapper, title: __("Cartes carburant"), single_column: true });
   wrapper.cartes_carburant = new CartesCarburant(wrapper);
@@ -26,6 +27,7 @@ class CartesCarburant {
     this.$root.on("click", '[data-action="copier"]', (ev) => this.copier($(ev.currentTarget).attr("data-rib")));
     this.$root.on("click", '[data-action="regler"]', (ev) => this.regler($(ev.currentTarget).attr("data-numero")));
     this.$root.on("click", '[data-action="corriger"]', (ev) => this.corriger($(ev.currentTarget).attr("data-piece")));
+    this.$root.on("click", '[data-action="choisir"]', (ev) => this.choisir($(ev.currentTarget).attr("data-identifiant")));
     this.charger();
   }
 
@@ -58,7 +60,9 @@ class CartesCarburant {
           <td>${cc_esc(v.vehicule || __("Carte"))} <span class="b">${cc_esc(v.court)}</span></td>
           <td class="n"><b>${cc_dt(v.montant)} DT</b></td>
           <td>${__("Motif")} : « ${cc_esc(v.motif)} »</td></tr>`).join("")}</table>
-        <div class="petit">${__("Bénéficiaire : TotalEnergies Marketing Tunisie. Après chaque virement, déposez la demande de recharge de la carte sur le portail, avec l’avis de virement.")}</div>
+        <div class="petit">${d.depot_auto
+          ? __("Bénéficiaire : TotalEnergies Marketing Tunisie. Faites le virement depuis la BIAT avec ce motif : la demande de recharge est déposée toute seule après le relevé suivant, avec l’avis de la banque.")
+          : __("Bénéficiaire : TotalEnergies Marketing Tunisie. Après chaque virement, déposez la demande de recharge de la carte sur le portail, avec l’avis de virement.")}</div>
         <div class="cc-rib"><div><div class="b">${cc_esc(biat.banque)} · ${cc_esc(biat.agence)}</div><div class="n">${cc_esc(biat.rib)}</div></div>
           <button type="button" class="btn btn-default btn-sm" data-action="copier" data-rib="${cc_esc(biat.rib)}">📋 ${__("Copier le RIB")}</button></div>
         <details class="cc-autres"><summary>${__("Autres banques de Total")}</summary>
@@ -107,6 +111,8 @@ class CartesCarburant {
     this.$root.find("[data-lu]").text(lu + (d.reglages.actif ? "" : ` · ${__("lecture automatique éteinte (Réglages)")}`));
     this.$root.find('[data-action="actualiser"]').prop("disabled", !!p.en_cours || !!p.suspendu);
 
+    this.$root.find("[data-depots]").html(this.depots());
+
     const hist = d.recharges.map((r) => {
       const etat = r.etat || r.etat_demande || "";
       const classe = r.echec ? "echec" : (r.finie ? "" : "attente");
@@ -127,6 +133,50 @@ class CartesCarburant {
     } finally {
       this.charger();
     }
+  }
+
+  // Les virements BIAT partis chez Total : où en est la demande de recharge de chacun.
+  depots() {
+    const d = this.d;
+    if (!d.depots || !d.depots.length) return "";
+    const lignes = d.depots.map((x) => {
+      const quoi = `${cc_jour(x.date)} · <b>${cc_dt(x.montant)} DT</b>${x.court ? " → " + __("carte") + " " + cc_esc(x.court) : ""}
+        <div class="b">${cc_esc(x.reference)}${x.motif ? " · « " + cc_esc(x.motif) + " »" : ""}</div>`;
+      let classe = "", etat = "";
+      if (x.statut === "deposee") {
+        etat = `✅ ${__("Demande n° {0}", [cc_esc(x.demande)])}${x.etat ? " · " + cc_esc(x.etat) : ""}`;
+      } else if (x.statut === "a_deposer" || x.statut === "sans_avis") {
+        classe = "attente";
+        etat = `⏳ ${x.raison ? cc_esc(x.raison) : __("demande déposée au prochain passage")}`;
+      } else if (x.statut === "a_choisir") {
+        classe = "agir";
+        etat = `❓ ${cc_esc(x.raison || "")} ${d.peut_regler
+          ? `<button type="button" class="btn btn-danger btn-xs" data-action="choisir" data-identifiant="${cc_esc(x.identifiant)}">${__("Choisir la carte")}</button>` : ""}`;
+      } else {
+        classe = "agir";
+        etat = `⚠️ ${cc_esc(x.raison || x.statut)}`;
+      }
+      return `<div class="cc-depot ${classe}"><div>${quoi}</div><div>${etat}</div></div>`;
+    });
+    return `<div class="cc-depots"><h6>${__("Virements partis chez Total")}</h6>${lignes.join("")}</div>`;
+  }
+
+  choisir(identifiant) {
+    const x = (this.d.depots || []).find((y) => y.identifiant === identifiant);
+    if (!x) return;
+    const dlg = new frappe.ui.Dialog({
+      title: __("Virement de {0} DT : quelle carte recharger ?", [cc_dt(x.montant)]),
+      fields: [{ fieldname: "carte", fieldtype: "Select", label: __("Carte"), reqd: 1,
+                 options: this.d.cartes_valides.map((c) => ({ value: c.numero, label: c.libelle })) }],
+      primary_action_label: __("Déposer la demande"),
+      primary_action: async (v) => {
+        await frappe.call({ method: CC_API + "deposer_demande", args: { identifiant, carte: v.carte }, freeze: true });
+        dlg.hide();
+        frappe.show_alert({ message: __("Demande confiée au robot. L’écran se met à jour tout seul."), indicator: "blue" });
+        this.charger();
+      },
+    });
+    dlg.show();
   }
 
   compta(v) {

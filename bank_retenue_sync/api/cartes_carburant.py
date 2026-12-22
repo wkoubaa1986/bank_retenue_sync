@@ -1,8 +1,9 @@
 """Cartes carburant TotalEnergies — écran de l'espace Banque (demande du 22/12/2026).
 
 Une tuile par carte, avec UN verdict : solde suffisant, à recharger (et combien), recharge en cours, carte bloquée.
-Le calcul est dans `carburant.total` ; ici seulement la lecture pour l'écran et les trois gestes : actualiser,
-régler une carte (véhicule, conducteur, seuil, montant), relancer le robot après un refus de connexion.
+Le calcul est dans `carburant.total` ; ici seulement la lecture pour l'écran et les gestes : actualiser, régler une
+carte (véhicule, conducteur, seuil, montant), relancer le robot après un refus de connexion, corriger une recharge
+saisie en dépense, choisir la carte d'un virement parti chez Total dont le motif ne la dit pas.
 """
 from __future__ import annotations
 
@@ -68,6 +69,11 @@ def situation():
         frappe.log_error(title="Cartes carburant : lien bancaire", message=frappe.get_traceback())
         compta = {"virements": [], "a_reclasser": []}
     par_demande = {v["demande"]: v for v in compta["virements"]}
+    try:
+        from bank_retenue_sync.carburant import depot
+        depot_auto = depot.actif()
+    except Exception:
+        depot_auto = False
     return {
         "a_reclasser": compta["a_reclasser"], "total_a_reclasser": flt(sum(x["montant"] for x in compta["a_reclasser"]), 3),
         "cartes": cartes, "a_virer": flt(a_virer, 3), "rib": list(T.RIB_TOTAL),
@@ -78,6 +84,11 @@ def situation():
         "recharges": [{**r, "court": "…" + str(r["carte"])[-6:], "echec": T.echec(r.get("etat")) or T.echec(r.get("etat_demande")),
                        "compta": par_demande.get(str(r["demande"])),
                        "finie": T.fini(r.get("etat")) or T.fini(r.get("etat_demande"))} for r in recharges[:HISTORIQUE]],
+        # Les virements BIAT partis chez Total, et où en est leur demande de recharge (dernier passage).
+        "depots": [{**x, "court": ("…" + str(x["carte"])[-6:]) if x.get("carte") else ""} for x in etat.get("depots") or []],
+        "depots_le": etat.get("depots_le"), "depot_auto": depot_auto,
+        "cartes_valides": [{"numero": c["numero"], "libelle": " · ".join(p for p in (c["court"], c.get("vehicule")) if p)}
+                           for c in cartes if c["valide"]],
         "reglages": regl, "peut_regler": any(r in frappe.get_roles() for r in ROLES_REGLAGE),
         "passage": {"dernier_succes": etat.get("dernier_succes"), "dernier_essai": etat.get("dernier_essai"),
                     "reussi": cint(etat.get("reussi")), "erreur": etat.get("erreur"), "suspendu": cint(etat.get("suspendu")),
@@ -130,3 +141,36 @@ def corriger_recharge(piece: str):
         frappe.throw(_("Cette écriture n’est pas (ou plus) une recharge à corriger."))
     je = virement.reclasser(piece, par=frappe.session.user)
     return {"je": je.name, "piece": piece}
+
+
+@frappe.whitelist()
+def deposer_demande(identifiant: str, carte: str):
+    """« Choisir la carte » : un virement parti chez Total dont le motif ne dit pas la carte. Le robot dépose la
+    demande pour la carte choisie (file longue : le portail prend son temps). Geste réservé aux gestionnaires."""
+    _acces(reglage=True)
+    if not frappe.db.exists(T.DOCTYPE_CARTE, carte):
+        frappe.throw(_("Carte inconnue."))
+    if identifiant not in {x.get("identifiant") for x in T.etat_passage().get("depots") or [] if x.get("statut") == "a_choisir"}:
+        frappe.throw(_("Ce virement n’attend pas (ou plus) le choix d’une carte."))
+    T._noter_passage(en_cours=1, demande_le=frappe.utils.now())
+    frappe.enqueue("bank_retenue_sync.api.cartes_carburant.deposer_demande_job", queue="long", timeout=1800,
+                   job_id="brs-recharge_total_choix", deduplicate=True,
+                   identifiant=identifiant, carte=carte, par=frappe.session.user)
+    return {"en_file": 1}
+
+
+def deposer_demande_job(identifiant: str, carte: str, par: str = None):
+    from bank_retenue_sync.carburant import depot
+
+    try:
+        depot.deposer_pour(identifiant, carte, par=par)
+        frappe.db.commit()
+        depot.passage()                                 # l'écran relit l'état des virements
+        frappe.db.commit()
+    except Exception as e:
+        frappe.db.rollback()
+        frappe.log_error(title="Recharge Total : dépôt choisi à la main", message=frappe.get_traceback())
+        T._noter_passage(erreur_depot=str(e)[:300])
+    finally:
+        T._noter_passage(en_cours=0)
+        frappe.db.commit()

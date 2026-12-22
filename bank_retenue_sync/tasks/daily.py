@@ -107,7 +107,7 @@ def cartes_carburant_job(manuel: int = 0):
     def travail():
         if manuel:
             try:
-                return {"statut": "lu", "lecture": total.rafraichir(),
+                return {"statut": "lu", "lecture": total.rafraichir(), "depots": total.deposer_demandes(),
                         "virements": total.comptabiliser_virements(), "alerte": total.alerter()}
             except total.ServiceSansRobot:
                 return {"statut": "service pas a jour"}
@@ -175,7 +175,24 @@ def verification_bancaire_job(declencheur: str = "planifié"):
         return None
     out["biat"] = _passage_biat()
     passages.fermer(nom, out=out)
+    _demander_recharges_total()
     return out
+
+
+def _demander_recharges_total():
+    """Apres le releve BIAT : un virement parti chez TotalEnergies recoit sa demande de recharge (22/12/2026).
+    Mis en file a part : le robot du portail Total prend son temps, et son incident ne touche pas au passage."""
+    try:
+        frappe.enqueue("bank_retenue_sync.tasks.daily.recharges_total_job", queue="long", timeout=1800,
+                       job_id="brs-recharges_total", deduplicate=True)
+    except Exception as e:
+        frappe.log_error(f"mise en file des recharges Total echouee\n{e}", "brs scheduler")
+
+
+def recharges_total_job():
+    from bank_retenue_sync.carburant import depot
+
+    return _safe("recharges_total", depot.passage)
 
 
 def _passage_biat() -> dict:

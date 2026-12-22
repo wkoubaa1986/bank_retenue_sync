@@ -94,6 +94,7 @@
   "envoi_lien_jours",
   "section_cartes_carburant",
   "total_cartes_actif",
+  "total_depot_auto",
   "column_break_cartes_carburant",
   "total_seuil_defaut",
   "total_recharge_defaut"
@@ -678,6 +679,12 @@
    "description": "Deux passages par jour sur le portail de recharge TotalEnergies, en lecture seule. Alerte quand une carte suivie passe sous son seuil."
   },
   {
+   "fieldname": "total_depot_auto",
+   "fieldtype": "Check",
+   "label": "Déposer la demande de recharge après un virement BIAT (robot)",
+   "description": "Après chaque relevé BIAT, un virement parti sur un compte de TotalEnergies reçoit sa demande de recharge sur le portail, avec l’avis de la banque. La carte est lue dans le motif du virement (« Recharge carte 000300 »). Rien n’est payé : le virement est déjà parti."
+  },
+  {
    "fieldname": "column_break_cartes_carburant",
    "fieldtype": "Column Break"
   },
@@ -694,7 +701,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-22 10:00:00.000000",
+ "modified": "2026-12-22 13:30:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Bank Retenue Sync Settings",
