@@ -91,7 +91,12 @@
   "comptable_email",
   "comptable_copie",
   "column_break_envoi_comptable",
-  "envoi_lien_jours"
+  "envoi_lien_jours",
+  "section_cartes_carburant",
+  "total_cartes_actif",
+  "column_break_cartes_carburant",
+  "total_seuil_defaut",
+  "total_recharge_defaut"
  ],
  "fields": [
   {
@@ -659,11 +664,37 @@
    "fieldtype": "Int",
    "label": "Validité du lien (jours)",
    "description": "Vide ou 0 = 30 jours. Au-delà, le lien ne marche plus ; on peut toujours renvoyer."
+  },
+  {
+   "fieldname": "section_cartes_carburant",
+   "fieldtype": "Section Break",
+   "label": "Cartes carburant TotalEnergies",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "total_cartes_actif",
+   "fieldtype": "Check",
+   "label": "Relevé automatique des cartes carburant (robot)",
+   "description": "Deux passages par jour sur le portail de recharge TotalEnergies, en lecture seule. Alerte quand une carte suivie passe sous son seuil."
+  },
+  {
+   "fieldname": "column_break_cartes_carburant",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "total_seuil_defaut",
+   "fieldtype": "Currency",
+   "label": "Seuil d’alerte par défaut (DT)"
+  },
+  {
+   "fieldname": "total_recharge_defaut",
+   "fieldtype": "Currency",
+   "label": "Montant d’une recharge par défaut (DT)"
   }
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-17 11:00:00.000000",
+ "modified": "2026-12-22 10:00:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Bank Retenue Sync Settings",

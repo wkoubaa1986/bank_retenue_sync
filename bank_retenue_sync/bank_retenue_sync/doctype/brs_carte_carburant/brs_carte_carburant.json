@@ -1,0 +1,188 @@
+{
+ "actions": [],
+ "autoname": "field:numero",
+ "creation": "2026-12-22 10:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "numero",
+  "nom_portail",
+  "matricule",
+  "ancien_numero",
+  "column_break_suivi",
+  "suivie",
+  "vehicule",
+  "conducteur",
+  "seuil",
+  "montant_recharge",
+  "section_portail",
+  "etat_portail",
+  "valide",
+  "solde",
+  "column_break_portail",
+  "solde_le",
+  "lu_le",
+  "alerte_le"
+ ],
+ "fields": [
+  {
+   "fieldname": "numero",
+   "fieldtype": "Data",
+   "label": "N° de carte",
+   "reqd": 1,
+   "unique": 1,
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 3
+  },
+  {
+   "fieldname": "nom_portail",
+   "fieldtype": "Data",
+   "label": "Nom sur le portail",
+   "read_only": 1
+  },
+  {
+   "fieldname": "matricule",
+   "fieldtype": "Data",
+   "label": "Matricule sur le portail",
+   "read_only": 1
+  },
+  {
+   "fieldname": "ancien_numero",
+   "fieldtype": "Data",
+   "label": "Ancien n° (TOMCARD)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_suivi",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "suivie",
+   "fieldtype": "Check",
+   "label": "Carte suivie (alerte sous le seuil)",
+   "default": "1"
+  },
+  {
+   "fieldname": "vehicule",
+   "fieldtype": "Data",
+   "label": "Véhicule",
+   "in_list_view": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "conducteur",
+   "fieldtype": "Link",
+   "options": "Employee",
+   "label": "Conducteur habituel"
+  },
+  {
+   "fieldname": "seuil",
+   "fieldtype": "Currency",
+   "label": "Seuil d’alerte (DT)",
+   "description": "0 = le seuil par défaut des réglages."
+  },
+  {
+   "fieldname": "montant_recharge",
+   "fieldtype": "Currency",
+   "label": "Montant d’une recharge (DT)",
+   "description": "0 = le montant par défaut des réglages."
+  },
+  {
+   "fieldname": "section_portail",
+   "fieldtype": "Section Break",
+   "label": "Lu sur le portail TotalEnergies"
+  },
+  {
+   "fieldname": "etat_portail",
+   "fieldtype": "Data",
+   "label": "État",
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "valide",
+   "fieldtype": "Check",
+   "label": "Carte utilisable",
+   "read_only": 1
+  },
+  {
+   "fieldname": "solde",
+   "fieldtype": "Currency",
+   "label": "Dernier solde connu (DT)",
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "column_break_portail",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "solde_le",
+   "fieldtype": "Datetime",
+   "label": "Solde du",
+   "read_only": 1
+  },
+  {
+   "fieldname": "lu_le",
+   "fieldtype": "Datetime",
+   "label": "Lu le",
+   "read_only": 1
+  },
+  {
+   "fieldname": "alerte_le",
+   "fieldtype": "Datetime",
+   "label": "Dernière alerte",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-22 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Bank Retenue Sync",
+ "name": "BRS Carte Carburant",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Banque",
+   "share": 1
+  }
+ ],
+ "search_fields": "vehicule,matricule,etat_portail",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "numero",
+ "track_changes": 1
+}

@@ -57,3 +57,5 @@ bank_retenue_sync.patches.retenue_tva_des_certificats
 bank_retenue_sync.patches.envois_comptable_alignes_sur_gmail
 # Leasing Jaecoo LD2635200082 : deblocage et premier loyer du 18/12/2026 comptabilises (modele de mai), contrat declare pour les loyers suivants ; cheque FM WATER PLUS 4001112 remis au brouillon de la remise 90029256 (21/12/2026).
 bank_retenue_sync.patches.leasing_jaecoo_mise_en_place
+# Cartes carburant TotalEnergies : releve automatique allume, alerte sous 100 DT, recharge de 300 DT — valeurs posees une fois, un Single jamais enregistre se lisant 0 (22/12/2026).
+bank_retenue_sync.patches.cartes_carburant_reglages

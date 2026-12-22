@@ -1,0 +1,106 @@
+"""Cartes carburant TotalEnergies — écran de l'espace Banque (demande du 22/12/2026).
+
+Une tuile par carte, avec UN verdict : solde suffisant, à recharger (et combien), recharge en cours, carte bloquée.
+Le calcul est dans `carburant.total` ; ici seulement la lecture pour l'écran et les trois gestes : actualiser,
+régler une carte (véhicule, conducteur, seuil, montant), relancer le robot après un refus de connexion.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+
+import frappe
+from frappe import _
+from frappe.utils import cint, flt, now_datetime
+
+from bank_retenue_sync.carburant import total as T
+
+ROLES = ("System Manager", "Accounts Manager", "Banque")
+ROLES_REGLAGE = ("System Manager", "Accounts Manager")
+HISTORIQUE = 30
+
+
+def _acces(reglage: bool = False):
+    frappe.only_for(ROLES_REGLAGE if reglage else ROLES)
+
+
+@frappe.whitelist()
+def situation():
+    """Tout ce que l'écran affiche. Lecture seule."""
+    _acces()
+    maintenant = now_datetime()
+    regl = T.reglages()
+    recharges = T._recharges()
+    debut_mois = maintenant.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    conducteurs = {}
+    cartes, a_virer = [], 0.0
+    for c in T._cartes():
+        regle = T.reglage(c, regl["seuil"], regl["recharge"])
+        v = T.verdict(c, regle, recharges, maintenant)
+        if v["niveau"] == "a_recharger":
+            a_virer += v["montant"]
+        releves = frappe.get_all(T.DOCTYPE_RELEVE, filters={"carte": c["name"], "lu_le": [">=", maintenant - timedelta(days=62)]},
+                                 fields=["lu_le", "solde"], order_by="lu_le asc", limit_page_length=400)
+        siennes = [r for r in recharges if r["carte"] == c["name"]]
+        if c.get("conducteur") and c["conducteur"] not in conducteurs:
+            conducteurs[c["conducteur"]] = frappe.db.get_value("Employee", c["conducteur"], "employee_name")
+        cartes.append({
+            "numero": c["numero"], "court": "…" + c["numero"][-6:], "matricule": c.get("matricule"),
+            "vehicule": c.get("vehicule"), "conducteur": c.get("conducteur"),
+            "conducteur_nom": conducteurs.get(c.get("conducteur")), "suivie": cint(c.get("suivie")),
+            "valide": cint(c.get("valide")), "etat_portail": c.get("etat_portail"),
+            "solde": c.get("solde"), "solde_le": c.get("solde_le"), "lu_le": c.get("lu_le"),
+            "seuil": regle["seuil"], "montant": regle["montant"],
+            "seuil_propre": flt(c.get("seuil")), "montant_propre": flt(c.get("montant_recharge")),
+            "verdict": v,
+            "conso_30j": T.consommation(releves, siennes, maintenant - timedelta(days=30), maintenant),
+            "conso_mois": T.consommation(releves, siennes, debut_mois, maintenant),
+            "releves": len(releves),
+            "derniere_recharge": next(({"date": r["date_demande"], "montant": r["montant"], "mode": r["mode"]}
+                                       for r in siennes if str(r.get("etat") or "").lower().startswith("recharg")), None),
+        })
+    ordre = {"a_recharger": 0, "bloquee": 1, "en_cours": 2, "inconnu": 3, "ok": 4, "non_suivie": 5}
+    cartes.sort(key=lambda x: (ordre.get(x["verdict"]["niveau"], 9), x["numero"]))
+    etat = T.etat_passage()
+    return {
+        "cartes": cartes, "a_virer": flt(a_virer, 3), "rib": list(T.RIB_TOTAL),
+        "recharges": [{**r, "court": "…" + str(r["carte"])[-6:], "echec": T.echec(r.get("etat")) or T.echec(r.get("etat_demande")),
+                       "finie": T.fini(r.get("etat")) or T.fini(r.get("etat_demande"))} for r in recharges[:HISTORIQUE]],
+        "reglages": regl, "peut_regler": any(r in frappe.get_roles() for r in ROLES_REGLAGE),
+        "passage": {"dernier_succes": etat.get("dernier_succes"), "dernier_essai": etat.get("dernier_essai"),
+                    "reussi": cint(etat.get("reussi")), "erreur": etat.get("erreur"), "suspendu": cint(etat.get("suspendu")),
+                    "en_cours": cint(etat.get("en_cours")), "demande_le": etat.get("demande_le")},
+    }
+
+
+@frappe.whitelist()
+def actualiser(reessayer: int = 0):
+    """Demande une lecture du portail tout de suite (queue longue : le robot du service n'a qu'un navigateur, la
+    lecture attend son tour). `reessayer` lève la suspension posée par un refus de connexion — geste HUMAIN,
+    réservé aux gestionnaires : on vérifie d'abord à la main que le compte Total s'ouvre."""
+    _acces(reglage=bool(cint(reessayer)))
+    if cint(reessayer):
+        T.lever_suspension()
+    elif T.etat_passage().get("suspendu"):
+        frappe.throw(_("Le robot est suspendu après un refus de connexion. Vérifiez l’accès au portail, puis « Réessayer »."))
+    T._noter_passage(en_cours=1, demande_le=frappe.utils.now())
+    frappe.enqueue("bank_retenue_sync.tasks.daily.cartes_carburant_job", queue="long", timeout=900,
+                   job_id="brs-cartes_carburant", deduplicate=True, manuel=1)
+    return {"en_file": 1}
+
+
+@frappe.whitelist()
+def regler_carte(numero: str, vehicule: str = "", conducteur: str = "", seuil=0, montant_recharge=0, suivie=1):
+    """Les quatre réglages d'une carte. Seuil / montant à 0 = ceux par défaut des réglages."""
+    _acces(reglage=True)
+    if not frappe.db.exists(T.DOCTYPE_CARTE, numero):
+        frappe.throw(_("Carte inconnue."))
+    seuil, montant = flt(seuil, 3), flt(montant_recharge, 3)
+    if seuil < 0 or montant < 0:
+        frappe.throw(_("Le seuil et le montant ne peuvent pas être négatifs."))
+    if conducteur and not frappe.db.exists("Employee", conducteur):
+        frappe.throw(_("Conducteur inconnu."))
+    doc = frappe.get_doc(T.DOCTYPE_CARTE, numero)
+    doc.update({"vehicule": (vehicule or "").strip()[:140], "conducteur": conducteur or None, "seuil": seuil,
+                "montant_recharge": montant, "suivie": 1 if cint(suivie) else 0})
+    doc.save(ignore_permissions=True)
+    return {"ok": 1}

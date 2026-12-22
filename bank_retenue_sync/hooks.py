@@ -48,6 +48,9 @@ scheduler_events = {
         "30 9 * * *": ["bank_retenue_sync.tasks.daily.depenses_recurrentes"],
         # Carte technologique : son releve est un flux a part, la carte n'etant pas la banque.
         "40 9 * * *": ["bank_retenue_sync.tasks.daily.paiements_carte"],
+        # Cartes carburant TotalEnergies : soldes lus sur le portail de recharge, alerte sous le seuil.
+        # 6h50 et 13h50, dans les creux du robot (banque aux heures pile, TEJ a :10 et :20).
+        "50 6,13 * * *": ["bank_retenue_sync.tasks.daily.cartes_carburant"],
         # Certificats de retenue a la source : le portail TEJ est alimente par nos clients, pas
         # par nous. TROIS passages par jour (demande utilisateur 2026-08-21), aux minutes :20
         # dans les CREUX entre les passages banque (heures pile) et les depots TEJ (:10) — le

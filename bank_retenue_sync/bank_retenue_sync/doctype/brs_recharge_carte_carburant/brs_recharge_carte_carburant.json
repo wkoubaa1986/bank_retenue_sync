@@ -1,0 +1,159 @@
+{
+ "actions": [],
+ "autoname": "field:cle",
+ "creation": "2026-12-22 10:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "cle",
+  "demande",
+  "carte",
+  "date_demande",
+  "mode",
+  "montant",
+  "etat",
+  "column_break_demande",
+  "etat_demande",
+  "montant_demande",
+  "frais_demande",
+  "total_demande",
+  "motif"
+ ],
+ "fields": [
+  {
+   "fieldname": "cle",
+   "fieldtype": "Data",
+   "label": "Clé (demande-carte)",
+   "reqd": 1,
+   "unique": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "demande",
+   "fieldtype": "Data",
+   "label": "N° de demande",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "carte",
+   "fieldtype": "Link",
+   "options": "BRS Carte Carburant",
+   "label": "Carte",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "date_demande",
+   "fieldtype": "Datetime",
+   "label": "Demandée le",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "mode",
+   "fieldtype": "Data",
+   "label": "Mode de paiement",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "montant",
+   "fieldtype": "Currency",
+   "label": "Montant pour cette carte (DT)",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "etat",
+   "fieldtype": "Data",
+   "label": "État pour cette carte",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_demande",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "etat_demande",
+   "fieldtype": "Data",
+   "label": "État de la demande",
+   "read_only": 1
+  },
+  {
+   "fieldname": "montant_demande",
+   "fieldtype": "Currency",
+   "label": "Montant de la demande (DT)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "frais_demande",
+   "fieldtype": "Currency",
+   "label": "Frais de la demande (DT)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_demande",
+   "fieldtype": "Currency",
+   "label": "Total payé (DT)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "motif",
+   "fieldtype": "Small Text",
+   "label": "Motif (refus, annulation)",
+   "read_only": 1
+  }
+ ],
+ "in_create": 1,
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-22 10:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Bank Retenue Sync",
+ "name": "BRS Recharge Carte Carburant",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Accounts Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Banque",
+   "share": 1
+  }
+ ],
+ "sort_field": "date_demande",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "demande"
+}

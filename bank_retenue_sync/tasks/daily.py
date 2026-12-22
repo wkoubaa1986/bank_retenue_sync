@@ -91,6 +91,37 @@ def paiements_carte_job():
     return _safe("paiements_carte", lambda: orchestrator.run_cartes())
 
 
+def cartes_carburant():
+    """Cartes carburant TotalEnergies : soldes lus sur le portail de recharge, alerte sous le seuil (22/12/2026).
+
+    Deux passages par jour, dans les creux du robot (6h50, 13h50). Lecture seule : rien n'est paye ni demande.
+    """
+    return _dispatch("cartes_carburant", timeout=900)
+
+
+def cartes_carburant_job(manuel: int = 0):
+    """`manuel` : demande par le bouton « Actualiser » de la page — lit meme si le passage automatique est decoche.
+    Dans tous les cas la page cesse d'attendre a la fin (`en_cours` retombe), reussite ou non."""
+    from bank_retenue_sync.carburant import total
+
+    def travail():
+        if manuel:
+            try:
+                return {"statut": "lu", "lecture": total.rafraichir(), "alerte": total.alerter()}
+            except total.ServiceSansRobot:
+                return {"statut": "service pas a jour"}
+        return total.passage()
+
+    try:
+        return _safe("cartes_carburant", travail)
+    finally:
+        try:
+            total._noter_passage(en_cours=0)
+            frappe.db.commit()
+        except Exception:
+            pass
+
+
 def verification_bancaire():
     """Passage de verification : releve + solde + identification + ecritures qui en decoulent.
 

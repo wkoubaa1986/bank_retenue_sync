@@ -88,6 +88,8 @@ LABEL_RAPPROCHEMENT = "Rapprochement client"
 PAGE_DEPENSES_EUROS = "depenses-euros"
 LABEL_DEPENSES_EUROS = "Dépenses en euros"
 ENTETE_DEPENSES = "Dépenses"
+PAGE_CARTES_CARBURANT = "cartes-carburant"
+LABEL_CARTES_CARBURANT = "Cartes carburant"
 
 
 def _ajouter_raccourci_a_venir():
@@ -154,6 +156,12 @@ def _ajouter_raccourci_depenses_euros():
     """Raccourci « Dépenses en euros » (api.depenses_euros) : pub Google et autres réglées depuis le compte en euros,
     saisies en lot au taux du jour, une écriture multi-devises par ligne (02/11/2026)."""
     return _poser_raccourci(PAGE_DEPENSES_EUROS, LABEL_DEPENSES_EUROS, ENTETE_DEPENSES, "Orange")
+
+
+def _ajouter_raccourci_cartes_carburant():
+    """Raccourci « Cartes carburant » (api.cartes_carburant) : soldes des cartes Total, alerte sous le seuil,
+    virement de recharge a faire (22/12/2026)."""
+    return _poser_raccourci(PAGE_CARTES_CARBURANT, LABEL_CARTES_CARBURANT, ENTETE_DEPENSES, "Red")
 
 
 def _poser_raccourci(page: str, label: str, entete: str, couleur: str):
@@ -230,6 +238,7 @@ def after_migrate():
     _ajouter_raccourci_partenaire()
     _ajouter_raccourci_rapprochement()
     _ajouter_raccourci_depenses_euros()
+    _ajouter_raccourci_cartes_carburant()
 
 
 def _champ_sans_retenue():

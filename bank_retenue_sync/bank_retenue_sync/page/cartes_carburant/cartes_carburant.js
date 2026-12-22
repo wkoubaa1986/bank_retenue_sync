@@ -1,0 +1,143 @@
+// Cartes carburant TotalEnergies — espace Banque (22/12/2026).
+//
+// Une tuile par carte et UN verdict : solde suffisant, à recharger (et combien), recharge en cours, carte bloquée.
+// L'écran ne paie rien : il dit le virement à faire et donne le RIB de Total. Le calcul est côté serveur
+// (bank_retenue_sync.carburant.total), ici on peint.
+frappe.pages["cartes-carburant"].on_page_load = function (wrapper) {
+  frappe.ui.make_app_page({ parent: wrapper, title: __("Cartes carburant"), single_column: true });
+  wrapper.cartes_carburant = new CartesCarburant(wrapper);
+};
+frappe.pages["cartes-carburant"].on_page_show = function (wrapper) {
+  if (wrapper.cartes_carburant) wrapper.cartes_carburant.charger();
+};
+
+const CC_API = "bank_retenue_sync.api.cartes_carburant.";
+const cc_esc = (s) => frappe.utils.escape_html(s == null ? "" : String(s));
+const cc_dt = (n) => (Math.round((+n || 0) * 1000) / 1000).toLocaleString("fr-FR", { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+const cc_quand = (d) => (d ? frappe.datetime.str_to_user(String(d).slice(0, 16)) : "");
+const cc_jour = (d) => (d ? frappe.datetime.str_to_user(String(d).slice(0, 10)) : "");
+
+class CartesCarburant {
+  constructor(wrapper) {
+    this.$root = $(wrapper).find(".layout-main-section");
+    this.$root.append(frappe.render_template("cartes_carburant", {}));
+    this.$root.on("click", '[data-action="actualiser"]', () => this.actualiser(0));
+    this.$root.on("click", '[data-action="reessayer"]', () => this.actualiser(1));
+    this.$root.on("click", '[data-action="copier"]', (ev) => this.copier($(ev.currentTarget).attr("data-rib")));
+    this.$root.on("click", '[data-action="regler"]', (ev) => this.regler($(ev.currentTarget).attr("data-numero")));
+    this.charger();
+  }
+
+  async charger() {
+    this.d = (await frappe.call({ method: CC_API + "situation" })).message;
+    this.peindre();
+    clearTimeout(this._minuteur);
+    if (this.d.passage.en_cours) this._minuteur = setTimeout(() => this.charger(), 6000);
+  }
+
+  peindre() {
+    const d = this.d, p = d.passage;
+    const niveaux = d.cartes.map((c) => c.verdict.niveau);
+    let bandeau = "";
+    if (p.suspendu) {
+      bandeau += `<div class="cc-bandeau attente"><div class="gros">⏸ ${__("Le robot ne lit plus les cartes")}</div>
+        <div class="petit">${__("Le portail TotalEnergies a refusé sa connexion. Ouvrez le portail à la main pour vérifier le mot de passe, puis relancez.")}</div>
+        ${d.peut_regler ? `<button type="button" class="btn btn-warning btn-sm" style="margin-top:8px" data-action="reessayer">${__("Réessayer")}</button>` : ""}</div>`;
+    } else if (p.erreur && !p.reussi) {
+      bandeau += `<div class="cc-bandeau attente"><div class="gros">⚠️ ${__("Dernière lecture échouée")}</div>
+        <div class="petit">${cc_esc(p.erreur)}</div></div>`;
+    }
+    if (d.a_virer > 0) {
+      const biat = d.rib[0], autres = d.rib.slice(1);
+      bandeau += `<div class="cc-bandeau agir">
+        <div class="gros">${__("Virement à faire à Total : {0} DT", [cc_dt(d.a_virer)])}</div>
+        <div class="petit">${__("Bénéficiaire : TotalEnergies Marketing Tunisie. Après le virement, déposez la demande de recharge sur le portail avec l’avis de virement.")}</div>
+        <div class="cc-rib"><div><div class="b">${cc_esc(biat.banque)} · ${cc_esc(biat.agence)}</div><div class="n">${cc_esc(biat.rib)}</div></div>
+          <button type="button" class="btn btn-default btn-sm" data-action="copier" data-rib="${cc_esc(biat.rib)}">📋 ${__("Copier le RIB")}</button></div>
+        <details class="cc-autres"><summary>${__("Autres banques de Total")}</summary>
+          ${autres.map((r) => `<div>${cc_esc(r.banque)} · ${cc_esc(r.agence)} : <b>${cc_esc(r.rib)}</b></div>`).join("")}</details>
+      </div>`;
+    } else if (niveaux.includes("en_cours")) {
+      bandeau += `<div class="cc-bandeau attente"><div class="gros">⏳ ${__("Recharge en cours chez Total")}</div>
+        <div class="petit">${__("Rien à faire : le solde montera dès que Total aura traité la demande.")}</div></div>`;
+    } else if (d.cartes.length && !p.suspendu && niveaux.some((n) => n === "ok")) {
+      bandeau += `<div class="cc-bandeau ok"><div class="gros">✅ ${__("Les cartes ont assez de solde")}</div></div>`;
+    }
+    this.$root.find("[data-bandeau]").html(bandeau);
+
+    const tuiles = d.cartes.map((c) => {
+      const qui = c.vehicule || c.conducteur_nom || (c.matricule && c.matricule !== "HORS PARC" ? c.matricule : "") || __("Carte sans véhicule");
+      const lignes = [];
+      if (c.vehicule && c.conducteur_nom) lignes.push(cc_esc(c.conducteur_nom));
+      if (c.verdict.niveau === "en_cours" || c.verdict.niveau === "bloquee") lignes.push(cc_esc(c.verdict.texte));
+      if (c.suivie && c.valide) lignes.push(`${__("Seuil")} <b>${cc_dt(c.seuil)}</b> · ${__("recharge")} <b>${cc_dt(c.montant)}</b>`);
+      if (c.releves > 1) lignes.push(`${__("Dépensé sur 30 jours")} : <b>${cc_dt(c.conso_30j)} DT</b> · ${__("ce mois")} : <b>${cc_dt(c.conso_mois)} DT</b>`);
+      if (c.derniere_recharge) lignes.push(`${__("Dernière recharge")} : <b>${cc_dt(c.derniere_recharge.montant)} DT</b> ${__("le")} ${cc_jour(c.derniere_recharge.date)}`);
+      if (c.solde_le) lignes.push(`${__("Solde du")} ${cc_quand(c.solde_le)}`);
+      return `<div class="cc-carte ${cc_esc(c.verdict.niveau)}">
+        <div class="cc-haut"><span class="cc-qui">${cc_esc(qui)}</span><span class="cc-num">${cc_esc(c.court)}</span></div>
+        <div class="cc-solde">${c.solde == null ? "—" : cc_dt(c.solde)} <small>DT</small></div>
+        <span class="cc-verdict">${cc_esc(c.verdict.titre || c.verdict.texte)}</span>
+        <div class="cc-lignes">${lignes.join("<br>")}</div>
+        ${d.peut_regler ? `<button type="button" class="btn btn-default btn-xs cc-regler" data-action="regler" data-numero="${cc_esc(c.numero)}">⚙ ${__("Régler")}</button>` : ""}
+      </div>`;
+    });
+    this.$root.find("[data-cartes]").html(tuiles.join("") ||
+      `<div class="cc-vide">${__("Aucune carte lue pour le moment. Appuyez sur « Actualiser ».")}</div>`);
+
+    const lu = p.en_cours ? `⏳ ${__("Lecture du portail en cours…")}`
+      : (p.dernier_succes ? `${__("Portail lu le")} ${cc_quand(p.dernier_succes)}` : __("Portail jamais lu"));
+    this.$root.find("[data-lu]").text(lu + (d.reglages.actif ? "" : ` · ${__("lecture automatique éteinte (Réglages)")}`));
+    this.$root.find('[data-action="actualiser"]').prop("disabled", !!p.en_cours || !!p.suspendu);
+
+    const hist = d.recharges.map((r) => {
+      const etat = r.etat || r.etat_demande || "";
+      const classe = r.echec ? "echec" : (r.finie ? "" : "attente");
+      return `<tr><td>${cc_quand(r.date_demande)}</td><td>${cc_esc(r.court)}</td><td>${cc_esc(r.mode)}</td>
+        <td class="n">${cc_dt(r.montant)}</td><td class="${classe}">${cc_esc(etat)}${r.motif ? " · " + cc_esc(r.motif) : ""}</td>
+        <td>${cc_esc(r.demande)}</td></tr>`;
+    });
+    this.$root.find("[data-hist]").html(hist.length
+      ? `<table><thead><tr><th>${__("Date")}</th><th>${__("Carte")}</th><th>${__("Payée par")}</th><th class="n">${__("Montant (DT)")}</th>
+           <th>${__("État")}</th><th>${__("Demande")}</th></tr></thead><tbody>${hist.join("")}</tbody></table>`
+      : `<div class="cc-vide">${__("Aucune recharge connue.")}</div>`);
+  }
+
+  async actualiser(reessayer) {
+    try {
+      await frappe.call({ method: CC_API + "actualiser", args: { reessayer }, freeze: true });
+      frappe.show_alert({ message: __("Lecture du portail demandée. L’écran se met à jour tout seul."), indicator: "blue" });
+    } finally {
+      this.charger();
+    }
+  }
+
+  copier(rib) {
+    const brut = String(rib || "").replace(/\s+/g, "");
+    frappe.utils.copy_to_clipboard(brut);
+  }
+
+  regler(numero) {
+    const c = this.d.cartes.find((x) => x.numero === numero);
+    if (!c) return;
+    const dlg = new frappe.ui.Dialog({
+      title: __("Carte {0}", [c.court]),
+      fields: [
+        { fieldname: "vehicule", fieldtype: "Data", label: __("Véhicule"), default: c.vehicule || "" },
+        { fieldname: "conducteur", fieldtype: "Link", options: "Employee", label: __("Conducteur habituel"), default: c.conducteur || "" },
+        { fieldname: "seuil", fieldtype: "Float", precision: 3, label: __("Seuil d’alerte (DT)"), default: c.seuil_propre || 0,
+          description: __("0 = le seuil par défaut ({0} DT)", [cc_dt(this.d.reglages.seuil)]) },
+        { fieldname: "montant_recharge", fieldtype: "Float", precision: 3, label: __("Montant d’une recharge (DT)"), default: c.montant_propre || 0,
+          description: __("0 = le montant par défaut ({0} DT)", [cc_dt(this.d.reglages.recharge)]) },
+        { fieldname: "suivie", fieldtype: "Check", label: __("Suivre cette carte (alerte sous le seuil)"), default: c.suivie ? 1 : 0 },
+      ],
+      primary_action_label: __("Enregistrer"),
+      primary_action: async (v) => {
+        await frappe.call({ method: CC_API + "regler_carte", args: { numero, ...v }, freeze: true });
+        dlg.hide();
+        this.charger();
+      },
+    });
+    dlg.show();
+  }
+}
