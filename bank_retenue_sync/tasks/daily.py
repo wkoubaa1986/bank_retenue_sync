@@ -109,7 +109,7 @@ def cartes_carburant_job(manuel: int = 0):
             try:
                 return {"statut": "lu", "lecture": total.rafraichir(), "depots": total.deposer_demandes(),
                         "virements": total.comptabiliser_virements(), "ordres": total.preparer_virements(),
-                        "alerte": total.alerter()}
+                        "alerte": total.alerter(), "controle": total.controler_le_compte()}
             except total.ServiceSansRobot:
                 return {"statut": "service pas a jour"}
         return total.passage()

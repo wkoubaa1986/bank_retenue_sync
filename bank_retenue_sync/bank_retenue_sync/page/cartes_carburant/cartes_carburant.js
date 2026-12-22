@@ -29,6 +29,7 @@ class CartesCarburant {
     this.$root.on("click", '[data-action="corriger"]', (ev) => this.corriger($(ev.currentTarget).attr("data-piece")));
     this.$root.on("click", '[data-action="choisir"]', (ev) => this.choisir($(ev.currentTarget).attr("data-identifiant")));
     this.$root.on("click", '[data-action="preparer"]', (ev) => this.preparer($(ev.currentTarget).attr("data-numero")));
+    this.$root.on("click", '[data-action="ecart"]', (ev) => this.ecart($(ev.currentTarget).attr("data-periode")));
     this.charger();
   }
 
@@ -131,6 +132,7 @@ class CartesCarburant {
     this.$root.find('[data-action="actualiser"]').prop("disabled", !!p.en_cours || !!p.suspendu);
 
     this.$root.find("[data-depots]").html(this.depots());
+    this.$root.find("[data-controle]").html(this.controle());
 
     const hist = d.recharges.map((r) => {
       const etat = r.etat || r.etat_demande || "";
@@ -225,6 +227,42 @@ class CartesCarburant {
   copier(rib) {
     const brut = String(rib || "").replace(/\s+/g, "");
     frappe.utils.copy_to_clipboard(brut);
+  }
+
+  // Le compte « Carte Total » contre les soldes réels des cartes : une fois par mois, à l'arrivée de la facture.
+  controle() {
+    const k = this.d.controle;
+    if (!k) return "";
+    const m = k.mois, j = k.jour;
+    let corps = `<div class="gros">${m.statut === "pret" ? (m.niveau === "juste" ? "✅ " : "⚠️ ") : "🧾 "}${cc_esc(m.texte)}</div>`;
+    if (m.statut === "pret") {
+      corps += `<div class="cc-compte">
+          <div><span>${__("Compte au {0}", [cc_jour(m.fin)])}</span><b>${cc_dt(m.compte)}</b></div>
+          <div><span>${__("Sur les cartes")}</span><b>${cc_dt(m.total_cartes)}</b></div>
+          ${m.total_route ? `<div><span>${__("Recharges en route")}</span><b>${cc_dt(m.total_route)}</b></div>` : ""}
+          <div><span>${__("Écart")}</span><b>${cc_dt(m.ecart)}</b></div></div>
+        <div class="b">${m.cartes.map((c) => `${cc_esc(c.court)} : ${cc_dt(c.solde)} (${__("lu le")} ${cc_quand(c.lu_le)})`).join(" · ")}</div>`;
+      if (m.regularisation) {
+        corps += `<div class="b">${__("Régularisé par")} <a href="/app/journal-entry/${encodeURIComponent(m.regularisation)}" target="_blank">${cc_esc(m.regularisation)}</a></div>`;
+      } else if (m.niveau !== "juste" && this.d.peut_regler) {
+        corps += `<button type="button" class="btn btn-warning btn-xs" style="margin-top:8px" data-action="ecart" data-periode="${cc_esc(m.periode)}">${__("Corriger l’écart")}</button>`;
+      }
+    }
+    corps += `<div class="b" style="margin-top:8px">${__("Aujourd’hui : compte {0} DT, cartes {1} DT. La différence ({2} DT) est le carburant du mois que Total n’a pas encore facturé.", [cc_dt(j.compte), cc_dt(j.cartes), cc_dt(j.reste)])}</div>`;
+    return `<div class="cc-controle ${cc_esc(m.statut === "pret" ? m.niveau : "")}"><h6>${__("Compte « Carte Total » et cartes")}</h6>${corps}</div>`;
+  }
+
+  ecart(periode) {
+    const m = this.d.controle.mois;
+    const sens = m.ecart > 0
+      ? __("Le compte porte {0} DT de plus que les cartes : ce montant passera en charge de carburant.", [cc_dt(Math.abs(m.ecart))])
+      : __("Le compte porte {0} DT de moins que les cartes : ce montant sera remis sur le compte, en diminution de la charge de carburant.", [cc_dt(Math.abs(m.ecart))]);
+    frappe.confirm(`${sens}<br><br>${__("Une écriture de régularisation datée du {0} sera créée et validée. Une seule par mois.", [cc_jour(m.fin)])}`,
+      async () => {
+        const r = (await frappe.call({ method: CC_API + "corriger_ecart", args: { periode }, freeze: true })).message;
+        frappe.show_alert({ message: __("Écart régularisé : {0}", [r.je]), indicator: "green" });
+        this.charger();
+      });
   }
 
   preparer(numero) {

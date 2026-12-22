@@ -201,6 +201,12 @@ def doit_alerter(niveau: str, alerte_le, maintenant: datetime) -> bool:
     return derniere is None or maintenant - derniere >= timedelta(days=JOURS_RAPPEL)
 
 
+def vient_d_etre_rechargee(etat_avant, etat, deja_datee) -> bool:
+    """La recharge vient-elle de passer à « Rechargée » entre deux lectures ?"""
+    rechargee = lambda e: str(e or "").lower().startswith("recharg")  # noqa: E731
+    return rechargee(etat) and not rechargee(etat_avant) and not deja_datee
+
+
 def releve_a_garder(dernier: dict | None, solde, etat, lu_le) -> bool:
     """Un relevé par changement de solde ou d'état, et au moins un par jour (la courbe reste lisible)."""
     if solde is None:
@@ -370,6 +376,11 @@ def ranger(lu: dict) -> dict:
                    "frais_demande": _nombre(d.get("frais")), "total_demande": _nombre(d.get("total")), "motif": d.get("motif")}
         cle = "%s-%s" % (demande, carte)
         if frappe.db.exists(DOCTYPE_RECHARGE, cle):
+            # Le moment où Total crédite la carte : la vérification mensuelle du compte en a besoin (`carburant.controle`).
+            # Seul un PASSAGE à « Rechargée » est daté : une recharge déjà faite à sa première lecture reste sans date.
+            avant = frappe.db.get_value(DOCTYPE_RECHARGE, cle, ["etat", "rechargee_le"], as_dict=True) or {}
+            if vient_d_etre_rechargee(avant.get("etat"), valeurs["etat"], avant.get("rechargee_le")):
+                valeurs["rechargee_le"] = lu_le
             frappe.db.set_value(DOCTYPE_RECHARGE, cle, valeurs, update_modified=False)
         else:
             frappe.get_doc({"doctype": DOCTYPE_RECHARGE, "cle": cle, **valeurs}).insert(ignore_permissions=True)
@@ -419,7 +430,8 @@ def _cartes() -> list:
 def _recharges(depuis=None) -> list:
     filtres = {"date_demande": [">=", depuis]} if depuis else {}
     return frappe.get_all(DOCTYPE_RECHARGE, filters=filtres, fields=["demande", "carte", "date_demande", "mode", "montant",
-                                                                    "etat", "etat_demande", "frais_demande", "motif"],
+                                                                    "etat", "etat_demande", "frais_demande", "motif",
+                                                                    "rechargee_le"],
                           order_by="date_demande desc", limit_page_length=500)
 
 
@@ -474,7 +486,7 @@ def passage() -> dict:
     except ServiceSansRobot:
         return {"statut": "service pas à jour"}             # ni erreur ni bruit : l'écran le dit
     return {"statut": "lu", "lecture": lecture, "depots": deposer_demandes(), "virements": comptabiliser_virements(),
-            "ordres": preparer_virements(), "alerte": alerter()}
+            "ordres": preparer_virements(), "alerte": alerter(), "controle": controler_le_compte()}
 
 
 def deposer_demandes() -> dict:
@@ -496,6 +508,17 @@ def preparer_virements() -> dict:
         return ordre.passage()
     except Exception as e:
         frappe.log_error(title="Recharges Total : virement préparé", message=frappe.get_traceback())
+        return {"statut": "erreur", "erreur": str(e)[:200]}
+
+
+def controler_le_compte() -> dict:
+    """La vérification mensuelle du compte « Carte Total » contre les soldes réels (`carburant.controle`) : prévient
+    une fois si l'écart dépasse le seuil. Jamais fatal."""
+    try:
+        from bank_retenue_sync.carburant import controle
+        return controle.alerter()
+    except Exception as e:
+        frappe.log_error(title="Recharges Total : vérification du compte", message=frappe.get_traceback())
         return {"statut": "erreur", "erreur": str(e)[:200]}
 
 

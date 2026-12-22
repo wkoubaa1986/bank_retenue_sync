@@ -55,12 +55,20 @@
   .cc-reclasser td.n { text-align: right; font-variant-numeric: tabular-nums; }
   .cc-reclasser .b { font-size: 11.5px; color: #6b7280; }
   .cc-depots { margin-top: 18px; }
-  .cc-depots h6 { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted, #6b7280); margin: 0 0 6px; }
+  .cc-depots h6, .cc-controle h6 { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted, #6b7280); margin: 0 0 6px; }
   .cc-depot { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px;
               border: 1px solid var(--border-color, #e5e7eb); border-radius: 10px; margin-bottom: 6px; font-size: 13.5px; }
   .cc-depot.agir { border-color: #fecaca; background: #fef2f2; }
   .cc-depot.attente { border-color: #fde68a; background: #fffbeb; }
   .cc-depot .b { font-size: 12px; color: #6b7280; }
+  .cc-controle { margin-top: 18px; border: 1px solid var(--border-color, #e5e7eb); border-radius: 12px; padding: 12px 14px; }
+  .cc-controle.alerte, .cc-controle.ecart { border-color: #fde68a; background: #fffbeb; }
+  .cc-controle.juste { border-color: #bbf7d0; background: #f0fdf4; }
+  .cc-controle .gros { font-size: 15px; font-weight: 600; }
+  .cc-controle .b { color: var(--text-muted, #6b7280); font-size: 12.5px; }
+  .cc-compte { display: flex; gap: 18px; flex-wrap: wrap; margin: 8px 0 4px; font-variant-numeric: tabular-nums; }
+  .cc-compte div span { display: block; font-size: 12px; color: var(--text-muted, #6b7280); }
+  .cc-compte div b { font-size: 16px; }
   .cc-vide { padding: 28px 12px; text-align: center; color: var(--text-muted, #6b7280); }
 </style>
 <div class="cc-wrap">
@@ -71,5 +79,6 @@
     <button type="button" class="btn btn-default btn-sm" data-action="actualiser">🔄 {{ __("Actualiser") }}</button>
   </div>
   <div data-depots></div>
+  <div data-controle></div>
   <details class="cc-hist"><summary>{{ __("Dernières recharges") }}</summary><div data-hist></div></details>
 </div>

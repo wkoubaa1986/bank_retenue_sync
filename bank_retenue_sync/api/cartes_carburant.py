@@ -7,6 +7,7 @@ saisie en dépense, choisir la carte d'un virement parti chez Total dont le moti
 """
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 
 import frappe
@@ -96,6 +97,7 @@ def situation():
         # Les virements BIAT partis chez Total, et où en est leur demande de recharge (dernier passage).
         "depots": [{**x, "court": ("…" + str(x["carte"])[-6:]) if x.get("carte") else ""} for x in etat.get("depots") or []],
         "depots_le": etat.get("depots_le"), "depot_auto": depot_auto, "virement_auto": virement_auto,
+        "controle": _controle(),
         # Les virements que le robot a préparés (ou tenté) et qui demandent un geste : valider, vérifier.
         "virements_prepares": [{"numero": c["numero"], "court": c["court"], "vehicule": c["vehicule"],
                                 "niveau": c["verdict"]["niveau"], "montant": c["verdict"].get("montant"),
@@ -109,6 +111,16 @@ def situation():
                     "reussi": cint(etat.get("reussi")), "erreur": etat.get("erreur"), "suspendu": cint(etat.get("suspendu")),
                     "en_cours": cint(etat.get("en_cours")), "demande_le": etat.get("demande_le")},
     }
+
+
+def _controle() -> dict | None:
+    """La vérification mensuelle du compte « Carte Total » et le repère du jour. Jamais fatal pour l'écran."""
+    try:
+        from bank_retenue_sync.carburant import controle
+        return {"mois": controle.verification(), "jour": controle.aujourd_hui(), "tolerance": controle.TOLERANCE}
+    except Exception:
+        frappe.log_error(title="Cartes carburant : vérification du compte", message=frappe.get_traceback())
+        return None
 
 
 def _vehicules() -> list:
@@ -233,3 +245,16 @@ def preparer_virement_job(numero: str, par: str | None = None):
             frappe.db.commit()
         except Exception:
             pass
+
+
+@frappe.whitelist()
+def corriger_ecart(periode: str):
+    """« Corriger l’écart » : remet le compte « Carte Total » au solde réel des cartes à la fin du mois, par une
+    écriture de régularisation contre la charge de carburant. Geste réservé aux gestionnaires, une fois par mois."""
+    _acces(reglage=True)
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(periode or "")):
+        frappe.throw(_("Mois invalide."))
+    from bank_retenue_sync.carburant import controle
+
+    je = controle.regulariser(periode, par=frappe.session.user)
+    return {"je": je.name, "periode": periode}
