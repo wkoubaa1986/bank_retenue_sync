@@ -11,6 +11,8 @@
 //   Delta paiement : Perte / Ajustement toujours ; Avoir SEULEMENT si le client a encore un
 //                    avoir flottant suffisant (`avoir_disponible` >= delta).
 //   Sans pièce     : Ajustement (reclasser une PE) ; Ignorer si montant <= 1 DT.
+//                    Chèque d'un bordereau : « Pas un client » (remboursement d'assurance,
+//                    25/12/2026) — écriture banque / compte choisi, sans faux client.
 //   Bordereau en double : aucun bouton, la note nomme les paiements (décision 02/10/2026) —
 //                    supprimer la commande en double puis « Recalculer les écarts ».
 // Chaque action ouvre un champ « Note » libre, posé dans les références des pièces créées.
@@ -92,6 +94,12 @@ function brs_show_ecarts(frm, ecarts) {
 					b.push(
 						`<button class="btn btn-xs btn-warning brs-act" data-action="ajust-piece" data-ecart="${e.name}">${__("Ajustement")}</button>`
 					);
+					if (e.hors_client) {
+						b.push(
+							`<button class="btn btn-xs btn-default brs-act" data-action="hors-client" data-ecart="${e.name}"
+								title="${__("Ce chèque ne vient pas d'un client : remboursement d'assurance, d'un fournisseur, d'un organisme")}">${__("Pas un client")}</button>`
+						);
+					}
 					if (e.ignorable) {
 						b.push(
 							`<button class="btn btn-xs btn-secondary brs-act" data-action="ignorer" data-ecart="${e.name}">${__("Ignorer")}</button>`
@@ -253,6 +261,10 @@ function brs_show_ecarts(frm, ecarts) {
 		},
 	};
 	d.$wrapper.find(".brs-act").on("click", function () {
+		if (this.dataset.action === "hors-client") {
+			brs_hors_client(this.dataset.ecart, done);
+			return;
+		}
 		const action = ACTIONS[this.dataset.action];
 		const ecart = this.dataset.ecart;
 		const dd = new frappe.ui.Dialog({
@@ -275,4 +287,117 @@ function brs_show_ecarts(frm, ecarts) {
 		});
 		dd.show();
 	});
+}
+
+
+// « Pas un client » — le chèque d'un bordereau qui n'est pas le paiement d'un client
+// (remboursement d'assurance, 25/12/2026). L'opérateur choisit le compte en face et dit ce que
+// c'est ; le serveur passe l'écriture banque / compte à la date du crédit et lève le blocage.
+async function brs_hors_client(ecart, done) {
+	const esc = frappe.utils.escape_html;
+	const fmt = (v) => format_currency(v, "TND", 3);
+	const r = await frappe.call({
+		method: "bank_retenue_sync.encaissement.ecarts.preparer_hors_client",
+		args: { ecart },
+		freeze: true,
+	});
+	const x = r.message || {};
+	const dd = new frappe.ui.Dialog({
+		title: __("Ce chèque ne vient pas d'un client"),
+		fields: [
+			{ fieldtype: "HTML", fieldname: "entete" },
+			{
+				fieldtype: "Link",
+				fieldname: "compte",
+				options: "Account",
+				reqd: 1,
+				label: __("Compte en face (crédité)"),
+				get_query: () => ({
+					filters: {
+						is_group: 0,
+						disabled: 0,
+						account_type: ["!=", "Receivable"],
+						name: ["!=", x.compte_banque],
+					},
+				}),
+				onchange: () => maj(),
+			},
+			{
+				fieldtype: "Link",
+				fieldname: "party",
+				options: "Supplier",
+				label: __("Fournisseur"),
+				hidden: 1,
+			},
+			{
+				fieldtype: "Small Text",
+				fieldname: "motif",
+				reqd: 1,
+				label: __("Ce que c'est"),
+				description: __(
+					"Ex. : remboursement de l'assurance, sinistre du véhicule …, dossier n° … Écrit dans la remarque de l'écriture."
+				),
+			},
+			{ fieldtype: "HTML", fieldname: "apercu" },
+		],
+		primary_action_label: __("Créer et valider l'écriture"),
+		async primary_action(v) {
+			const res = await frappe.call({
+				method: "bank_retenue_sync.encaissement.ecarts.resoudre_hors_client",
+				args: { ecart, compte: v.compte, motif: v.motif || "", party: v.party || null },
+				freeze: true,
+				freeze_message: __("Écriture et reclassement…"),
+			});
+			const y = res.message || {};
+			dd.hide();
+			if (y.ecriture) {
+				frappe.show_alert(
+					{
+						message: __("Écriture {0} créée et validée ({1} au crédit de {2}).", [
+							`<a href="/app/journal-entry/${encodeURIComponent(y.ecriture)}" target="_blank">${esc(y.ecriture)}</a>`,
+							fmt(y.montant),
+							esc(y.compte),
+						]),
+						indicator: "green",
+					},
+					12
+				);
+			}
+			done();
+		},
+	});
+	const maj = async () => {
+		const compte = dd.get_value("compte");
+		let fournisseur = false;
+		if (compte) {
+			const a = await frappe.db.get_value("Account", compte, "account_type");
+			fournisseur = (a.message || {}).account_type === "Payable";
+		}
+		dd.set_df_property("party", "hidden", fournisseur ? 0 : 1);
+		dd.set_df_property("party", "reqd", fournisseur ? 1 : 0);
+		if (!fournisseur) dd.set_value("party", "");
+		dd.fields_dict.apercu.$wrapper.html(
+			compte
+				? `<table class="table table-bordered" style="font-size:12px;margin-top:4px"><tbody>
+					<tr><td>${__("Débit")} — ${esc(x.compte_banque || "")}</td><td class="text-right">${fmt(x.montant)}</td></tr>
+					<tr><td>${__("Crédit")} — ${esc(compte)}</td><td class="text-right">${fmt(x.montant)}</td></tr>
+				</tbody></table>
+				<div class="text-muted" style="font-size:12px">${__(
+					"Datée du {0}, elle cite le bordereau {1} : l'identification bancaire l'ajoutera aux chèques des clients. Le brouillon se valide ensuite normalement.",
+					[esc(frappe.datetime.str_to_user(x.date)), esc(x.bon || "")]
+				)}</div>`
+				: ""
+		);
+	};
+	dd.fields_dict.entete.$wrapper.html(
+		`<p><b>${__("Chèque n° {0}", [esc(x.cheque || "")])}</b> · ${esc(x.emetteur || "")} · <b>${fmt(x.montant)}</b>
+			· ${__("bordereau {0}", [esc(x.bon || "")])}</p>
+		<p class="text-muted" style="font-size:12px">${__(
+			"La banque a crédité {0} pour ce bordereau ; {1} y sont déjà inscrits. Aucun paiement de client n'est créé : une écriture porte ce chèque sur le compte que vous choisissez.",
+			[fmt(x.credit), fmt(x.deja)]
+		)}<br>${__(
+			"Si c'est le chèque d'un client saisi ailleurs, fermez et utilisez « Ajustement »."
+		)}</p>`
+	);
+	dd.show();
 }

@@ -36,6 +36,10 @@ RESOLUTIONS — elles reprennent LES MECANISMES MAISON de customization_app, jam
     « Ignoré »                     : montant <= 1 DT uniquement (cas Sahbi Chouchane, 1 DT dont
                                      l'avoir est deja consomme) — l'ecart est resolu sans piece,
                                      le montant sera constate par l'ecart de paiement mensuel.
+    « Recette hors client »        : cheque d'un bordereau qui ne vient PAS d'un client
+                                     (remboursement d'assurance, 25/12/2026) — ecriture banque /
+                                     compte choisi, a la date du credit ; l'identification
+                                     l'ajoute a ce que l'encaissement porte.
 
 TRACABILITE : chaque resolution accepte une note utilisateur, posee dans le « Numéro de
 reference » (cheque_no) et la remarque des JE creees, les remarques des PE, et l'ecart.
@@ -59,6 +63,7 @@ _COMPTES_ATTENTE = {"aramex": "Livraison Aramex - A&S", "cheque": "Chèques - A&
 COMPTE_DETTES = "Dettes - A&S"                   # patron dette du server script (l.794)
 PERTE_ACCOUNT = "Perte de non paiement - A&S"    # meme compte que expenses/pertes.py
 SEUIL_IGNORABLE = 1.0                            # « Sans pièce » ignorable jusqu'a 1 DT inclus
+RESOLUTION_HORS_CLIENT = "Recette hors client"   # cheque du bordereau qui ne vient pas d'un client
 # Ecart dont le mouvement n'a de ligne dans AUCUN brouillon : un bordereau dont aucun cheque n'a
 # de piece n'a pas de brouillon a lui. Rattache au brouillon commun, son ecart bloquait un lot sans
 # rapport et restait invisible sur sa propre ligne bancaire (cheque 9416698 de BIOAQUA sur le lot
@@ -136,6 +141,9 @@ def persister(encaissement: str, diagnostics: list) -> list:
                "suivi": e.get("suivi") or "", "reference_bancaire": e.get("reference") or ""}
         if frappe.db.exists(DOCTYPE, key):
             continue
+        # Le cheque a deja son ecriture de recette hors client (brouillon supprime puis refait
+        # par un passage suivant) : le constat est repris RESOLU, il ne rebloque rien.
+        deja = _ecriture_hors_client(e) if e.get("bloquant") else None
         doc = frappe.get_doc({
             "doctype": DOCTYPE,
             "encaissement": encaissement,
@@ -145,7 +153,7 @@ def persister(encaissement: str, diagnostics: list) -> list:
             "bon": e.get("bon") or "",
             "type_ecart": e.get("sous_type"),
             "bloquant": 1 if e.get("bloquant") else 0,
-            "statut": "À traiter" if e.get("bloquant") else "Auto",
+            "statut": "Résolu" if deja else ("À traiter" if e.get("bloquant") else "Auto"),
             "client": e.get("client") or "",
             "ref_paiement": e.get("ref_paiement") or "",
             "montant_advice": flt(e.get("montant_advice"), 3),
@@ -154,6 +162,10 @@ def persister(encaissement: str, diagnostics: list) -> list:
             "note": e.get("note") or "",
         })
         doc.insert(ignore_permissions=True)
+        if deja:
+            # db_set, comme `_resoudre` : la liste du champ ne borne pas les resolutions ecrites ici.
+            doc.db_set("resolution", RESOLUTION_HORS_CLIENT)
+            doc.db_set("piece_resolution", deja)
         created.append(doc.name)
     return created
 
@@ -223,7 +235,8 @@ def liste(encaissement: str):
     """Les ecarts du brouillon, enrichis pour le formulaire :
       - `avoir_disponible` (Delta uniquement) : solde d'avoir flottant du client de la PE —
         le bouton « Avoir » n'est propose que s'il couvre le delta ;
-      - `ignorable` : « Sans pièce » de montant <= 1 DT."""
+      - `ignorable` : « Sans pièce » de montant <= 1 DT ;
+      - `hors_client` : « Sans pièce » d'un bordereau de chèques — le bouton « Pas un client »."""
     frappe.only_for(("System Manager", "Accounts Manager"))
     rows = frappe.get_all(DOCTYPE, filters={"encaissement": encaissement},
                           fields=["name", "type_ecart", "bloquant", "statut", "suivi", "client",
@@ -234,8 +247,11 @@ def liste(encaissement: str):
     for r in rows:
         r["avoir_disponible"] = 0.0
         r["ignorable"] = 0
+        r["hors_client"] = 0
         if r.statut != "À traiter" or not r.bloquant:
             continue
+        if r.type_ecart == "Sans pièce" and (r.flux or "") == "cheque" and r.bon:
+            r["hors_client"] = 1
         if r.type_ecart == "Delta paiement" and r.ref_paiement:
             party = frappe.db.get_value("Payment Entry", r.ref_paiement, "party")
             if party:
@@ -700,6 +716,151 @@ def resoudre_ignorer(ecart: str, note: str = None):
     _resoudre(e, "Ignoré", [], note=(note or "").strip())
     frappe.db.commit()
     return {"ignore": e.name}
+
+
+# ------------------------------------------------------------------ recette hors client
+
+def _ecriture_hors_client(e) -> str | None:
+    """L'écriture validée qui porte déjà ce chèque en recette hors client, ou None. `e` : un
+    diagnostic (dict) ou un écart — il faut un chèque, son numéro et son bon de remise."""
+    from bank_retenue_sync.encaissement import pending
+
+    flux, suivi, bon = e.get("flux"), (e.get("suivi") or "").strip(), (e.get("bon") or "").strip()
+    sous_type = e.get("sous_type") or e.get("type_ecart")
+    if flux != "cheque" or sous_type != "Sans pièce" or not suivi or not bon:
+        return None
+    return frappe.db.get_value("Journal Entry", {"docstatus": 1,
+                                                 "cheque_no": pending.reference_hors_client(suivi, bon)}, "name")
+
+
+def _credit_du_bordereau(e) -> dict:
+    """Ce que le RELEVÉ dit du bordereau de cet écart : {banque, date, credit, deja, reste}.
+
+    `credit` : ce que la banque a crédité pour le bon (un bordereau peut l'être en deux fois) ;
+    `deja` : ce que le brouillon porte pour ce bon, plus les recettes hors client déjà passées ;
+    `reste` : ce qui manque encore. Une recette hors client ne peut pas dépasser ce reste : au-delà,
+    ce n'est plus le chèque manquant, c'est une erreur de montant ou un chèque déjà inscrit."""
+    from bank_retenue_sync.bank import registry
+    from bank_retenue_sync.encaissement import pending
+
+    mvt = frappe.get_all(registry.DOCTYPE, filters={"reference": e.reference_bancaire, "credit": (">", 0)},
+                         fields=["banque", "date", "credit"], order_by="date asc", limit=1)
+    if not mvt:
+        frappe.throw(_("Le crédit {0} du bordereau {1} n'est pas au relevé : rien à comptabiliser.")
+                     .format(e.reference_bancaire or "?", e.bon or "?"))
+    mvt = mvt[0]
+    bon = (e.bon or "").strip()
+    credit = flt(mvt.credit, 3)
+    if len(bon) >= 6:
+        credit = round(sum(flt(m.credit, 3) for m in frappe.get_all(
+            registry.DOCTYPE, filters={"banque": mvt.banque, "credit": (">", 0),
+                                       "operation": ("like", "%{0}%".format(bon))},
+            fields=["credit"])), 3) or credit
+    lignes = 0.0
+    if e.encaissement:
+        enc = frappe.get_doc(ENCAISSEMENT_DOCTYPE, e.encaissement)
+        table, _champ = _table_de("cheque")
+        lignes = sum(flt(r.valeur, 3) for r in (enc.get(table) or [])
+                     if str(r.bon_remise or "").strip() == bon)
+    hors = flt((pending.recettes_hors_client_par_cle().get(bon) or {}).get("montant"), 3)
+    deja = round(lignes + hors, 3)
+    return {"banque": mvt.banque, "date": mvt.date, "credit": credit, "deja": deja,
+            "reste": round(credit - deja, 3)}
+
+
+def _hors_client_valide(e) -> dict:
+    """Refuse, en le disant, ce qui n'est pas un chèque de bordereau Zitouna sans pièce ; rend
+    le crédit du relevé (`_credit_du_bordereau`)."""
+    from bank_retenue_sync.bank import registry
+    from bank_retenue_sync.encaissement.matching import TOLERANCE_PAIEMENT
+
+    if e.type_ecart != "Sans pièce" or (e.flux or "") != "cheque" or not (e.bon or "").strip():
+        frappe.throw(_("« Pas un client » ne s'applique qu'à un chèque de bordereau « Sans pièce »."))
+    montant = flt(e.montant_advice, 3)
+    if montant <= 0:
+        frappe.throw(_("Ce chèque n'a pas de montant."))
+    deja = _ecriture_hors_client(e)
+    if deja:
+        frappe.throw(_("Ce chèque est déjà passé en recette hors client : {0}.").format(deja))
+    x = _credit_du_bordereau(e)
+    if x["banque"] != registry.BANQUE_DEFAUT:
+        frappe.throw(_("Pour l'instant, seule la Zitouna : une remise BIAT a son propre circuit."))
+    if montant > x["reste"] + TOLERANCE_PAIEMENT:
+        frappe.throw(_("Le bordereau {0} est crédité {1} et {2} y sont déjà inscrits : il ne manque que {3}, "
+                       "pas {4}. Vérifiez le montant du chèque avant de créer une écriture.")
+                     .format(e.bon, x["credit"], x["deja"], x["reste"], montant))
+    return x
+
+
+@frappe.whitelist()
+def preparer_hors_client(ecart: str) -> dict:
+    """Ce que la fenêtre « Pas un client » affiche : le chèque, le compte de la banque, la date."""
+    frappe.only_for(("System Manager", "Accounts Manager"))
+    from bank_retenue_sync.facturation.reglement import compte_de_la_banque
+
+    e = _ecart_a_traiter(ecart)
+    x = _hors_client_valide(e)
+    return {"cheque": e.suivi, "emetteur": e.client, "bon": e.bon, "montant": flt(e.montant_advice, 3),
+            "date": x["date"], "compte_banque": compte_de_la_banque(x["banque"]),
+            "credit": x["credit"], "deja": x["deja"]}
+
+
+@frappe.whitelist()
+def resoudre_hors_client(ecart: str, compte: str, motif: str, party: str = None):
+    """« Pas un client » — le chèque d'un bordereau qui n'est pas le paiement d'un client
+    (remboursement d'assurance, d'un fournisseur, d'un organisme ; cas réel du 25/12/2026 : chèque
+    0072610 de ZT GENERAL INDEMNISATION, 3 792,187, bordereau 90029296).
+
+    Aucune Payment Entry ne peut le porter : on passe l'écriture Dr banque / Cr `compte`, à la date
+    du crédit, validée. Sa référence suit la convention des paiements de chèque
+    (« <n°> / BR:<bon> ») : c'est par elle que l'identification l'ajoute à ce que l'encaissement
+    porte (`pending.recettes_hors_client_par_cle`) et que le rapprochement la rattache au crédit.
+    Le brouillon n'est pas modifié : il ne porte que les chèques des clients, et se soumet ensuite
+    normalement."""
+    frappe.only_for(("System Manager", "Accounts Manager"))
+    from bank_retenue_sync.encaissement import pending
+    from bank_retenue_sync.expenses import journal as J
+    from bank_retenue_sync.facturation.reglement import compte_de_la_banque
+
+    e = _ecart_a_traiter(ecart)
+    x = _hors_client_valide(e)
+    banque = compte_de_la_banque(x["banque"])
+    acc = frappe.db.get_value("Account", compte, ["is_group", "company", "account_type", "disabled",
+                                                  "root_type"], as_dict=True) if compte else None
+    if not acc or acc.is_group or acc.disabled or acc.company != pending.COMPANY:
+        frappe.throw(_("Choisissez un compte de {0} (pas un groupe).").format(pending.COMPANY))
+    if compte == banque:
+        frappe.throw(_("La contrepartie ne peut pas être le compte de la banque lui-même."))
+    party_type = {"Receivable": "Customer", "Payable": "Supplier"}.get(acc.account_type)
+    if party_type == "Customer":
+        frappe.throw(_("Un chèque de client se résout par « Ajustement » (son paiement), pas ici."))
+    if party_type and not (party and frappe.db.exists(party_type, party)):
+        frappe.throw(_("Le compte {0} suit des tiers : choisissez le fournisseur.").format(compte))
+    motif = " ".join(str(motif or "").split())
+    if len(motif) < 3:
+        frappe.throw(_("Dites en quelques mots ce qu'est ce chèque."))
+
+    montant = flt(e.montant_advice, 3)
+    contrepartie = {"account": compte, "credit": montant}
+    if party_type:
+        contrepartie.update(party_type=party_type, party=party)
+    if acc.root_type in ("Income", "Expense"):
+        contrepartie["cost_center"] = frappe.get_cached_value("Company", pending.COMPANY, "cost_center")
+    remarque = _("Recette hors client — chèque n° {0} de {1}, bordereau BR:{2} — Réf. banque {3} du {4} — "
+                 "{5} — écart {6} de l'encaissement {7}, par {8}.").format(
+        e.suivi, e.client or "?", e.bon, e.reference_bancaire, frappe.utils.formatdate(x["date"]),
+        motif, e.name, e.encaissement or "—", frappe.session.user)
+    je = J.build_journal_entry(pending.COMPANY, x["date"],
+                               [{"account": banque, "debit": montant}, contrepartie], remark=remarque,
+                               cheque_no=pending.reference_hors_client(e.suivi, e.bon), cheque_date=x["date"])
+    je.flags.ignore_permissions = True
+    je.insert()
+    je.submit()
+    e.db_set("montant_piece", montant)
+    e.db_set("ecart", 0.0)
+    _resoudre(e, RESOLUTION_HORS_CLIENT, [je.name], note=motif)
+    frappe.db.commit()
+    return {"ecriture": je.name, "compte": compte, "montant": montant}
 
 
 # ------------------------------------------------------------------ regularisation

@@ -263,6 +263,41 @@ def montants_par_cle_bancaire() -> dict:
     return totaux
 
 
+def reference_hors_client(suivi, bon) -> str:
+    """Le « Numéro de référence » d'une recette hors client : la convention des paiements de
+    chèque (« <n° du chèque> / BR:<n° de bon de remise> »), posée sur une écriture de journal."""
+    return "{0} / BR:{1}".format(str(suivi or "").strip(), str(bon or "").strip())
+
+
+def recettes_hors_client_par_cle() -> dict:
+    """{n° de bon de remise -> {"montant": x, "pieces": [écritures]}} : les chèques d'un bordereau
+    qui ne viennent PAS d'un client (remboursement d'assurance, d'un fournisseur, d'un organisme).
+
+    Cas réel du 25/12/2026 : bordereau 90029296 crédité 4 480,187, dont 3 792,187 du chèque
+    0072610 de « ZT GENERAL INDEMNISATION ». Aucun paiement de client ne peut le porter : il passe
+    par une ÉCRITURE banque / compte (`ecarts.resoudre_hors_client`) dont la référence suit la
+    convention des paiements de chèque. `montants_par_cle_bancaire` ne lit que les Payment Entry ;
+    sans ce complément le bordereau resterait « il manque 3 792,187 » pour toujours.
+
+    Lu sur les écritures VALIDÉES qui touchent le compte de la banque : une écriture annulée ne
+    compte plus, une écriture corrigée (annulée puis refaite) garde sa référence et compte encore.
+    """
+    rows = frappe.db.sql("""
+        select je.name, je.cheque_no, sum(a.debit) - sum(a.credit) as montant
+        from `tabJournal Entry` je
+        join `tabJournal Entry Account` a on a.parent = je.name
+        where je.docstatus = 1 and je.cheque_no like %(motif)s and a.account = %(c)s
+        group by je.name, je.cheque_no
+    """, {"motif": "%BR:%", "c": BANK_ACCOUNT}, as_dict=True)
+    par_cle: dict = {}
+    for r in rows:
+        for cle in set(_RX_BON.findall(r.cheque_no or "")):
+            e = par_cle.setdefault(cle, {"montant": 0.0, "pieces": []})
+            e["montant"] = round(e["montant"] + flt(r.montant, 3), 3)
+            e["pieces"].append(r.name)
+    return par_cle
+
+
 #: Les comptes ou atterrit une piece REVENUE IMPAYEE, sortie de la banque apres coup.
 COMPTES_IMPAYES = ("Chèques sans provision - A&S", "Traite Bancaire sans provision - A&S")
 

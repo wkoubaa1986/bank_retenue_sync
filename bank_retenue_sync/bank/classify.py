@@ -133,6 +133,10 @@ class LinkContext:
     # {cle bancaire -> montant impute} : sert a mesurer l'ecart de paiement quand le mouvement est
     # rattache a un Encaissement Paiement, dont le total groupe plusieurs operations bancaires.
     montants_par_cle: dict = field(default_factory=dict)
+    # {n° de bon de remise -> {"montant", "pieces"}} : les cheques d'un bordereau qui ne viennent pas
+    # d'un client, passes par une ecriture banque / compte (pending.recettes_hors_client_par_cle).
+    # Ils s'AJOUTENT a ce que l'encaissement porte : sans eux le bordereau « manque » a jamais.
+    recettes_hors_client: dict = field(default_factory=dict)
     # Etat des Encaissement Paiement par cle bancaire (pending.etat_encaissements_par_cle) :
     # docs (flux -> cle -> nom), etats (nom -> docstatus + ecarts bloquants), montants_brouillon.
     # Demande utilisateur 2026-08-18 : le mouvement identifie doit dire PAR QUEL encaissement,
@@ -236,6 +240,7 @@ def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
         pieces=lookup.pieces_bancaires(pieces_from, date_to),
         je_finder=especes.find_journal_entries,
         montants_par_cle=pending.montants_par_cle_bancaire(),
+        recettes_hors_client=pending.recettes_hors_client_par_cle(),
         impayes_par_cle={c: e["total"] for c, e in _impayes.items()},
         impayes_detail=_impayes,
         encaissements=pending.etat_encaissements_par_cle(),
@@ -433,6 +438,14 @@ def _resoudre_flux(rule, m, numero, ctx: Classification, context: LinkContext):
         # `_expliquer_impaye` le solde juste apres en nommant le cheque et son client.
         if montant is None and flt((context.impayes_par_cle or {}).get(cle)):
             montant = 0.0
+
+        # UN CHEQUE DU BORDEREAU QUI NE VIENT PAS D'UN CLIENT (remboursement d'assurance, 25/12/2026)
+        # n'a pas de paiement : son ecriture banque / compte complete ce que l'encaissement porte,
+        # en brouillon comme une fois soumis.
+        if rule.flux == "cheque":
+            hors = flt(((context.recettes_hors_client or {}).get(cle) or {}).get("montant"), 3)
+            if hors:
+                montant = round(flt(montant) + hors, 3)
 
         # Plusieurs credits peuvent partager la cle (bordereau credite en deux fois) : l'ecart
         # se mesure alors somme banque vs somme pieces — le meme pour chaque ligne du groupe.
