@@ -464,6 +464,78 @@ class TestEcartsAbsorbesDansLesFrais(unittest.TestCase):
         self.assertEqual((t["ecart"], t["petits_ecarts"]["total"], t["absorbes"]["nb"], t["inexplique"]), (0.247, 0.247, 0, 0.0))
 
 
+class TestEncaissementDeTraite(unittest.TestCase):
+    """« Encaissement effet tunisie <n°> » (vu le 24/12/2026) : la traite d'un client creditee a son echeance.
+    Meme logique que Zitouna : elle se reconnait a la reference bancaire gardee par son encaissement."""
+
+    EFFET = "Encaissement effet tunisie 011000000012"
+
+    def effet(self, credit=3965.0):
+        l = ligne(self.EFFET, credit=credit)
+        l["reference"] = "FT26358000000001\\S98"
+        return l
+
+    def test_le_libelle_est_reconnu(self):
+        vu = biat.detecter(self.EFFET, "Credit")
+        self.assertEqual((vu["regle"], vu["categorie"], vu["sous_categorie"], vu["numero"]),
+                         ("enc_effet", "encaissement", "traite", "011000000012"))
+        for libelle in ("ENCAISSEMENT EFFET 011000000012", "Encaissement d'effets tunisie 011000000012",
+                        "encaissement  effet\ntunisie 011000000012"):
+            self.assertEqual(biat.detecter(libelle, "Credit")["numero"], "011000000012", libelle)
+        # Sans numero, la regle tient quand meme (la ligne dira qu'il manque).
+        self.assertEqual(biat.detecter("Encaissement effet tunisie", "Credit"),
+                         {**biat.detecter(self.EFFET, "Credit"), "numero": ""})
+        # La commission de la remise d'effets reste un frais (un debit), et un virement reste un virement.
+        self.assertEqual(biat.detecter("COM Remise effets Encaissement 132601", "Debit")["regle"], "com_effet")
+        self.assertEqual(biat.detecter(self.EFFET, "Debit")["regle"], "")
+        self.assertEqual(biat.detecter("Virement Recu STE EXEMPLE", "Credit")["regle"], "vir_recu")
+
+    def test_identifie_par_son_encaissement(self):
+        ctx = {"traites": {"encaissements": {"FT26358000000001\\S98": {
+            "name": "ENC-24-12-2026-00001", "docstatus": 1, "montant": 3965.0, "client": "STE EXEMPLE"}}}}
+        c = biat.classer_ligne(self.effet(), ctx)
+        self.assertEqual((c["statut"], c["document_type"], c["document_name"], c["montant_document"], c["ecart"], c["groupe"]),
+                         ("Identifie", "Encaissement Paiement", "ENC-24-12-2026-00001", 3965.0, 0.0, "traite:011000000012"))
+        self.assertIn("encaissement de traite n° 011000000012 de STE EXEMPLE", c["raison"])
+        # En brouillon (soumission automatique coupee, ou ecart a arbitrer) : dit, avec l'ecart.
+        ctx["traites"]["encaissements"]["FT26358000000001\\S98"].update(docstatus=0, montant=3900.0)
+        c = biat.classer_ligne(self.effet(), ctx)
+        self.assertEqual((c["statut"], c["ecart"]), ("Identifie non comptabilise", 65.0))
+        self.assertIn("en brouillon (à soumettre)", c["raison"])
+        self.assertIn("écart de 65.000", c["raison"])
+
+    def test_la_traite_attend_encore(self):
+        ctx = {"traites": {"attente": {"11000000012": {"name": "ACC-PAY-1", "montant": 3965.0, "client": "STE EXEMPLE"}}}}
+        c = biat.classer_ligne(self.effet(), ctx)
+        self.assertEqual((c["statut"], c["document_type"], c["document_name"], c["ecart"]),
+                         ("Orphelin", "Payment Entry", "ACC-PAY-1", 0.0))
+        self.assertIn("encaissée au prochain passage", c["raison"])
+
+    def test_aucune_traite_sous_ce_numero(self):
+        c = biat.classer_ligne(self.effet(), {"traites": {"attente": {"999": {"name": "ACC-PAY-2", "montant": 3965.0}}}})
+        self.assertEqual((c["statut"], c["document_name"]), ("A verifier", None))
+        self.assertIn("aucune traite en attente ne porte ce numéro", c["raison"])
+        sans_numero = ligne("Encaissement effet tunisie", credit=100.0)
+        self.assertIn("ne porte pas de numéro de traite", biat.classer_ligne(sans_numero, {})["raison"])
+
+    def test_encaissee_a_la_main(self):
+        # Un encaissement saisi a la main sans la reference bancaire : le paiement, deja sur le compte BIAT, porte le numero.
+        ctx = {"traites": {"paiements": {"11000000012": {"name": "ACC-PAY-3", "montant": 3965.0, "client": "STE EXEMPLE"}}}}
+        c = biat.classer_ligne(self.effet(), ctx)
+        self.assertEqual((c["statut"], c["document_type"], c["document_name"]), ("Identifie", "Payment Entry", "ACC-PAY-3"))
+
+    def test_le_journal_compte_les_traites(self):
+        from bank_retenue_sync.tasks import passages
+
+        out = biat.resume_passage({"robot": True, "crees": 1, "traites": {"encaisses": [{"soumis": True}],
+                                                                          "erreurs": [{"erreur": "soumission refusée"}]}})
+        self.assertEqual(out["traites"], 1)
+        self.assertIn("traites : soumission refusée", out["erreur"])
+        r = passages.resume({"refresh": "ok", "biat": biat.resume_passage({"robot": True, "crees": 1, "traites": {"encaisses": [{"soumis": True}]}})})
+        self.assertEqual([e["detail"] for e in r["etapes"] if e["cle"] == "biat"],
+                         ["relevé : 1 nouveau(x) ; 0 remise(s) et 0 virement(s) encaissés ; 1 traite(s) encaissée(s)"])
+
+
 class TestJournalDuPassage(unittest.TestCase):
     """Une panne du robot BIAT doit se SAVOIR : etape en erreur dans le journal, donc notification."""
 

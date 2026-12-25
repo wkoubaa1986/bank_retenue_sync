@@ -79,7 +79,7 @@ REGLES = (
     ("com_tpe", "Debit", re.compile(r"\bCOM\w*\s+(?:TVA\s+)?REF\s+REMISE\s+AFF"), "frais_bancaires", "commission",
      "Commission du terminal de paiement (cartes)"),
     # REMISE DE TRAITES (effets) — libelle vu le 24/11/2026 : « COM Remise effets Encaissement 132601 », 4 DT preleves
-    # au DEPOT des traites (le montant des traites arrive a l'echeance, sous un libelle pas encore vu). Meme cle que
+    # au DEPOT des traites (le montant des traites arrive a l'echeance : regle `enc_effet`, plus bas). Meme cle que
     # la regle Zitouna « COMM REMISE EFFET » (`bank/rules.py`). Le numero est celui de la remise d'effets.
     ("com_effet", "Debit", re.compile(r"\bCOM\w*\.?\s+(?:TVA\s+)?REMISE\s+(?:D\W*)?EFFETS?\b(?:\D{0,40}?(\d{4,12}))?"),
      "frais_bancaires", "commission", "Commission de remise d’effets (traites)"),
@@ -106,6 +106,12 @@ REGLES = (
      "commission", "Commission de virement"),
     ("virement_emis", "Debit", re.compile(r"^VIREMENT\b(?:.*?\b(MYBT\d{6,}))?"), "virement_emis", "",
      "Virement émis"),
+    # ENCAISSEMENT D'UNE TRAITE (effet) A SON ECHEANCE — libelle vu le 24/12/2026 : « Encaissement effet tunisie
+    # 011779021079 », 3 965,000 : la traite de MH2C deposee le 24/11 (remise d'effets 132601), creditee un mois
+    # plus tard. UNE ligne par traite, qui porte SON numero : meme cle et meme circuit que Zitouna
+    # (« ENCAISSEMENT EFFET <n°> », `bank/rules.py`) — cf. `encaisser_traites`.
+    ("enc_effet", "Credit", re.compile(r"\bENCAISSEMENT\s+(?:D\W*)?EFFETS?\b(?:\D{0,40}?(\d{10,}))?"), "encaissement",
+     "traite", "Encaissement de traite"),
     # Virement recu d'un client : meme mot entier que le flux Zitouna (`matching.is_virement_credit`), Aramex
     # exclu (son reversement a son propre circuit). Place APRES les regles precises : il ne prend que le reste.
     ("vir_recu", "Credit", re.compile(r"^(?!.*ARAMEX).*\bVIR(?:EMENT|T)?\b"), "encaissement", "virement",
@@ -265,6 +271,8 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
                 return trouve
         out["raison"] = "libellé BIAT inconnu : à classer (aucune règle ne le reconnaît)"
         return out
+    if vu["regle"] == "enc_effet":
+        return classer_traite(ligne, out, montant, vu["numero"], contexte)
     numero = vu["numero"]
     if numero:
         out["groupe"] = "bordereau:" + numero
@@ -394,6 +402,65 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
 
 #: Fenetre d'un rapprochement par le seul montant (jours), comme `lookup.apparier_payment_entry`.
 FENETRE_SORTIE = 7
+
+
+def _sans_zeros(numero) -> str:
+    """Un numero de traite comparable : ses chiffres, sans les zeros de tete (comme `matching._norm_num`). Pur."""
+    return "".join(c for c in str(numero or "") if c.isdigit()).lstrip("0")
+
+
+def classer_traite(ligne: dict, out: dict, montant: float, numero: str, contexte: dict) -> dict:
+    """Le credit d'une traite encaissee. Pur. MEME LOGIQUE QUE ZITOUNA : la traite attend sur « Traite Bancaire »
+    sous son numero ; l'encaissement (`encaisser_traites`) la porte au compte BIAT et garde la reference bancaire
+    du credit dans sa ligne — c'est a elle que la ligne se reconnait ensuite.
+    `contexte["traites"]` : {"encaissements": {REFERENCE: {name, docstatus, montant, client}},
+    "paiements": {n° sans zeros: {name, montant, client}} (traite deja portee au compte BIAT, a la main),
+    "attente": {n° sans zeros: {name, montant, client}}}."""
+    traites = contexte.get("traites") or {}
+    quoi = "encaissement de traite" + (f" n° {numero}" if numero else "")
+    if numero:
+        out["groupe"] = "traite:" + numero
+    reference = (ligne.get("reference") or "").strip().upper()
+    encaissement = (traites.get("encaissements") or {}).get(reference) if reference else None
+    if encaissement:
+        total = _m(encaissement.get("montant"))
+        brouillon = int(encaissement.get("docstatus") or 0) == 0
+        out.update(statut=STATUT_BROUILLON if brouillon else STATUT_IDENTIFIE, document_type="Encaissement Paiement",
+                   document_name=encaissement["name"], montant_document=total, ecart=_m(montant - total))
+        detail = quoi + (f" de {encaissement['client']}" if encaissement.get("client") else "") \
+            + f" : encaissement {encaissement['name']}" + (" en brouillon (à soumettre)" if brouillon else "")
+        if abs(out["ecart"]) > 0.0005:
+            detail += f" — écart de {out['ecart']:.3f} avec le crédit de la banque"
+        out["raison"] = detail
+        return out
+    if not numero:
+        out["raison"] = quoi + " : le libellé ne porte pas de numéro de traite — à rattacher à la main"
+        return out
+    deja = (traites.get("paiements") or {}).get(_sans_zeros(numero))
+    if deja:
+        # Encaissee a la main (un Encaissement Paiement saisi sans la reference bancaire) : le paiement est
+        # deja sur le compte BIAT et porte le numero de la traite.
+        total = _m(deja.get("montant"))
+        out.update(statut=STATUT_IDENTIFIE, document_type="Payment Entry", document_name=deja["name"],
+                   montant_document=total, ecart=_m(montant - total))
+        out["raison"] = quoi + (f" de {deja['client']}" if deja.get("client") else "") \
+            + f" : le paiement {deja['name']} est déjà porté au compte BIAT"
+        if abs(out["ecart"]) > 0.0005:
+            out["raison"] += f" — écart de {out['ecart']:.3f} avec le crédit de la banque"
+        return out
+    piece = (traites.get("attente") or {}).get(_sans_zeros(numero))
+    if not piece:
+        out["raison"] = quoi + " : aucune traite en attente ne porte ce numéro (compte « Traite Bancaire ») — " \
+            "à saisir, ou numéro à corriger sur le paiement"
+        return out
+    ecart = _m(montant - _m(piece.get("montant")))
+    out.update(statut=STATUT_ORPHELIN, document_type="Payment Entry", document_name=piece["name"],
+               montant_document=_m(piece.get("montant")), ecart=ecart)
+    out["raison"] = quoi + (f" de {piece['client']}" if piece.get("client") else "") \
+        + f" : la traite {piece['name']} attend sur « Traite Bancaire » — encaissée au prochain passage"
+    if abs(ecart) > 0.0005:
+        out["raison"] += f" (écart de {ecart:.3f} avec le crédit de la banque)"
+    return out
 
 
 def _proposer(out: dict, proposition: dict) -> dict:
@@ -767,12 +834,15 @@ def resume_passage(out: dict) -> dict:
         erreurs.append("relevé du portail : " + str(out["erreur"]))
     if isinstance(out.get("solde"), dict) and out["solde"].get("erreur"):
         erreurs.append("lecture du solde : " + str(out["solde"]["erreur"]))
-    for cle, nom in (("encaissements", "remises"), ("virements", "virements")):
+    for cle, nom in (("encaissements", "remises"), ("traites", "traites"), ("virements", "virements")):
         for e in (out.get(cle) or {}).get("erreurs") or []:
             erreurs.append(f"{nom} : " + str(e.get("erreur") or e))
     remises = len([e for e in (out.get("encaissements") or {}).get("encaisses") or [] if e.get("soumis")])
     virements = len([e for e in (out.get("virements") or {}).get("encaisses") or [] if e.get("soumis")])
     res = {"robot": bool(out.get("robot")), "nouveaux": out.get("crees"), "remises": remises, "virements": virements}
+    traites = len([e for e in (out.get("traites") or {}).get("encaisses") or [] if e.get("soumis")])
+    if traites:
+        res["traites"] = traites
     cartes = out.get("cartes")
     if isinstance(cartes, dict):
         # Les courriels du terminal de paiement : combien de remises sont arrivees, et si la boite n'a pas pu
@@ -810,7 +880,7 @@ def charger_contexte(lignes: list) -> dict:
     for ligne in lignes:
         sens = ligne.get("sens") or ("Debit" if flt(ligne.get("debit")) else "Credit")
         vu = detecter(ligne.get("operation"), sens)
-        if vu["numero"] and vu["regle"] not in ("virement_emis", "com_virement"):
+        if vu["numero"] and vu["regle"] not in ("virement_emis", "com_virement", "enc_effet"):
             numeros.add(vu["numero"])
             if vu["regle"] == "enc_cheque":
                 remises[vu["numero"]] = flt(ligne.get("credit") or ligne.get("montant"), 3)
@@ -913,12 +983,51 @@ def charger_contexte(lignes: list) -> dict:
         frappe.log_error(title="BIAT : propositions de bascule", message=frappe.get_traceback())
         bascules = {}
     return {"tpe": tpe, "prelevements_tpe": _prelevements_tpe(lignes, tpe), "sorties": sorties, "bascules": bascules,
+            "traites": _traites(le_compte, lignes),
             "paiements_par_bordereau": paiements, "ecritures_par_reference": par_reference,
             "ecritures_versement": versements, "remises": remises, "frais_mensuels": mensuelles,
             "frais_par_reference": frais_par_reference(lignes),
             "bordereaux": bordereaux, "lectures": lectures, "refus": refus, "encaissements": encaissements,
             "paiements_par_reference": paiements_ref, "encaissements_par_reference": encaissements_ref,
             "brouillons_par_reference": brouillons_ref, "refus_virements": refus_virements}
+
+
+def _traites(le_compte: str, lignes: list) -> dict:
+    """Ce qu'ERPNext porte pour les credits « Encaissement effet » (cf. `classer_traite`). Lecture seule."""
+    out = {"encaissements": {}, "paiements": {}, "attente": {}}
+    references, numeros = set(), set()
+    for ligne in lignes:
+        vu = detecter(ligne.get("operation"), ligne.get("sens") or ("Debit" if flt(ligne.get("debit")) else "Credit"))
+        if vu["regle"] != "enc_effet":
+            continue
+        if ligne.get("reference"):
+            references.add(ligne["reference"].strip())
+        if vu["numero"]:
+            numeros.add(vu["numero"])
+    if not references and not numeros:
+        return out
+    if references:
+        # La ligne « Liste Traite Bancaire » de l'encaissement garde la reference bancaire du credit (`bon_remise`).
+        for l in frappe.db.sql(
+                """select e.name, e.docstatus, c.valeur as montant, c.emmeteur as client, c.bon_remise
+                   from `tabListe Traite Bancaire` c join `tabEncaissement Paiement` e on e.name = c.parent
+                   where c.parenttype = 'Encaissement Paiement' and e.docstatus < 2 and c.bon_remise in %s
+                   order by e.docstatus asc""", (list(references),), as_dict=True):
+            out["encaissements"][(l.bon_remise or "").strip().upper()] = l          # le soumis l'emporte sur un brouillon
+    for numero in numeros:
+        cle = _sans_zeros(numero)
+        for p in frappe.db.sql(
+                """select name, paid_amount as montant, party as client, reference_no from `tabPayment Entry`
+                   where docstatus = 1 and paid_to = %s and reference_no like %s""", (le_compte, f"%{cle}%"), as_dict=True):
+            if cle in {_sans_zeros(n) for n in re.findall(r"\d{5,}", p.reference_no or "")}:
+                out["paiements"][cle] = p
+    from bank_retenue_sync.encaissement import pending
+
+    for p in pending.get_pending_traites():
+        if p.get("numero"):
+            out["attente"].setdefault(_sans_zeros(p["numero"]),
+                                      {"name": p["name"], "montant": p.get("paid_amount"), "client": p.get("party")})
+    return out
 
 
 def credit_de_terminal(operation: str) -> bool:
@@ -1203,6 +1312,7 @@ def _importer(mouvements: list, origine: str) -> dict:
     out = registry.upsert_movements(mouvements, origine=origine, banque=BANQUE)
     out.pop("cles", None)
     out["encaissements"] = encaisser_remises()
+    out["traites"] = encaisser_traites()
     out["virements"] = encaisser_virements()
     out.update(classer_registre(persist=True))
     return out
@@ -1568,7 +1678,8 @@ def passage(refresh: bool = None, courriels: bool = None) -> dict:
         return out
     # Sans releve (robot non active, ou suspendu en attendant un code SMS) : ce qui est deja au registre
     # s'encaisse et se classe quand meme.
-    out = {"robot": suspendu, "encaissements": encaisser_remises(), "virements": encaisser_virements()}
+    out = {"robot": suspendu, "encaissements": encaisser_remises(), "traites": encaisser_traites(),
+           "virements": encaisser_virements()}
     if suspendu:
         out.update(suspendu=True, motif=motif_d_apres(dernier_releve()))
     out.update(classer_registre(persist=True))
@@ -1832,6 +1943,99 @@ def encaisser_virements(insert: bool = True, use_ai: bool = True) -> dict:
                         out["erreurs"].append({"reference": lot["n_virement"], "encaissement": doc.name, "erreur": str(e)[:300]})
                 out["encaisses"].append({"reference": lot["n_virement"], "client": lot["client"], "encaissement": doc.name,
                                          "soumis": soumis, "total": lot["total"]})
+    except LockTimeoutError:
+        out["erreurs"].append({"erreur": "un autre passage BIAT est en cours : remis au suivant"})
+    finally:
+        if frappe.session.user != utilisateur:
+            frappe.set_user(utilisateur)
+    return out
+
+
+def encaisser_traites(insert: bool = True) -> dict:
+    """Traites (effets) creditees a la BIAT -> portees au compte BIAT, comme pour Zitouna.
+
+    C'est LE MEME CODE que le flux Zitouna (`matching.match_traites`), applique aux lignes BIAT du registre :
+      - le credit « Encaissement effet … <n° de traite> » designe la traite ; la piece est le paiement qui attend
+        sur « Traite Bancaire - A&S » sous ce numero ;
+      - un Encaissement Paiement est cree PAR TRAITE, banque de depot BIAT, puis soumis (interrupteur
+        `encaissement_auto_submit`) : le server script porte le paiement au compte BIAT et ajoute
+        « / RE:<reference bancaire> » a sa reference ;
+      - montant du paiement != credit de la banque : jusqu'a 1 DT l'ecart est tolere (note, non bloquant) ;
+        au-dela l'encaissement reste en BROUILLON avec un ecart bloquant a arbitrer, comme chez Zitouna.
+    Idempotent (`consumed` : reference bancaire deja dans un encaissement). Un credit sans traite en attente
+    n'ecrit rien : la ligne de l'identification le dit (`classer_traite`).
+    -> {encaisses: [{reference, traite, client, encaissement, soumis, total}], refus: {reference: raison}, erreurs: []}"""
+    from bank_retenue_sync.encaissement import builder, matching, pending
+    from bank_retenue_sync.encaissement import ecarts as _ecarts
+
+    out = {"encaisses": [], "refus": {}, "erreurs": []}
+    if not frappe.db.has_column("Encaissement Paiement", "custom_banque_depot"):
+        return out
+    lignes = frappe.db.get_all(
+        registry.DOCTYPE, filters={"banque": BANQUE, "sens": "Credit", "ignore_manuel": 0}, limit_page_length=0,
+        order_by="date asc, creation asc", fields=["date", "operation", "reference", "credit", "lien_manuel"])
+    credits = [{"date": l.date, "operation": l.operation, "reference": l.reference, "credit": flt(l.credit, 3)}
+               for l in lignes if not l.lien_manuel and l.reference and detecter(l.operation, "Credit")["regle"] == "enc_effet"]
+    if not credits:
+        return out
+    # ⚠️ Meme garde que pour les remises de cheques : sans la banque de depot dans le script comptable, la traite
+    # serait portee au compte Zitouna.
+    if not _script_sait_la_banque():
+        out["erreurs"].append({"erreur": "le script « Traitement des encaissement » ne lit pas encore la banque de "
+                                         "dépôt (customization_app à déployer) : aucune traite BIAT n’est encaissée"})
+        return out
+
+    rows, diag = matching.match_traites(credits, pending.get_pending_traites(pending.already_encaissed_refs()),
+                                        consumed=pending.consumed_bank_keys()["traite"])
+    faites = {r["bon_remise"] for r in rows}
+    ecarts_par_reference = {}
+    for e in diag:
+        if e.get("type") == "ecart" and e.get("reference") in faites:
+            ecarts_par_reference.setdefault(e["reference"], []).append(e)
+        elif e.get("type") == "ecart" and e.get("reference"):
+            out["refus"][e["reference"]] = f"aucune traite en attente ne porte le n° {e.get('suivi') or '?'}"
+    if not insert:
+        out["encaisses"] = [{"reference": r["bon_remise"], "traite": r["n_cheque"], "client": r["emmeteur"],
+                             "encaissement": "(essai)", "soumis": False, "total": r["valeur"]} for r in rows]
+        return out
+
+    from frappe.utils.file_lock import LockTimeoutError
+    from frappe.utils.synchronization import filelock
+
+    auto = _soumission_automatique()
+    utilisateur = frappe.session.user
+    try:
+        with filelock("brs_biat_encaissement", timeout=120):
+            frappe.set_user("Administrator")           # cf. `encaisser_remises` : droits de la comptabilite
+            deja = pending.consumed_bank_keys()["traite"]       # relu SOUS le verrou
+            for row in rows:
+                reference = row["bon_remise"]
+                if reference in deja:
+                    continue
+                doc = builder.build_encaissement(None, [row], insert=False)
+                doc.custom_banque_depot = BANQUE
+                doc.insert(ignore_permissions=True)
+                ecarts = ecarts_par_reference.get(reference) or []
+                _ecarts.persister(doc.name, ecarts)
+                frappe.db.commit()                     # le brouillon existe, quoi qu'il arrive a la soumission
+                soumis = False
+                if any(e.get("bloquant") for e in ecarts):
+                    # Montant different du credit : un humain tranche (perte, ajustement, avoir) puis soumet.
+                    e = ecarts[0]
+                    out["refus"][reference] = (f"le paiement {row['ref_paiement']} est de {flt(e.get('montant_piece'), 3):.3f}, la "
+                                               f"banque a crédité {flt(e.get('credit'), 3):.3f} : encaissement {doc.name} "
+                                               "en brouillon, écart à arbitrer")
+                elif auto:
+                    try:
+                        frappe.get_doc("Encaissement Paiement", doc.name).submit()
+                        frappe.db.commit()
+                        soumis = True
+                    except Exception as e:
+                        frappe.db.rollback()
+                        frappe.log_error(title=f"BIAT : soumission de l'encaissement {doc.name}", message=frappe.get_traceback())
+                        out["erreurs"].append({"reference": reference, "encaissement": doc.name, "erreur": str(e)[:300]})
+                out["encaisses"].append({"reference": reference, "traite": row["n_cheque"], "client": row["emmeteur"],
+                                         "encaissement": doc.name, "soumis": soumis, "total": row["valeur"]})
     except LockTimeoutError:
         out["erreurs"].append({"erreur": "un autre passage BIAT est en cours : remis au suivant"})
     finally:

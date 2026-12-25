@@ -82,6 +82,12 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   ⚠️ Déploiement : customization_app d'abord ou avec (sa facturation doit connaître le compte d'attente,
   `facturation_numbering.COMPTES_BANCAIRES` et le script « Facturation Auto ») — tant que le script en base
   ne nomme pas le compte, la règle reste éteinte (`monetique.facturation_prete`) ;
+- **Traites encaissées à la BIAT** — même logique que Zitouna (`bank/biat.encaisser_traites`, règle
+  `enc_effet`) : le crédit « Encaissement effet tunisie <n° de traite> » (vu le 24/12/2026) désigne le
+  paiement qui attend sur « Traite Bancaire - A&S » sous ce numéro ; un Encaissement Paiement par traite
+  est créé avec la banque de dépôt BIAT puis soumis, et le paiement va au compte BIAT avec
+  « / RE:<référence bancaire> ». Écart ≤ 1 DT toléré ; au-delà, brouillon avec écart bloquant à arbitrer.
+  Sans traite en attente sous ce numéro, rien n'est écrit : la ligne le dit (« À vérifier ») ;
 - **Virements reçus à la BIAT** — même logique que Zitouna, même code (`bank/biat.encaisser_virements`) :
   le client est identifié sur le libellé (noms appris des virements des deux banques, alias,
   ressemblance, IA), le montant est réparti sur ses dettes (exacte, sous-ensemble, FIFO partiel), un

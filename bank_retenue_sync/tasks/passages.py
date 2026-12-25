@@ -80,6 +80,8 @@ def _detail_de(cle, valeur, out=None) -> str:
         else:
             releve = "relevé automatique non activé"
         detail = "%s ; %d remise(s) et %d virement(s) encaissés" % (releve, valeur.get("remises") or 0, valeur.get("virements") or 0)
+        if valeur.get("traites"):
+            detail += " ; %d traite(s) encaissée(s)" % valeur["traites"]
         if valeur.get("cartes"):
             detail += " ; %d remise(s) carte reçue(s) de la banque" % valeur["cartes"]
         if valeur.get("cartes_ecritures"):
