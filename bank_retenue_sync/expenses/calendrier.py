@@ -142,7 +142,7 @@ def process_calendrier(jour=None, insert: bool = True, rows=None, rattrapage: bo
             je = journal.build_journal_entry(
                 journal._company_of(row["compte_charge"]), d, lines,
                 remark="%s\n(ecriture anticipee : confirmation bancaire attendue)%s" % (
-                    reference, "\nAvance sur salaire deduite : %.3f DT" % avances if avances else ""),
+                    reference, "\nAvance ou retenue de la fiche deduite : %.3f DT" % avances if avances else ""),
                 cheque_no=reference, cheque_date=d,
                 mode_of_payment=row.get("mode_paiement") or None)
             if not insert:
