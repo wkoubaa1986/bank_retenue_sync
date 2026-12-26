@@ -96,6 +96,7 @@
   "total_cartes_actif",
   "total_depot_auto",
   "total_virement_auto",
+  "total_virement_raven",
   "column_break_cartes_carburant",
   "total_seuil_defaut",
   "total_recharge_defaut"
@@ -693,6 +694,12 @@
    "description": "Le robot saisit le virement vers TotalEnergies dans MyBIAT et le soumet sans le valider : vous le validez dans l’application MyBIAT Corporate. Un virement par carte ; jamais un second tant que le premier attend ou n’a pas rechargé la carte. Décoché, le bouton « Préparer le virement » de la page reste disponible."
   },
   {
+   "fieldname": "total_virement_raven",
+   "fieldtype": "Small Text",
+   "label": "À prévenir sur Raven quand un virement attend la validation (un utilisateur par ligne)",
+   "description": "Celui qui valide dans MyBIAT Corporate. Message direct du bot « Banque Bot » dès que le robot a préparé un virement (ou n’a pas pu), et rappel s’il attend toujours. Vide : seulement la notification d’ERPNext."
+  },
+  {
    "fieldname": "column_break_cartes_carburant",
    "fieldtype": "Column Break"
   },
@@ -709,7 +716,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-22 15:00:00.000000",
+ "modified": "2026-12-26 14:40:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Bank Retenue Sync Settings",

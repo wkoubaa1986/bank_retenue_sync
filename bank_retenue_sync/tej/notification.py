@@ -153,33 +153,35 @@ def bilan_passage(out: dict | None, erreur: str | None = None, passage: str | No
     }
 
 
-def _bot():
+def _bot(nom: str = BOT, description: str = "Bilan des passages TEJ (retenue à la source) — bank_retenue_sync"):
     """Le bot Raven qui parle, cree a la premiere utilisation (Raven cree son Raven User en on_update)."""
     import frappe
 
-    if not frappe.db.exists("Raven Bot", BOT):
-        frappe.get_doc({"doctype": "Raven Bot", "bot_name": BOT,
-                        "description": "Bilan des passages TEJ (retenue à la source) — bank_retenue_sync"}
-                       ).insert(ignore_permissions=True)
-    return frappe.get_doc("Raven Bot", BOT)
+    if not frappe.db.exists("Raven Bot", nom):
+        frappe.get_doc({"doctype": "Raven Bot", "bot_name": nom, "description": description}).insert(ignore_permissions=True)
+    return frappe.get_doc("Raven Bot", nom)
+
+
+def lire_utilisateurs(brut) -> list:
+    """« un utilisateur par ligne » (ou separes par des virgules) -> liste. PURE."""
+    return [u.strip() for u in (brut or "").replace(",", "\n").splitlines() if u.strip()]
 
 
 def destinataires() -> list:
     import frappe
 
-    brut = frappe.db.get_single_value("Bank Retenue Sync Settings", "notif_tej_destinataires") or ""
-    return [u.strip() for u in brut.replace(",", "\n").splitlines() if u.strip()]
+    return lire_utilisateurs(frappe.db.get_single_value("Bank Retenue Sync Settings", "notif_tej_destinataires"))
 
 
-def envoyer(texte: str, utilisateurs: list | None = None) -> dict:
-    """Envoie le texte en message direct a chaque destinataire. -> {envoyes, erreurs}."""
+def envoyer(texte: str, utilisateurs: list | None = None, bot=None) -> dict:
+    """Envoie le texte en message direct a chaque destinataire (par `bot`, sinon celui de TEJ). -> {envoyes, erreurs}."""
     import frappe
 
     utilisateurs = utilisateurs if utilisateurs is not None else destinataires()
     res = {"envoyes": [], "erreurs": []}
     if not utilisateurs:
         return res
-    bot = _bot()
+    bot = bot or _bot()
     for user in utilisateurs:
         try:
             if not frappe.db.exists("Raven User", {"user": user}):

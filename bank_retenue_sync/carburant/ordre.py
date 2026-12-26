@@ -35,6 +35,7 @@ VIREMENTS_PAR_PASSAGE = 3
 ETATS_MORTS = ("REJECTED", "CANCELLED", "CANCELED", "CANCELLATION_PENDING", "CONFIRMATION_DECLINED", "EXPIRED",
                "DELETED", "DRAFT")
 ETATS_PAYES = ("PROCESSED", "ACCEPTED")
+BOT_RAVEN = "Banque Bot"
 MESSAGE_SANS_SERVICE = ("le service bancaire n’a pas encore le virement préparé par le robot (mise à jour du service "
                         "à installer sur le serveur)")
 
@@ -124,6 +125,25 @@ def issue_du_job(erreur: str) -> tuple[str, str]:
     return "erreur", ("Rien n’est parti : " + court)[:240]
 
 
+def texte_raven(lignes: list, url: str, rappel: bool = False) -> str:
+    """Le message Raven (markdown) : UN virement par carte à valider, ou à vérifier. `lignes` : [{carte, montant,
+    motif, statut, detail}] ; vide s'il n'y a rien à faire. Le montant d'abord : c'est ce que montre le téléphone."""
+    valider = [x for x in lignes if x["statut"] == "a_approuver"]
+    autres = [x for x in lignes if x["statut"] not in ("a_approuver", "execute")]
+    out = []
+    if valider:
+        un = len(valider) == 1
+        out.append("%s **%s**" % ("⏳" if rappel else "🏦", ("Virement de %s DT à valider" % T.dt(valider[0]["montant"])) if un
+                                  else "%d virements à valider (%s DT)" % (len(valider), " + ".join(T.dt(x["montant"]) for x in valider))))
+        out += ["Carte %s, motif « %s »" % (x["carte"], x["motif"]) if un
+                else "- %s DT : carte %s, motif « %s »" % (T.dt(x["montant"]), x["carte"], x["motif"]) for x in valider]
+        out.append("👉 Ouvrez l’application **MyBIAT Corporate** pour %s valider." % ("le" if un else "les"))
+    for x in autres:
+        out.append("⚠️ **Virement de %s DT %s** (carte %s) : %s" % (
+            T.dt(x["montant"]), "à vérifier" if x["statut"] in ("incertain", "a_verifier") else "non préparé", x["carte"], x["detail"] or ""))
+    return "\n\n".join(out + ["[Cartes carburant](%s)" % url]) if out else ""
+
+
 # ---------------------------------------------------------------------------
 # Site
 # ---------------------------------------------------------------------------
@@ -169,6 +189,26 @@ def suivre(ordres: list | None = None) -> dict:
     return {"statut": "lu", "ordres": len(ordres), "changees": changees}
 
 
+def prevenir_raven(lignes: list, rappel: bool = False) -> dict | None:
+    """Le même avis sur Raven (demande du 26/12/2026 : « lorsque le robot a créé des virements à valider »), en message
+    direct à celui qui valide (réglage `total_virement_raven`). Son téléphone sonne si Raven y est autorisé. Jamais
+    fatal : la notification d'ERPNext est posée à part, avant."""
+    from bank_retenue_sync.tej import notification as N
+
+    try:
+        qui = N.lire_utilisateurs(frappe.db.get_single_value(T.REGLAGES, "total_virement_raven"))
+        texte = texte_raven(lignes, frappe.utils.get_url("/app/cartes-carburant"), rappel)
+        if not qui or not texte:
+            return None
+        res = N.envoyer(texte, qui, N._bot(BOT_RAVEN, "Virements préparés par le robot, à valider — bank_retenue_sync"))
+        if res["erreurs"]:
+            frappe.log_error(title="Virement Total : message Raven", message="\n".join(res["erreurs"]))
+        return res
+    except Exception:
+        frappe.log_error(title="Virement Total : message Raven", message=frappe.get_traceback())
+        return None
+
+
 def _prevenir(carte: dict, montant: float, statut: str, detail: str):
     court = T.nom_court(carte)
     if statut == "a_approuver":
@@ -184,6 +224,8 @@ def _prevenir(carte: dict, montant: float, statut: str, detail: str):
         message = "Carte <b>%s</b> : %s" % (court, frappe.utils.escape_html(detail or ""))
     for user in T._destinataires():
         T._poser_notification(user, sujet, message)
+    frappe.db.commit()
+    prevenir_raven([{"carte": court, "montant": montant, "motif": T.motif_virement(carte), "statut": statut, "detail": detail}])
 
 
 def preparer(carte: dict, montant: float, maintenant: datetime | None = None, par: str | None = None,

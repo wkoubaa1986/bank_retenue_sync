@@ -471,6 +471,11 @@ def alerter(maintenant: datetime | None = None) -> dict:
         _poser_notification(user, sujet, message)
     for x in a_dire:
         frappe.db.set_value(DOCTYPE_CARTE, x["carte"]["name"], "alerte_le", maintenant, update_modified=False)
+    oublies = [x for x in a_dire if x["verdict"]["niveau"] in ("a_approuver", "a_verifier")]
+    if oublies:                                         # le rappel d'un virement oublié passe aussi sur Raven
+        from bank_retenue_sync.carburant import ordre
+        ordre.prevenir_raven([{"carte": nom_court(x["carte"]), "montant": x["verdict"].get("montant"), "motif": motif_virement(x["carte"]),
+                               "statut": x["verdict"]["niveau"], "detail": x["verdict"].get("texte")} for x in oublies], rappel=True)
     return {"statut": "alerte posée", "cartes": len(a_dire), "a_virer": a_virer, "destinataires": destinataires}
 
 

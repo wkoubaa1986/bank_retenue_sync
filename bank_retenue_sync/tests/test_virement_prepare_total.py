@@ -154,5 +154,34 @@ class TestOrdresDeMyBIAT(unittest.TestCase):
         self.assertTrue(detail.startswith("Rien n’est parti : plafond du jour"))
 
 
+class TestMessageRaven(unittest.TestCase):
+    """« Lorsque le robot a créé des virements à valider, je peux avoir des notifications sur Raven » (26/12/2026)."""
+
+    @staticmethod
+    def ligne(montant=300.0, statut="a_approuver", carte="000300", detail=""):
+        return {"carte": carte, "montant": montant, "motif": "Recharge carte %s" % carte, "statut": statut, "detail": detail}
+
+    def test_un_virement_a_valider_le_montant_d_abord(self):
+        t = O.texte_raven([self.ligne()], "https://site/app/cartes-carburant")
+        self.assertTrue(t.startswith("🏦 **Virement de %s DT à valider**" % T.dt(300.0)))
+        self.assertIn("MyBIAT Corporate", t)
+        self.assertIn("(https://site/app/cartes-carburant)", t)
+        self.assertTrue(O.texte_raven([self.ligne()], "u", rappel=True).startswith("⏳"))
+
+    def test_plusieurs_virements_un_par_carte(self):
+        t = O.texte_raven([self.ligne(), self.ligne(200.0, carte="000201")], "u")
+        self.assertIn("2 virements à valider", t)
+        self.assertEqual(t.count("\n- "), 2)
+
+    def test_incident_et_doute_sont_dits(self):
+        self.assertIn("non préparé", O.texte_raven([self.ligne(statut="erreur", detail="Rien n’est parti")], "u"))
+        self.assertIn("à vérifier", O.texte_raven([self.ligne(statut="incertain")], "u"))
+        self.assertIn("à vérifier", O.texte_raven([self.ligne(statut="a_verifier")], "u"))
+
+    def test_rien_a_faire_pas_de_message(self):
+        self.assertEqual(O.texte_raven([self.ligne(statut="execute")], "u"), "")
+        self.assertEqual(O.texte_raven([], "u"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
