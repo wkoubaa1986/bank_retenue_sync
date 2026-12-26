@@ -657,6 +657,30 @@ class TestCalendrier(unittest.TestCase):
         self.assertEqual([r[0]["cle"] for r in calendrier.echeances_du_jour(date(2026, 6, 15), rows)], ["l"])
         self.assertEqual(calendrier.echeances_du_jour(date(2026, 7, 15), rows), [])
 
+    def _prevu(self, avances):
+        """Le virement de salaire prevu a blanc, avec ces avances mises sur la fiche de paie."""
+        from unittest import mock
+        from bank_retenue_sync.expenses import calendrier
+        regle = dict(self.SALAIRE, type="Salaire", compte_charge="Salaire - A&S", compte_banque="B")
+        with mock.patch.object(calendrier, "avances_retenues", return_value=avances), \
+                mock.patch.object(calendrier.engine, "build_reference", return_value="Essai avance 06-2026"), \
+                mock.patch.object(calendrier.engine, "build_lines", side_effect=lambda r, m: m) as lignes, \
+                mock.patch.object(calendrier.journal, "_company_of", return_value="A&S"), \
+                mock.patch.object(calendrier.journal, "build_journal_entry"):
+            res = calendrier.process_calendrier(jour=date(2026, 6, 28), insert=False, rows=[regle])
+            return res[0], [a.args[1] for a in lignes.call_args_list]
+
+    def test_le_virement_du_salaire_perd_l_avance_mise_sur_la_fiche(self):
+        self.assertEqual([(r["montant"], m) for r, m in (self._prevu(0.0), self._prevu(80.0))], [(1700.0, [1700.0]), (1620.0, [1620.0])])
+
+    def test_avance_au_moins_egale_au_salaire_aucun_virement(self):
+        res, lignes = self._prevu(1700.0)
+        self.assertEqual((res["status"], lignes), ("error", []))
+
+    def test_une_regle_qui_n_est_pas_un_salaire_ne_perd_rien(self):
+        from bank_retenue_sync.expenses import calendrier
+        self.assertEqual(calendrier.avances_retenues(dict(self.LOYER, type="Loyer"), date(2026, 6, 15)), 0.0)
+
 
 class TestContratsFinancement(unittest.TestCase):
     """Le contrat s'identifie par le TOTAL du jour : les deux prets partagent le meme libelle."""

@@ -75,6 +75,21 @@ def echeances_du_jour(jour, rows=None) -> list:
     return out
 
 
+def avances_retenues(row: dict, jour) -> float:
+    """Avances sur salaire que la direction a mises sur la fiche de paie de ce mois (customization_app).
+
+    Le salaire est une regle a montant fixe : l'argent deja donne en especes et retire de la fiche doit
+    aussi sortir du virement, sinon il est paye deux fois. Sans l'application, rien a retirer.
+    """
+    if (row.get("type") or "") != "Salaire":
+        return 0.0
+    try:
+        from customization_app.avance_salaire import retenue_du_virement
+    except ImportError:
+        return 0.0
+    return flt(retenue_du_virement(dict(row), jour), 3)
+
+
 def process_calendrier(jour=None, insert: bool = True, rows=None, rattrapage: bool = False) -> list:
     """Cree les ecritures anticipees du jour, chacune avec son ordre de paiement.
 
@@ -111,6 +126,12 @@ def process_calendrier(jour=None, insert: bool = True, rows=None, rattrapage: bo
                             "error": "declencheur calendaire sans montant attendu : "
                                      "impossible d'anticiper l'ecriture"})
                 continue
+            avances = avances_retenues(row, d)
+            montant = flt(montant - avances, 3)
+            if montant <= 0:
+                out.append({"flux": row["cle"], "ref": reference, "status": "error",
+                            "error": "avances sur salaire (%.3f) >= salaire : aucun virement a prevoir" % avances})
+                continue
             # L'ecriture anticipee credite le compte d'ATTENTE, pas la banque : tant que le
             # virement n'est pas au releve, rien ne prouve qu'il est parti. C'est le
             # rapprochement (ordres.confirmer_par_banque) qui la recree sur la banque.
@@ -120,7 +141,8 @@ def process_calendrier(jour=None, insert: bool = True, rows=None, rattrapage: bo
             lines = engine.build_lines(anticipee, montant)
             je = journal.build_journal_entry(
                 journal._company_of(row["compte_charge"]), d, lines,
-                remark="%s\n(ecriture anticipee : confirmation bancaire attendue)" % reference,
+                remark="%s\n(ecriture anticipee : confirmation bancaire attendue)%s" % (
+                    reference, "\nAvance sur salaire deduite : %.3f DT" % avances if avances else ""),
                 cheque_no=reference, cheque_date=d,
                 mode_of_payment=row.get("mode_paiement") or None)
             if not insert:
