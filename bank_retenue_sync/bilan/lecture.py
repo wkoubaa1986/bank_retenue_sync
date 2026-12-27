@@ -1,0 +1,444 @@
+"""Bilan annuel — lecture de la base (aucune écriture comptable ici ; les règles sont dans `regles`).
+
+Les règlements d'une facture sont lus dans le grand livre des paiements (Payment Ledger Entry) : c'est lui qui dit
+ce qui est affecté à quelle facture, que le règlement soit un paiement, une écriture ou un avoir. La somme de ses
+lignes pour une facture est exactement le « reste dû » d'ERPNext.
+"""
+from __future__ import annotations
+
+import json
+
+import frappe
+from frappe.utils import cint, flt, getdate
+
+from bank_retenue_sync.bilan import regles as R
+
+DOCTYPE = "BRS Bilan Annuel"
+PAYS_LOCAUX = ("", "tunisia", "tunisie")
+GROUPE_IMPORT = "Importation"
+
+
+def bornes(annee) -> tuple:
+    annee = cint(annee)
+    if annee < 2000 or annee > 2100:
+        frappe.throw("Année invalide.")
+    return f"{annee}-01-01", f"{annee}-12-31"
+
+
+def _par_paquets(noms, taille=800):
+    noms = [n for n in dict.fromkeys(noms) if n]
+    for i in range(0, len(noms), taille):
+        yield noms[i:i + taille]
+
+
+# ───────────────────────────── Réglages de l'année ─────────────────────────────
+
+def reglages(annee) -> dict:
+    """Ce que le propriétaire a saisi pour l'année : stock initial et montants retenus des imports."""
+    annee = str(cint(annee))
+    if not frappe.db.exists(DOCTYPE, annee):
+        return {"stock_initial": [], "imports": {}}
+    d = frappe.db.get_value(DOCTYPE, annee, ["stock_initial", "imports"], as_dict=True)
+    return {"stock_initial": json.loads(d.stock_initial or "[]"), "imports": json.loads(d.imports or "{}")}
+
+
+def enregistrer(annee, stock_initial=None, imports=None):
+    annee = str(cint(annee))
+    bornes(annee)
+    doc = frappe.get_doc(DOCTYPE, annee) if frappe.db.exists(DOCTYPE, annee) else frappe.new_doc(DOCTYPE)
+    doc.annee = annee
+    if stock_initial is not None:
+        doc.stock_initial = json.dumps(stock_initial, ensure_ascii=False)
+    if imports is not None:
+        doc.imports = json.dumps(imports, ensure_ascii=False)
+    doc.flags.ignore_permissions = True
+    doc.save()
+    return doc.name
+
+
+# ───────────────────────────── Ventes et achats ─────────────────────────────
+
+def _suspens() -> set:
+    """Les paiements encore sur un compte d'attente ou d'impayés (voir `regles.en_suspens`)."""
+    noms = set()
+    cibles = R.COMPTES_ATTENTE + R.COMPTES_IMPAYE
+    for c in frappe.get_all("Account", filters={"is_group": 0}, pluck="name"):
+        if R.nom_compte(c) not in cibles:
+            continue
+        solde = flt(frappe.db.sql("select sum(debit - credit) from `tabGL Entry` where is_cancelled = 0 and account = %s", c)[0][0])
+        if solde <= R.CENTIME:
+            continue
+        pieces = frappe.db.sql("""select name, posting_date as date, paid_amount as montant from `tabPayment Entry`
+            where docstatus = 1 and payment_type = 'Receive' and paid_to = %s""", c, as_dict=True)
+        noms |= R.en_suspens(pieces, solde)
+    return noms
+
+
+def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
+    """Les factures de l'année avec leurs règlements classés.
+
+    Rend [{"name", "date", "tiers", "nom", "ttc", "reste", "reglements": [{"date", "piece", "type", "libelle",
+    "montant", "colonne", "etat", "perte"}]}].
+    """
+    debut, fin = bornes(annee)
+    dt = "Sales Invoice" if vente else "Purchase Invoice"
+    champ = "customer" if vente else "supplier"
+    cond, args = "", [debut, fin]
+    if tiers:
+        cond, args = f" and {champ} = %s", [debut, fin, tiers]
+    fs = frappe.db.sql(f"""select name, posting_date, {champ} as tiers, {champ}_name as nom from `tab{dt}`
+        where docstatus = 1 and posting_date between %s and %s{cond} order by posting_date, name""", args, as_dict=True)
+    if not fs:
+        return []
+    par_nom = {f.name: f for f in fs}
+
+    lignes = []
+    for paquet in _par_paquets(par_nom):
+        lignes += frappe.db.sql("""select against_voucher_no as facture, voucher_type, voucher_no, min(posting_date) as date,
+            sum(amount) as montant from `tabPayment Ledger Entry`
+            where delinked = 0 and against_voucher_type = %s and against_voucher_no in %s
+            group by against_voucher_no, voucher_type, voucher_no""", (dt, tuple(paquet)), as_dict=True)
+
+    pe = {}
+    compte = "paid_to" if vente else "paid_from"
+    for paquet in _par_paquets(l.voucher_no for l in lignes if l.voucher_type == "Payment Entry"):
+        for p in frappe.db.sql(f"""select name, mode_of_payment, {compte} as compte, reference_no from `tabPayment Entry`
+                where name in %s""", (tuple(paquet),), as_dict=True):
+            pe[p.name] = p
+    je = {}
+    partie = "Customer" if vente else "Supplier"
+    for paquet in _par_paquets(l.voucher_no for l in lignes if l.voucher_type == "Journal Entry"):
+        for a in frappe.db.sql("""select je.name, je.cheque_no, je.user_remark, a.account, a.party_type
+                from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
+                where je.name in %s order by a.idx""", (tuple(paquet),), as_dict=True):
+            x = je.setdefault(a.name, {"libelle": (a.cheque_no or a.user_remark or "").strip().splitlines()[0][:80]
+                                       if (a.cheque_no or a.user_remark or "").strip() else "", "comptes": []})
+            if a.party_type != partie and a.account not in x["comptes"]:
+                x["comptes"].append(a.account)
+
+    retenues = {}
+    if not vente:
+        for paquet in _par_paquets(par_nom):
+            for t in frappe.db.sql("""select parent, sum(base_tax_amount) as montant from `tabPurchase Taxes and Charges`
+                    where parenttype = 'Purchase Invoice' and add_deduct_tax = 'Deduct' and account_head like %s
+                    and parent in %s group by parent""", ("%etenue%", tuple(paquet)), as_dict=True):
+                retenues[t.parent] = flt(t.montant)
+
+    suspens = _suspens() if vente else set()
+    for f in fs:
+        f.update({"date": str(f.pop("posting_date")), "ttc": None, "reste": 0.0, "reglements": []})
+    for l in lignes:
+        f = par_nom[l.facture]
+        f["reste"] += flt(l.montant)
+        if l.voucher_no == l.facture and l.voucher_type == dt:
+            f["ttc"] = flt(f["ttc"]) + flt(l.montant)
+            continue
+        r = {"type": l.voucher_type, "name": l.voucher_no}
+        libelle = ""
+        if l.voucher_type == "Payment Entry":
+            p = pe.get(l.voucher_no) or {}
+            r.update({"mode": p.get("mode_of_payment"), "compte": p.get("compte")})
+            libelle = " ".join(x for x in (p.get("mode_of_payment"), p.get("reference_no")) if x)[:80]
+        elif l.voucher_type == "Journal Entry":
+            x = je.get(l.voucher_no) or {}
+            r["comptes"] = x.get("comptes") or []
+            libelle = x.get("libelle") or "Écriture"
+        else:
+            libelle = "Avoir"
+        c = R.classer_reglement(r, suspens, achat=not vente)
+        f["reglements"].append({"date": str(l.date), "piece": l.voucher_no, "type": l.voucher_type, "libelle": libelle,
+                                "montant": round(-flt(l.montant), 3), **c})
+    resultat = []
+    for f in fs:
+        if f["ttc"] is None:
+            continue  # un avoir rattaché à une autre facture : il y figure comme règlement
+        if f.name in retenues and retenues[f.name]:
+            # La retenue est déduite du net à payer de la facture d'achat : on la remet dans le TTC et dans sa colonne.
+            f["ttc"] += retenues[f.name]
+            f["reglements"].append({"date": f["date"], "piece": f.name, "type": "Retenue", "montant": round(retenues[f.name], 3),
+                                    "libelle": "Retenue à la source (sur la facture)", "colonne": "retenue",
+                                    "etat": "encaisse", "perte": False})
+        f["ttc"], f["reste"] = round(f["ttc"], 3), round(f["reste"], 3)
+        f["reglements"].sort(key=lambda r: (r["date"], r["piece"]))
+        resultat.append(dict(f))
+    return resultat
+
+
+def par_tiers(annee, vente: bool = True) -> dict:
+    colonnes = R.COLONNES_VENTE if vente else R.COLONNES_ACHAT
+    fs = factures(annee, vente)
+    groupes, noms = {}, {}
+    for f in fs:
+        groupes.setdefault(f["tiers"], []).append(f)
+        noms[f["tiers"]] = f["nom"] or f["tiers"]
+    lignes = []
+    for t, liste in groupes.items():
+        c = R.cumuler(liste, colonnes)
+        c.update({"tiers": t, "nom": noms[t], "pas_paye": R.pas_encore_paye(c)})
+        lignes.append(c)
+    lignes.sort(key=lambda x: -x["ttc"])
+    totaux = R.cumuler(fs, colonnes)
+    totaux["pas_paye"] = R.pas_encore_paye(totaux)
+    totaux["tiers"] = len(lignes)
+    return {"colonnes": list(colonnes), "totaux": totaux, "lignes": lignes}
+
+
+# ───────────────────────────── Dépenses ─────────────────────────────
+
+def _ecritures_de_charge(annee) -> list:
+    """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources"}]."""
+    debut, fin = bornes(annee)
+    rows = frappe.db.sql("""select je.name, je.posting_date, je.cheque_no, je.user_remark, a.account, a.debit, a.credit,
+            acc.account_type, acc.root_type
+        from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
+        join `tabAccount` acc on acc.name = a.account
+        where je.docstatus = 1 and je.posting_date between %s and %s order by je.posting_date, je.name, a.idx""",
+        (debut, fin), as_dict=True)
+    par_je = {}
+    for r in rows:
+        e = par_je.setdefault(r.name, {"name": r.name, "date": str(r.posting_date), "charges": {}, "sources": {},
+                                       "libelle": ((r.cheque_no or r.user_remark or "").strip().splitlines() or [""])[0][:90]})
+        if r.root_type == "Expense":
+            e["charges"][r.account] = e["charges"].get(r.account, 0.0) + flt(r.debit) - flt(r.credit)
+        else:
+            s = R.source_du_compte(r.account, r.account_type, r.root_type)
+            e["sources"][s] = e["sources"].get(s, 0.0) + flt(r.credit) - flt(r.debit)
+    return [e for e in par_je.values() if any(abs(m) > R.CENTIME for m in e["charges"].values())]
+
+
+def depenses(annee, compte: str | None = None) -> dict:
+    """Les dépenses passées par écriture, par compte de charge, réparties selon ce qui les a payées."""
+    comptes, detail = {}, []
+    for e in _ecritures_de_charge(annee):
+        for c, parts in R.repartir_depense(e["charges"], e["sources"]).items():
+            montant = e["charges"][c]
+            if abs(montant) <= R.CENTIME:
+                continue
+            if montant < 0:
+                parts = {"autre": round(montant, 3)}
+            x = comptes.setdefault(c, {"compte": c, "ecritures": 0, "total": 0.0, **{s: 0.0 for s in R.SOURCES_DEPENSE}})
+            x["ecritures"] += 1
+            x["total"] += montant
+            for s, m in parts.items():
+                x[s] += m
+            if compte and c == compte:
+                detail.append({"date": e["date"], "piece": e["name"], "libelle": e["libelle"], "montant": round(montant, 3),
+                               "sources": [s for s, m in parts.items() if abs(m) > R.CENTIME]})
+    lignes = sorted(comptes.values(), key=lambda x: -x["total"])
+    totaux = {"ecritures": 0, "total": 0.0, **{s: 0.0 for s in R.SOURCES_DEPENSE}}
+    for x in lignes:
+        for k in totaux:
+            totaux[k] += x[k]
+        for k in ("total",) + R.SOURCES_DEPENSE:
+            x[k] = round(x[k], 3)
+    totaux = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in totaux.items()}
+    return {"sources": list(R.SOURCES_DEPENSE), "lignes": lignes, "totaux": totaux, "detail": detail}
+
+
+# ───────────────────────────── Stock d'après les factures ─────────────────────────────
+
+def _est_import(pays, groupe) -> bool:
+    return (R.sans_accent(pays) not in PAYS_LOCAUX) or (groupe == GROUPE_IMPORT)
+
+
+def imports(annee, regl: dict | None = None) -> list:
+    """Les factures d'import de l'année, avec ce qui les a réglées, ligne par ligne, et le montant retenu."""
+    debut, fin = bornes(annee)
+    regl = regl if regl is not None else reglages(annee)["imports"]
+    fs = frappe.db.sql("""select p.name, p.posting_date, p.supplier, p.supplier_name, p.base_net_total, p.base_grand_total,
+            p.base_total_taxes_and_charges, s.country, s.supplier_group,
+            (select count(*) from `tabPurchase Invoice Item` i where i.parent = p.name) as lignes
+        from `tabPurchase Invoice` p join `tabSupplier` s on s.name = p.supplier
+        where p.docstatus = 1 and p.is_return = 0 and p.posting_date between %s and %s order by p.posting_date, p.name""",
+        (debut, fin), as_dict=True)
+    resultat = []
+    for f in fs:
+        choix = regl.get(f.name) or {}
+        if not (_est_import(f.country, f.supplier_group) or choix.get("manuel")) or choix.get("exclu"):
+            continue
+        lignes = []
+        regs = frappe.db.sql("""select voucher_type, voucher_no, sum(amount) as montant from `tabPayment Ledger Entry`
+            where delinked = 0 and against_voucher_type = 'Purchase Invoice' and against_voucher_no = %s and voucher_no != %s
+            group by voucher_type, voucher_no""", (f.name, f.name), as_dict=True)
+        for r in regs:
+            if r.voucher_type == "Journal Entry":
+                for a in frappe.db.sql("""select a.name, a.account, a.debit, a.credit, a.party, a.reference_name, a.user_remark,
+                        je.user_remark as note, je.posting_date from `tabJournal Entry Account` a
+                        join `tabJournal Entry` je on je.name = a.parent where a.parent = %s order by a.idx""",
+                        r.voucher_no, as_dict=True):
+                    if a.reference_name == f.name:
+                        continue  # la ligne qui solde la facture elle-même
+                    montant = flt(a.credit) - flt(a.debit)
+                    if abs(montant) <= R.CENTIME:
+                        continue
+                    lignes.append({"id": a.name, "piece": r.voucher_no, "date": str(a.posting_date), "compte": a.account,
+                                   "libelle": ((a.user_remark or "").strip().splitlines() or [""])[0][:90] or R.nom_compte(a.account),
+                                   "montant": round(montant, 3), "tva": R.nom_compte(a.account).startswith("tva")})
+            else:
+                p = frappe.db.get_value("Payment Entry", r.voucher_no, ["mode_of_payment", "paid_from", "reference_no", "posting_date"], as_dict=True) or {}
+                if abs(flt(r.montant)) <= R.CENTIME:
+                    continue
+                lignes.append({"id": r.voucher_no, "piece": r.voucher_no, "date": str(p.get("posting_date") or ""),
+                               "compte": p.get("paid_from"), "montant": round(-flt(r.montant), 3), "tva": False,
+                               "libelle": " ".join(x for x in (p.get("mode_of_payment"), p.get("reference_no")) if x)[:90]})
+        cochees = set(choix.get("lignes") or [])
+        for l in lignes:
+            l["retenue"] = l["id"] in cochees
+        retenu = choix.get("retenu")
+        retenu = flt(retenu) if retenu not in (None, "") else None
+        ht = flt(f.base_net_total)
+        resultat.append({"facture": f.name, "date": str(f.posting_date), "fournisseur": f.supplier_name or f.supplier,
+                         "ht": round(ht, 3), "tva": round(flt(f.base_total_taxes_and_charges), 3),
+                         "ttc": round(flt(f.base_grand_total), 3), "articles": cint(f.lignes), "lignes": lignes,
+                         "retenu": retenu, "coefficient": round(R.coefficient_import(ht, retenu), 6),
+                         "valeur": round(ht * R.coefficient_import(ht, retenu), 3), "manuel": bool(choix.get("manuel"))})
+    return resultat
+
+
+def entrees(annee, coefficients: dict | None = None) -> dict:
+    """Les lignes d'articles de stock des factures d'achat de l'année (montant HT, ajusté pour un import)."""
+    debut, fin = bornes(annee)
+    coefficients = coefficients or {}
+    rows = frappe.db.sql("""select i.parent, p.posting_date, p.supplier_name, i.item_code, i.qty, i.stock_qty, i.base_net_amount,
+            it.is_stock_item
+        from `tabPurchase Invoice Item` i join `tabPurchase Invoice` p on p.name = i.parent
+        left join `tabItem` it on it.name = i.item_code
+        where p.docstatus = 1 and p.posting_date between %s and %s order by p.posting_date, p.name, i.idx""",
+        (debut, fin), as_dict=True)
+    lignes, hors_stock = [], 0
+    for r in rows:
+        if not cint(r.is_stock_item):
+            hors_stock += 1
+            continue
+        k = coefficients.get(r.parent, 1.0)
+        lignes.append({"item_code": r.item_code, "qty": flt(r.stock_qty) or flt(r.qty), "montant": flt(r.base_net_amount) * k,
+                       "piece": r.parent, "date": str(r.posting_date), "tiers": r.supplier_name, "coefficient": k})
+    return {"lignes": lignes, "hors_stock": hors_stock}
+
+
+SOURCES_COMPOSITION = ("facture", "livraison", "commande", "commande_entete", "composition_actuelle")
+
+
+def sorties(annee) -> dict:
+    """Les lignes d'articles des factures de vente de l'année ; un ensemble sort par ses composants.
+
+    La composition d'un ensemble est prise, dans l'ordre : sur la facture, sur le bon de livraison de la ligne, sur la
+    ligne de commande, sur la commande citée par la facture, sinon dans la composition actuelle de l'ensemble.
+    """
+    debut, fin = bornes(annee)
+    rows = frappe.db.sql("""select i.name, i.parent, s.posting_date, s.customer_name, i.item_code, i.qty, i.stock_qty, i.dn_detail,
+            i.so_detail, i.sales_order, it.is_stock_item
+        from `tabSales Invoice Item` i join `tabSales Invoice` s on s.name = i.parent
+        left join `tabItem` it on it.name = i.item_code
+        where s.docstatus = 1 and s.posting_date between %s and %s order by s.posting_date, s.name, i.idx""",
+        (debut, fin), as_dict=True)
+    ensembles = {b.new_item_code: b.name for b in frappe.get_all("Product Bundle", fields=["name", "new_item_code"])}
+    lignes_ens = [r for r in rows if r.item_code in ensembles]
+
+    def emballes(type_parent, champ, valeurs):
+        d = {}
+        for paquet in _par_paquets(valeurs):
+            for p in frappe.db.sql(f"""select {champ} as cle, parent_item, item_code, sum(qty) as qty from `tabPacked Item`
+                    where parenttype = %s and {champ} in %s group by {champ}, parent_item, item_code""",
+                    (type_parent, tuple(paquet)), as_dict=True):
+                d.setdefault(p.cle, []).append(p)
+        return d
+
+    def quantites(table, noms):
+        d = {}
+        for paquet in _par_paquets(noms):
+            d.update(dict(frappe.db.sql(f"select name, qty from `tab{table}` where name in %s", (tuple(paquet),))))
+        return d
+
+    sur_facture = emballes("Sales Invoice", "parent_detail_docname", [r.name for r in lignes_ens])
+    sur_bl = emballes("Delivery Note", "parent_detail_docname", [r.dn_detail for r in lignes_ens])
+    qty_bl = quantites("Delivery Note Item", sur_bl)
+    sur_cmd = emballes("Sales Order", "parent_detail_docname", [r.so_detail for r in lignes_ens])
+    qty_cmd = quantites("Sales Order Item", sur_cmd)
+    entete = emballes("Sales Order", "parent", [r.sales_order for r in lignes_ens])
+    qty_entete = {}
+    for paquet in _par_paquets(r.sales_order for r in lignes_ens):
+        for q in frappe.db.sql("""select parent, item_code, sum(qty) as qty from `tabSales Order Item` where parent in %s
+                group by parent, item_code""", (tuple(paquet),), as_dict=True):
+            qty_entete[(q.parent, q.item_code)] = flt(q.qty)
+    actuelle = {}
+    for c in frappe.db.sql("select parent, item_code, qty from `tabProduct Bundle Item` order by parent, idx", as_dict=True):
+        actuelle.setdefault(c.parent, []).append({"item_code": c.item_code, "qty": flt(c.qty)})
+    de_stock = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
+
+    lignes = []
+    info = {"lignes_stock": 0, "lignes_ensemble": 0, "hors_stock": 0, "composants_hors_stock": 0,
+            "par_source": {s: 0 for s in SOURCES_COMPOSITION}, "sans_composition": []}
+    for r in rows:
+        base = {"piece": r.parent, "date": str(r.posting_date), "tiers": r.customer_name}
+        if r.item_code not in ensembles:
+            if not cint(r.is_stock_item):
+                info["hors_stock"] += 1
+                continue
+            info["lignes_stock"] += 1
+            lignes.append({"item_code": r.item_code, "qty": flt(r.stock_qty) or flt(r.qty), "ensemble": None, **base})
+            continue
+        info["lignes_ensemble"] += 1
+        qty = flt(r.qty)
+        source, compo, pour = None, [], 1.0
+        if sur_facture.get(r.name):
+            source, compo, pour = "facture", sur_facture[r.name], qty
+        elif r.dn_detail and sur_bl.get(r.dn_detail) and flt(qty_bl.get(r.dn_detail)):
+            source, compo, pour = "livraison", sur_bl[r.dn_detail], flt(qty_bl[r.dn_detail])
+        elif r.so_detail and sur_cmd.get(r.so_detail) and flt(qty_cmd.get(r.so_detail)):
+            source, compo, pour = "commande", sur_cmd[r.so_detail], flt(qty_cmd[r.so_detail])
+        else:
+            de_la_cmd = [p for p in entete.get(r.sales_order, []) if p.parent_item == r.item_code] if r.sales_order else []
+            if de_la_cmd and qty_entete.get((r.sales_order, r.item_code)):
+                source, compo, pour = "commande_entete", de_la_cmd, qty_entete[(r.sales_order, r.item_code)]
+            elif actuelle.get(ensembles[r.item_code]):
+                source, compo, pour = "composition_actuelle", actuelle[ensembles[r.item_code]], 1.0
+        if not source:
+            info["sans_composition"].append({"piece": r.parent, "item_code": r.item_code, "qty": qty})
+            continue
+        info["par_source"][source] += 1
+        for c in R.composants(qty, compo, pour):
+            if c["item_code"] not in de_stock:
+                info["composants_hors_stock"] += 1
+                continue
+            lignes.append({"item_code": c["item_code"], "qty": c["qty"], "ensemble": r.item_code, "source": source, **base})
+    return {"lignes": lignes, "info": info}
+
+
+def stock(annee, article: str | None = None) -> dict:
+    regl = reglages(annee)
+    imp = imports(annee, regl["imports"])
+    e = entrees(annee, {i["facture"]: i["coefficient"] for i in imp})
+    s = sorties(annee)
+    v = R.valoriser(regl["stock_initial"], e["lignes"], s["lignes"])
+    codes = [l["item_code"] for l in v["lignes"]]
+    noms = {}
+    for paquet in _par_paquets(codes):
+        for it in frappe.db.sql("select name, item_name, stock_uom from `tabItem` where name in %s", (tuple(paquet),), as_dict=True):
+            noms[it.name] = it
+    for l in v["lignes"]:
+        it = noms.get(l["item_code"]) or {}
+        l["nom"], l["unite"] = it.get("item_name") or "", it.get("stock_uom") or ""
+    initial = regl["stock_initial"]
+    resultat = {
+        "totaux": v["totaux"], "lignes": v["lignes"], "imports": imp,
+        "initial": {"articles": len(initial), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3)},
+        "entrees": {"lignes": len(e["lignes"]), "hors_stock": e["hors_stock"]},
+        "sorties": s["info"],
+    }
+    if article:
+        resultat["detail"] = {
+            "entrees": [{**l, "qty": round(l["qty"], 3), "montant": round(l["montant"], 3)} for l in e["lignes"] if l["item_code"] == article],
+            "sorties": [{**l, "qty": round(l["qty"], 3)} for l in s["lignes"] if l["item_code"] == article],
+        }
+        resultat.pop("lignes")
+    return resultat
+
+
+def articles_connus() -> dict:
+    return {n.lower(): n for n in frappe.get_all("Item", pluck="name")}
+
+
+def annees() -> list:
+    ans = sorted({getdate(d).year for d in frappe.get_all("Fiscal Year", pluck="year_start_date")}, reverse=True)
+    return ans or [getdate().year]

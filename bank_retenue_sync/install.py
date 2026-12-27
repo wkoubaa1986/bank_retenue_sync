@@ -90,6 +90,9 @@ LABEL_DEPENSES_EUROS = "Dépenses en euros"
 ENTETE_DEPENSES = "Dépenses"
 PAGE_CARTES_CARBURANT = "cartes-carburant"
 LABEL_CARTES_CARBURANT = "Cartes carburant"
+PAGE_BILAN_ANNUEL = "bilan-annuel"
+LABEL_BILAN_ANNUEL = "Bilan annuel"
+ENTETE_ANNUEL = "Clôture annuelle"
 
 
 def _ajouter_raccourci_a_venir():
@@ -162,6 +165,12 @@ def _ajouter_raccourci_cartes_carburant():
     """Raccourci « Cartes carburant » (api.cartes_carburant) : soldes des cartes Total, alerte sous le seuil,
     virement de recharge a faire (22/12/2026)."""
     return _poser_raccourci(PAGE_CARTES_CARBURANT, LABEL_CARTES_CARBURANT, ENTETE_DEPENSES, "Red")
+
+
+def _ajouter_raccourci_bilan_annuel():
+    """Raccourci « Bilan annuel » (api.bilan_annuel) : pour une annee, factures et reglements par client et par
+    fournisseur, depenses, stock d apres les factures (27/12/2026). La page est reservee a la direction."""
+    return _poser_raccourci(PAGE_BILAN_ANNUEL, LABEL_BILAN_ANNUEL, ENTETE_ANNUEL, "Blue")
 
 
 def _poser_raccourci(page: str, label: str, entete: str, couleur: str):
@@ -239,6 +248,7 @@ def after_migrate():
     _ajouter_raccourci_rapprochement()
     _ajouter_raccourci_depenses_euros()
     _ajouter_raccourci_cartes_carburant()
+    _ajouter_raccourci_bilan_annuel()
 
 
 def _champ_sans_retenue():

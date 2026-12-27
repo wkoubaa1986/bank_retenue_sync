@@ -1,0 +1,55 @@
+{
+ "actions": [],
+ "autoname": "field:annee",
+ "creation": "2026-12-27 23:45:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "annee",
+  "stock_initial",
+  "imports"
+ ],
+ "fields": [
+  {
+   "fieldname": "annee",
+   "fieldtype": "Data",
+   "label": "Année",
+   "reqd": 1,
+   "unique": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "stock_initial",
+   "fieldtype": "Long Text",
+   "label": "Stock initial (liste)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "imports",
+   "fieldtype": "Long Text",
+   "label": "Factures d’import : montants retenus",
+   "read_only": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-27 23:45:00.000000",
+ "modified_by": "Administrator",
+ "module": "Bank Retenue Sync",
+ "name": "BRS Bilan Annuel",
+ "naming_rule": "By fieldname",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "role": "System Manager",
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "track_changes": 1
+}

@@ -1,0 +1,74 @@
+<style>
+  .ba-wrap { padding: 12px 16px 60px; max-width: 1280px; }
+  .ba-barre { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .ba-barre select { width: auto; min-width: 96px; font-weight: 600; }
+  .ba-onglets { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ba-onglet { border: 1px solid var(--border-color, #e5e7eb); background: var(--card-bg, #fff); border-radius: 999px;
+               padding: 6px 14px; font-weight: 600; cursor: pointer; color: inherit; }
+  .ba-onglet.actif { background: #1d4ed8; border-color: #1d4ed8; color: #fff; }
+  .ba-cartes { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .ba-carte { border: 1px solid var(--border-color, #e5e7eb); border-left: 6px solid #9ca3af; border-radius: 12px;
+              padding: 10px 14px; background: var(--card-bg, #fff); }
+  .ba-carte.vert { border-left-color: #16a34a; } .ba-carte.orange { border-left-color: #d97706; }
+  .ba-carte.rouge { border-left-color: #dc2626; } .ba-carte.bleu { border-left-color: #1d4ed8; }
+  .ba-carte .t { font-size: 12.5px; color: var(--text-muted, #6b7280); }
+  .ba-carte .n { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.25; }
+  .ba-carte .s { font-size: 12px; color: var(--text-muted, #6b7280); }
+  .ba-modes { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .ba-mode { border-radius: 8px; padding: 5px 10px; background: var(--control-bg, #f3f4f6); font-size: 13px; }
+  .ba-mode b { font-variant-numeric: tabular-nums; }
+  .ba-outils { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 6px 0 8px; }
+  .ba-outils input[type="search"] { max-width: 260px; }
+  .ba-titre { font-size: 16px; font-weight: 700; margin: 18px 0 4px; }
+  .ba-note { font-size: 12.5px; color: var(--text-muted, #6b7280); margin-bottom: 8px; }
+  .ba-defile { overflow-x: auto; border: 1px solid var(--border-color, #e5e7eb); border-radius: 10px; background: var(--card-bg, #fff); }
+  table.ba-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.ba-table th { text-align: right; font-weight: 600; padding: 7px 9px; white-space: nowrap; position: sticky; top: 0;
+                      background: var(--control-bg, #f3f4f6); border-bottom: 1px solid var(--border-color, #e5e7eb); }
+  table.ba-table th:first-child, table.ba-table td:first-child { text-align: left; }
+  table.ba-table td { padding: 6px 9px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap;
+                      border-bottom: 1px solid var(--border-color, #f1f5f9); }
+  table.ba-table td:first-child { white-space: normal; min-width: 170px; }
+  table.ba-table tr.ligne { cursor: pointer; }
+  table.ba-table tr.ligne:hover td { background: var(--control-bg, #f9fafb); }
+  table.ba-table tr.total td { font-weight: 700; background: var(--control-bg, #f3f4f6); }
+  table.ba-table td.zero { color: #cbd5e1; }
+  table.ba-table td.alerte { color: #b91c1c; font-weight: 600; }
+  table.ba-table td.attente { color: #b45309; font-weight: 600; }
+  tr.ba-detail > td { background: var(--subtle-fg, #f8fafc); text-align: left !important; white-space: normal !important; padding: 10px 12px; }
+  .ba-facture { border-bottom: 1px dashed var(--border-color, #e5e7eb); padding: 5px 0; }
+  .ba-facture:last-child { border-bottom: 0; }
+  .ba-facture .tete { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+  .ba-facture .regl { margin-left: 14px; font-size: 12.5px; display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+  .ba-pastille { display: inline-block; border-radius: 999px; padding: 1px 8px; font-size: 11.5px; font-weight: 600; }
+  .ba-pastille.encaisse { background: #dcfce7; color: #14532d; } .ba-pastille.en_attente { background: #fef3c7; color: #78350f; }
+  .ba-pastille.impaye, .ba-pastille.dette, .ba-pastille.reste { background: #fee2e2; color: #7f1d1d; }
+  .ba-pastille.gris { background: #e5e7eb; color: #374151; }
+  .ba-bandeau { border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; border: 1px solid #fde68a; background: #fffbeb; color: #78350f; }
+  .ba-bandeau .gros { font-size: 16px; font-weight: 700; }
+  .ba-import { border: 1px solid var(--border-color, #e5e7eb); border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; background: var(--card-bg, #fff); }
+  .ba-import .tete { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; justify-content: space-between; }
+  .ba-import .nom { font-size: 15px; font-weight: 700; }
+  .ba-import label.lg { display: flex; gap: 8px; align-items: baseline; margin: 0; padding: 3px 0; font-weight: 400; cursor: pointer; }
+  .ba-import label.lg .m { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .ba-import .pied { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 8px; padding-top: 8px;
+                     border-top: 1px solid var(--border-color, #e5e7eb); }
+  .ba-import .pied input { width: 150px; text-align: right; font-weight: 700; }
+  .ba-filtres { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ba-filtre { border: 1px solid var(--border-color, #e5e7eb); border-radius: 999px; padding: 3px 10px; font-size: 12.5px;
+               background: var(--card-bg, #fff); cursor: pointer; color: inherit; }
+  .ba-filtre.actif { background: #111827; border-color: #111827; color: #fff; }
+  .ba-vide { padding: 30px; text-align: center; color: var(--text-muted, #6b7280); }
+  @media (max-width: 600px) { .ba-wrap { padding: 8px 8px 60px; } .ba-carte .n { font-size: 19px; } }
+</style>
+<div class="ba-wrap">
+  <div class="ba-barre">
+    <select class="form-control ba-annee" aria-label="Année"></select>
+    <div class="ba-onglets">
+      <button type="button" class="ba-onglet actif" data-onglet="ventes">Ventes</button>
+      <button type="button" class="ba-onglet" data-onglet="achats">Achats et dépenses</button>
+      <button type="button" class="ba-onglet" data-onglet="stock">Stock</button>
+    </div>
+  </div>
+  <div class="ba-corps"><div class="ba-vide">Chargement…</div></div>
+</div>

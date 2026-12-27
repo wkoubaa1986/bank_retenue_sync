@@ -1,0 +1,310 @@
+"""Bilan annuel — règles pures (demande du 27/12/2026). Aucune base ici : tout se teste hors site.
+
+Trois sujets, un par onglet de l'écran :
+
+* VENTES / ACHATS : chaque règlement rattaché à une facture est rangé dans une colonne (espèces, chèque, traite,
+  virement, carte, retenue à la source, avoir, écriture) et reçoit un état — encaissé, en attente, impayé, dette.
+  Règles du propriétaire : une perte de non-paiement se lit comme des espèces ; une « dette non payée » n'est pas
+  un paiement.
+* DÉPENSES : une écriture de charge est répartie selon le compte qui l'a payée (espèces, banque, carte, à payer).
+* STOCK : un stock « d'après les factures » — stock initial fourni, entrées = lignes des factures d'achat, sorties =
+  lignes des factures de vente (un ensemble sort par ses composants), valeur au coût moyen des factures d'achat.
+  Une facture d'import peut être ramenée à un montant retenu : toutes ses lignes prennent le même coefficient.
+"""
+from __future__ import annotations
+
+import re
+import unicodedata
+
+COLONNES_VENTE = ("especes", "cheque", "traite", "virement", "carte", "retenue", "avoir", "autre")
+COLONNES_ACHAT = ("especes", "cheque", "traite", "virement", "carte", "retenue", "avoir", "ecriture")
+SOURCES_DEPENSE = ("especes", "banque", "carte", "a_payer", "autre")
+ETATS = ("encaisse", "en_attente", "impaye", "dette")
+
+# Comptes reconnus par leur nom, sans le suffixe de la société (« Chèques - A&S » → « cheques »).
+COMPTES_DETTE = ("dettes", "livraison aramex")
+COMPTES_ATTENTE = ("cheques", "traite bancaire", "cartes a encaisser", "economiq aqua solution")
+COMPTES_IMPAYE = ("cheques sans provision", "traite bancaire sans provision")
+COMPTES_PERTE = ("perte de non paiement",)
+COMPTES_CARTE = ("carte technologique", "carte total")
+
+CENTIME = 0.0005
+
+
+def sans_accent(texte) -> str:
+    t = unicodedata.normalize("NFKD", str(texte or ""))
+    return "".join(c for c in t if not unicodedata.combining(c)).lower().strip()
+
+
+def nom_compte(compte) -> str:
+    """« Chèques sans provision - A&S » → « cheques sans provision » (espaces réduits)."""
+    nom = str(compte or "").rsplit(" - ", 1)[0] if " - " in str(compte or "") else str(compte or "")
+    return re.sub(r"\s+", " ", sans_accent(nom))
+
+
+def colonne_du_mode(mode) -> str:
+    """Le mode de paiement d'ERPNext → la colonne du bilan. « perte » et « dette » sont traités par l'appelant."""
+    m = sans_accent(mode)
+    if "dette" in m:
+        return "dette"
+    if "perte" in m:
+        return "perte"
+    if "retenue" in m:
+        return "retenue"
+    if "avoir" in m:
+        return "avoir"
+    if "espece" in m or "cash" in m:
+        return "especes"
+    if "cheque" in m:
+        return "cheque"
+    if "traite" in m or "effet" in m:
+        return "traite"
+    if "virement" in m or "transfer" in m:
+        return "virement"
+    if "carte" in m or "tpe" in m:
+        return "carte"
+    return "autre"
+
+
+def en_suspens(pieces: list, solde: float) -> set:
+    """Les pièces encore « sur » un compte d'attente, d'après son solde : les plus récentes d'abord.
+
+    Un compte d'attente (chèques en portefeuille, cartes à encaisser…) reçoit les paiements puis est vidé par la
+    remise en banque. Son solde dit combien attend encore ; on l'attribue aux pièces les plus récentes.
+    `pieces` : [{"name", "date", "montant"}].
+    """
+    reste, noms = float(solde or 0), set()
+    for p in sorted(pieces, key=lambda x: (str(x.get("date") or ""), str(x.get("name") or "")), reverse=True):
+        if reste <= CENTIME:
+            break
+        noms.add(p["name"])
+        reste -= float(p.get("montant") or 0)
+    return noms
+
+
+def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) -> dict:
+    """Range un règlement : {"colonne", "etat", "perte"}.
+
+    `r` : {"type": "Payment Entry" | "Journal Entry" | facture d'avoir, "name", "mode", "compte" (paid_to /
+    paid_from), "comptes" (contreparties d'une écriture)}. `suspens` : pièces encore sur un compte d'attente.
+    """
+    suspens = suspens or set()
+    autre = "ecriture" if achat else "autre"
+    if r.get("type") in ("Sales Invoice", "Purchase Invoice"):
+        return {"colonne": "avoir", "etat": "encaisse", "perte": False}
+    if r.get("type") == "Journal Entry":
+        noms = [nom_compte(c) for c in (r.get("comptes") or [])]
+        if any(n in COMPTES_PERTE for n in noms) and not achat:
+            return {"colonne": "especes", "etat": "encaisse", "perte": True}
+        if any("retenue" in n for n in noms):
+            return {"colonne": "retenue", "etat": "encaisse", "perte": False}
+        if not achat and noms and all(n.startswith("tva") or "debiteur" in n or "vente" in n for n in noms):
+            return {"colonne": "avoir", "etat": "encaisse", "perte": False}
+        return {"colonne": autre, "etat": "encaisse", "perte": False}
+
+    colonne = colonne_du_mode(r.get("mode"))
+    compte = nom_compte(r.get("compte"))
+    if colonne == "dette" or compte in COMPTES_DETTE:
+        return {"colonne": "dette", "etat": "dette", "perte": False}
+    if colonne == "perte" or compte in COMPTES_PERTE:
+        # Règle du propriétaire : une perte de non-paiement compte comme des espèces reçues.
+        return {"colonne": autre if achat else "especes", "etat": "encaisse", "perte": True}
+    if colonne == "autre":
+        colonne = autre
+    if compte in COMPTES_IMPAYE:
+        return {"colonne": colonne, "etat": "impaye" if r.get("name") in suspens else "encaisse", "perte": False}
+    if compte in COMPTES_ATTENTE:
+        return {"colonne": colonne, "etat": "en_attente" if r.get("name") in suspens else "encaisse", "perte": False}
+    return {"colonne": colonne, "etat": "encaisse", "perte": False}
+
+
+def ligne_vide(colonnes) -> dict:
+    d = {"factures": 0, "ttc": 0.0, "reste": 0.0, "dette": 0.0, "perte": 0.0,
+         "encaisse": 0.0, "en_attente": 0.0, "impaye": 0.0}
+    d.update({c: 0.0 for c in colonnes})
+    return d
+
+
+def cumuler(factures: list, colonnes) -> dict:
+    """Additionne des factures déjà classées : {"ttc", "reste", "reglements": [{"montant", "colonne", "etat", "perte"}]}."""
+    t = ligne_vide(colonnes)
+    for f in factures:
+        t["factures"] += 1
+        t["ttc"] += f["ttc"]
+        t["reste"] += f["reste"]
+        for r in f["reglements"]:
+            m = r["montant"]
+            if r["etat"] == "dette":
+                t["dette"] += m
+                continue
+            t[r["colonne"]] += m
+            t[r["etat"]] += m
+            if r.get("perte"):
+                t["perte"] += m
+    return {k: (round(v, 3) if isinstance(v, float) else v) for k, v in t.items()}
+
+
+def pas_encore_paye(t: dict) -> float:
+    """Ce qui n'est pas payé : le reste dû, les dettes et les chèques / traites revenus impayés."""
+    return round(t["reste"] + t["dette"] + t["impaye"], 3)
+
+
+# ───────────────────────────── Dépenses ─────────────────────────────
+
+def source_du_compte(compte, type_compte: str | None, racine: str | None = None) -> str:
+    """Le compte crédité par une dépense → qui a payé."""
+    nom = nom_compte(compte)
+    if nom in COMPTES_CARTE or nom.startswith("carte"):
+        return "carte"
+    if type_compte == "Cash":
+        return "especes"
+    if type_compte == "Payable" or "crediteur" in nom:
+        return "a_payer"
+    if type_compte == "Bank" and nom not in COMPTES_DETTE + COMPTES_ATTENTE + COMPTES_IMPAYE + COMPTES_PERTE:
+        return "banque"
+    return "autre"
+
+
+def repartir_depense(charges: dict, sources: dict) -> dict:
+    """Répartit les charges d'une écriture selon ce qui l'a payée.
+
+    `charges` : {compte de charge: montant net}. `sources` : {source: montant crédité}. Rend
+    {compte: {source: montant}} — au prorata quand l'écriture a plusieurs sources ; sans source connue, « autre ».
+    """
+    positives = {s: m for s, m in sources.items() if m > CENTIME}
+    total = sum(positives.values())
+    resultat = {}
+    for compte, montant in charges.items():
+        if not total:
+            resultat[compte] = {"autre": round(montant, 3)}
+            continue
+        resultat[compte] = {s: round(montant * m / total, 3) for s, m in positives.items()}
+    return resultat
+
+
+# ───────────────────────────── Stock ─────────────────────────────
+
+def nombre(texte):
+    """« 1 234,500 » ou « 1234.5 » → 1234.5 ; vide ou illisible → None."""
+    t = str(texte if texte is not None else "").replace("\u202f", "").replace("\xa0", "").replace(" ", "").strip()
+    if not t:
+        return None
+    if "," in t and "." in t:
+        t = t.replace(".", "").replace(",", ".") if t.rfind(",") > t.rfind(".") else t.replace(",", "")
+    else:
+        t = t.replace(",", ".")
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def lire_stock_initial(texte: str, connus=None) -> dict:
+    """Lit un collage d'Excel : code article, quantité, valeur unitaire HT (tabulation ou point-virgule).
+
+    Rend {"lignes": [{"item_code", "qty", "valeur"}], "refus": [{"ligne", "texte", "motif"}]}. Un code répété est
+    additionné (valeur unitaire moyenne pondérée). `connus` : {code en minuscules: code exact} pour refuser un code
+    inconnu ; None = tout accepter.
+    """
+    cumul, ordre, refus = {}, [], []
+    for n, brut in enumerate(str(texte or "").splitlines(), start=1):
+        if not brut.strip():
+            continue
+        cases = [c.strip() for c in (brut.split("\t") if "\t" in brut else brut.split(";"))]
+        if len(cases) < 3:
+            refus.append({"ligne": n, "texte": brut.strip()[:80], "motif": "il faut trois colonnes : code, quantité, valeur unitaire"})
+            continue
+        code, qty, valeur = cases[0], nombre(cases[1]), nombre(cases[2])
+        if qty is None or valeur is None:
+            if n == 1:
+                continue  # ligne de titres
+            refus.append({"ligne": n, "texte": brut.strip()[:80], "motif": "quantité ou valeur illisible"})
+            continue
+        if connus is not None:
+            exact = connus.get(code.lower())
+            if not exact:
+                refus.append({"ligne": n, "texte": brut.strip()[:80], "motif": "code article inconnu"})
+                continue
+            code = exact
+        if qty < 0 or valeur < 0:
+            refus.append({"ligne": n, "texte": brut.strip()[:80], "motif": "quantité ou valeur négative"})
+            continue
+        if code not in cumul:
+            cumul[code] = [0.0, 0.0]
+            ordre.append(code)
+        cumul[code][0] += qty
+        cumul[code][1] += qty * valeur
+    lignes = [{"item_code": c, "qty": round(cumul[c][0], 6),
+               "valeur": round(cumul[c][1] / cumul[c][0], 6) if cumul[c][0] else 0.0} for c in ordre]
+    return {"lignes": lignes, "refus": refus}
+
+
+def coefficient_import(ht: float, retenu) -> float:
+    """Facture d'import ramenée à un montant retenu : 200 000 HT, 150 000 retenus → 0,75 sur chaque ligne."""
+    if retenu is None or not ht or ht <= 0:
+        return 1.0
+    return max(float(retenu), 0.0) / float(ht)
+
+
+def composants(qty: float, composition: list, pour: float = 1.0) -> list:
+    """Éclate une ligne d'ensemble. `composition` : [{"item_code", "qty"}] valable pour `pour` ensembles."""
+    if not pour:
+        return []
+    return [{"item_code": c["item_code"], "qty": float(c["qty"]) * float(qty) / float(pour)} for c in composition]
+
+
+def valoriser(initial: list, entrees: list, sorties: list) -> dict:
+    """Le stock d'après les factures, article par article.
+
+    `initial` : [{"item_code", "qty", "valeur" (unitaire)}] ; `entrees` : [{"item_code", "qty", "montant"}] (lignes de
+    factures d'achat, montant HT déjà ajusté) ; `sorties` : [{"item_code", "qty"}] (lignes de factures de vente,
+    ensembles déjà éclatés). Coût moyen de l'année = (valeur initiale + achats) / (quantité initiale + achetée).
+    """
+    art = {}
+
+    def a(code):
+        return art.setdefault(code, {"item_code": code, "qty_initiale": 0.0, "valeur_initiale": 0.0, "qty_entree": 0.0,
+                                     "valeur_entree": 0.0, "qty_sortie": 0.0})
+
+    for l in initial:
+        x = a(l["item_code"])
+        x["qty_initiale"] += float(l["qty"] or 0)
+        x["valeur_initiale"] += float(l["qty"] or 0) * float(l["valeur"] or 0)
+    for l in entrees:
+        x = a(l["item_code"])
+        x["qty_entree"] += float(l["qty"] or 0)
+        x["valeur_entree"] += float(l["montant"] or 0)
+    for l in sorties:
+        a(l["item_code"])["qty_sortie"] += float(l["qty"] or 0)
+
+    lignes = []
+    tot = {"valeur_initiale": 0.0, "valeur_entree": 0.0, "cout_sorties": 0.0, "valeur_finale": 0.0,
+           "sans_valeur": 0, "negatifs": 0, "articles": 0}
+    for code in sorted(art):
+        x = art[code]
+        dispo = x["qty_initiale"] + x["qty_entree"]
+        cout = (x["valeur_initiale"] + x["valeur_entree"]) / dispo if dispo > 1e-9 else None
+        finale = dispo - x["qty_sortie"]
+        x["cout_moyen"] = round(cout, 6) if cout is not None else None
+        x["qty_finale"] = round(finale, 6)
+        x["cout_sorties"] = round(x["qty_sortie"] * cout, 3) if cout is not None else 0.0
+        x["valeur_finale"] = round(max(finale, 0.0) * cout, 3) if cout is not None else 0.0
+        alertes = []
+        if cout is None and abs(x["qty_sortie"]) > 1e-9:
+            alertes.append("sans_valeur")
+            tot["sans_valeur"] += 1
+        if finale < -1e-6:
+            alertes.append("negatif")
+            tot["negatifs"] += 1
+        x["alertes"] = alertes
+        for k in ("qty_initiale", "qty_entree", "qty_sortie"):
+            x[k] = round(x[k], 6)
+        for k in ("valeur_initiale", "valeur_entree"):
+            x[k] = round(x[k], 3)
+        for k in ("valeur_initiale", "valeur_entree", "cout_sorties", "valeur_finale"):
+            tot[k] += x[k]
+        tot["articles"] += 1
+        lignes.append(x)
+    for k in ("valeur_initiale", "valeur_entree", "cout_sorties", "valeur_finale"):
+        tot[k] = round(tot[k], 3)
+    return {"lignes": lignes, "totaux": tot}
