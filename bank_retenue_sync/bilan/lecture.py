@@ -74,6 +74,17 @@ def _suspens() -> set:
     return noms
 
 
+def _numero_sql(vente: bool, prefixe: str = "") -> str:
+    """Le n° imprimé d'une facture de vente (`custom_numero_facture`) ; une facture d'achat garde son n° de pièce."""
+    return f"{prefixe}custom_numero_facture" if vente else "''"
+
+
+def numero_facture(numero, piece: str) -> str:
+    """« Fac-2005 » : le numéro que porte la facture imprimée ; à défaut, le n° de pièce d'ERPNext."""
+    numero = str(numero or "").strip()
+    return f"Fac-{numero}" if numero else piece
+
+
 def _reglements(lignes: list, vente: bool, suspens: set) -> list:
     """Les lignes du grand livre des paiements (hors la facture elle-même) → règlements classés.
 
@@ -130,8 +141,8 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
     cond, args = "", [debut, fin]
     if tiers:
         cond, args = f" and {champ} = %s", [debut, fin, tiers]
-    fs = frappe.db.sql(f"""select name, posting_date, {champ} as tiers, {champ}_name as nom from `tab{dt}`
-        where docstatus = 1 and posting_date between %s and %s{cond} order by posting_date, name""", args, as_dict=True)
+    fs = frappe.db.sql(f"""select name, posting_date, {champ} as tiers, {champ}_name as nom, {_numero_sql(vente)} as numero
+        from `tab{dt}` where docstatus = 1 and posting_date between %s and %s{cond} order by posting_date, name""", args, as_dict=True)
     if not fs:
         return []
     par_nom = {f.name: f for f in fs}
@@ -152,7 +163,7 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
                 retenues[t.parent] = flt(t.montant)
 
     for f in fs:
-        f.update({"date": str(f.pop("posting_date")), "ttc": None, "reste": 0.0, "reglements": []})
+        f.update({"date": str(f.pop("posting_date")), "ttc": None, "reste": 0.0, "reglements": [], "numero": numero_facture(f.numero, f.name)})
     autres = []
     for l in lignes:
         f = par_nom[l.facture]
@@ -175,6 +186,8 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
                                     "libelle": "Retenue à la source (sur la facture)", "colonne": "retenue",
                                     "etat": "encaisse", "perte": False})
         f["ttc"], f["reste"] = round(f["ttc"], 3), round(f["reste"], 3)
+        if vente and f["reste"] > R.CENTIME:
+            f["reglements"].append(R.sans_paiement(f["reste"], f["date"]))
         f["reglements"].sort(key=lambda r: (r["date"], r["piece"]))
         f.update(R.situer(f, fin, colonnes))
         resultat.append(dict(f))
@@ -191,7 +204,8 @@ def anterieurs(annee, vente: bool = True) -> list:
     champ = "customer" if vente else "supplier"
     colonnes = R.COLONNES_VENTE if vente else R.COLONNES_ACHAT
     lignes = frappe.db.sql(f"""select p.against_voucher_no as facture, p.voucher_type, p.voucher_no, min(p.posting_date) as date,
-            sum(p.amount) as montant, f.posting_date as date_facture, f.{champ} as tiers, f.{champ}_name as nom
+            sum(p.amount) as montant, f.posting_date as date_facture, f.{champ} as tiers, f.{champ}_name as nom,
+            {_numero_sql(vente, "f.")} as numero
         from `tabPayment Ledger Entry` p join `tab{dt}` f on f.name = p.against_voucher_no
         where p.delinked = 0 and p.against_voucher_type = %s and f.docstatus = 1 and f.posting_date < %s
             and p.posting_date between %s and %s and p.voucher_no != p.against_voucher_no
@@ -207,7 +221,8 @@ def anterieurs(annee, vente: bool = True) -> list:
         c = R.cumuler_encaissements(regs, colonnes)
         if abs(c["total"]) <= R.CENTIME:
             continue
-        resultat.append({"name": nom, "date": str(i.date_facture), "tiers": i.tiers, "nom": i.nom or i.tiers, **c})
+        resultat.append({"name": nom, "numero": numero_facture(i.numero, nom), "date": str(i.date_facture), "tiers": i.tiers,
+                         "nom": i.nom or i.tiers, **c})
     resultat.sort(key=lambda x: (x["date"], x["name"]))
     return resultat
 
@@ -236,6 +251,9 @@ def par_tiers(annee, vente: bool = True) -> dict:
     for f in fs:
         f.pop("reglements", None)
         f.pop("reste", None)
+    if vente:
+        # Facture par facture, dans l'ordre des numéros imprimés (Fac-1, Fac-2…), comme le facturier.
+        fs.sort(key=lambda f: (cint(f["numero"][4:]) if f["numero"].startswith("Fac-") else 10 ** 9, f["date"], f["name"]))
 
     def somme(liste):
         t = {c: round(sum(l[c] for l in liste), 3) for c in colonnes + ("total",)}
@@ -396,8 +414,8 @@ def sorties(annee) -> dict:
     ligne de commande, sur la commande citée par la facture, sinon dans la composition actuelle de l'ensemble.
     """
     debut, fin = bornes(annee)
-    rows = frappe.db.sql("""select i.name, i.parent, s.posting_date, s.customer_name, i.item_code, i.qty, i.stock_qty, i.dn_detail,
-            i.so_detail, i.sales_order, it.is_stock_item
+    rows = frappe.db.sql("""select i.name, i.parent, s.posting_date, s.customer_name, s.custom_numero_facture, i.item_code, i.qty,
+            i.stock_qty, i.dn_detail, i.so_detail, i.sales_order, it.is_stock_item
         from `tabSales Invoice Item` i join `tabSales Invoice` s on s.name = i.parent
         left join `tabItem` it on it.name = i.item_code
         where s.docstatus = 1 and s.posting_date between %s and %s order by s.posting_date, s.name, i.idx""",
@@ -440,7 +458,8 @@ def sorties(annee) -> dict:
     info = {"lignes_stock": 0, "lignes_ensemble": 0, "hors_stock": 0, "composants_hors_stock": 0,
             "par_source": {s: 0 for s in SOURCES_COMPOSITION}, "sans_composition": []}
     for r in rows:
-        base = {"piece": r.parent, "date": str(r.posting_date), "tiers": r.customer_name}
+        base = {"piece": r.parent, "numero": numero_facture(r.custom_numero_facture, r.parent), "date": str(r.posting_date),
+                "tiers": r.customer_name}
         if r.item_code not in ensembles:
             if not cint(r.is_stock_item):
                 info["hors_stock"] += 1
@@ -475,12 +494,38 @@ def sorties(annee) -> dict:
     return {"lignes": lignes, "info": info}
 
 
+def _mouvements(annee) -> tuple:
+    """Les factures d'import, les entrées et les sorties d'une année."""
+    imp = imports(annee, reglages(annee)["imports"])
+    return imp, entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), sorties(annee)
+
+
+def stock_initial(annee) -> tuple:
+    """Le stock initial d'une année et d'où il vient.
+
+    Saisi pour l'année → celui-là. Sinon, on part de la dernière année antérieure dont le stock initial est saisi et
+    on enchaîne : le stock final calculé d'une année est le stock initial de la suivante (`regles.reporter`).
+    Rend (lignes, {"type": "saisi" | "report" | "aucun", "depart": année de départ}).
+    """
+    annee = cint(annee)
+    saisi = reglages(annee)["stock_initial"]
+    if saisi:
+        return saisi, {"type": "saisi", "depart": annee}
+    avant = sorted((cint(n) for n in frappe.get_all(DOCTYPE, pluck="name") if cint(n) < annee), reverse=True)
+    depart = next((a for a in avant if reglages(a)["stock_initial"]), None)
+    if not depart:
+        return [], {"type": "aucun", "depart": None}
+    lignes = reglages(depart)["stock_initial"]
+    for a in range(depart, annee):
+        _imp, e, s = _mouvements(a)
+        lignes = R.reporter(R.valoriser(lignes, e["lignes"], s["lignes"])["lignes"])
+    return lignes, {"type": "report", "depart": depart}
+
+
 def stock(annee, article: str | None = None) -> dict:
-    regl = reglages(annee)
-    imp = imports(annee, regl["imports"])
-    e = entrees(annee, {i["facture"]: i["coefficient"] for i in imp})
-    s = sorties(annee)
-    v = R.valoriser(regl["stock_initial"], e["lignes"], s["lignes"])
+    initial, origine = stock_initial(annee)
+    imp, e, s = _mouvements(annee)
+    v = R.valoriser(initial, e["lignes"], s["lignes"])
     codes = [l["item_code"] for l in v["lignes"]]
     noms = {}
     for paquet in _par_paquets(codes):
@@ -489,10 +534,9 @@ def stock(annee, article: str | None = None) -> dict:
     for l in v["lignes"]:
         it = noms.get(l["item_code"]) or {}
         l["nom"], l["unite"] = it.get("item_name") or "", it.get("stock_uom") or ""
-    initial = regl["stock_initial"]
     resultat = {
         "totaux": v["totaux"], "lignes": v["lignes"], "imports": imp,
-        "initial": {"articles": len(initial), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3)},
+        "initial": {"articles": len(initial), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3), **origine},
         "entrees": {"lignes": len(e["lignes"]), "hors_stock": e["hors_stock"]},
         "sorties": s["info"],
     }

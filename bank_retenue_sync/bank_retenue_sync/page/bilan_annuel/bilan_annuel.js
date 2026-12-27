@@ -103,7 +103,9 @@ class BilanAnnuel {
 
   modes(t, colonnes) {
     return `<div class="ba-modes">${colonnes.filter((c) => !ba_nul(t[c])).map((c) => `<span class="ba-mode">${BA_MODES[c]} :
-      <b>${ba_dt(t[c])}</b>${c === "especes" && !ba_nul(t.perte) ? ` <span class="text-muted">(${__("dont pertes de non-paiement {0}", [ba_dt(t.perte)])})</span>` : ""}</span>`).join("")}</div>`;
+      <b>${ba_dt(t[c])}</b>${c === "especes" && (!ba_nul(t.perte) || !ba_nul(t.suppose)) ? ` <span class="text-muted">(${[
+        ba_nul(t.suppose) ? "" : __("dont sans paiement rattaché {0}", [ba_dt(t.suppose)]),
+        ba_nul(t.perte) ? "" : __("dont pertes de non-paiement {0}", [ba_dt(t.perte)])].filter(Boolean).join(" · ")})</span>` : ""}</span>`).join("")}</div>`;
   }
 
   // ─────────────── Ventes, achats : factures et règlements ───────────────
@@ -131,7 +133,7 @@ class BilanAnnuel {
 
   filtrer(liste, q) {
     if (!q) return liste;
-    return liste.filter((l) => ((l.nom || "") + " " + (l.tiers || "") + " " + (l.name || "") + " " + (l.libelle || "") + " " + (l.compte || "") + " " + (l.piece || "")).toLowerCase().includes(q));
+    return liste.filter((l) => ((l.nom || "") + " " + (l.tiers || "") + " " + (l.name || "") + " " + (l.numero || "") + " " + (l.libelle || "") + " " + (l.compte || "") + " " + (l.piece || "")).toLowerCase().includes(q));
   }
 
   vues(zone, un, plusieurs) {
@@ -148,7 +150,7 @@ class BilanAnnuel {
     const vues = source.slice(0, this.lim[zone]);
     const tete = par_facture ? `<th>${__("Facture")}</th><th>${__("Date")}</th><th style="text-align:left">${m.tiers}</th>` : `<th>${m.tiers}</th><th>${__("Factures")}</th>`;
     const debut = (l) => par_facture
-      ? `<td style="white-space:nowrap"><b>${ba_esc(l.name)}</b></td><td>${ba_jour(l.date)}</td><td style="text-align:left;white-space:normal">${ba_esc(l.nom)}</td>`
+      ? `<td style="white-space:nowrap"><b>${ba_esc(l.numero || l.name)}</b></td><td>${ba_jour(l.date)}</td><td style="text-align:left;white-space:normal">${ba_esc(l.nom)}</td>`
       : `<td>${ba_esc(l.nom)}</td><td>${l.factures}</td>`;
     const ligne = (l) => `<tr class="ligne" data-tiers="${ba_esc(l.tiers)}" data-vente="${vente ? 1 : 0}" ${par_facture ? `data-facture="${ba_esc(l.name)}"` : ""}>
       ${debut(l)}${ba_td(l.ttc)}${c.modes.map((k) => ba_td(l[k])).join("")}${ba_td(divers(l))}${ba_td(l.dette, "alerte")}
@@ -181,7 +183,8 @@ class BilanAnnuel {
     const paye = t.ttc - t.dette, depuis = this.depuis_texte(t);
     return `<div class="ba-cartes">
         ${this.carte(vente ? __("Facturé TTC en {0}", [this.annee]) : __("Factures d’achat TTC en {0}", [this.annee]), ba_dt(t.ttc), __("{0} factures · {1} {2}", [t.factures, t.tiers, m.tous]), "bleu")}
-        ${this.carte(m.paye, ba_dt(paye), vente ? __("pertes de non-paiement comptées comme espèces") : __("dont retenue à la source {0}", [ba_dt(t.retenue)]), "vert")}
+        ${this.carte(m.paye, ba_dt(paye), vente ? (ba_nul(t.suppose) ? __("pertes de non-paiement comptées comme espèces") : __("dont {0} sans paiement rattaché, comptés comme espèces", [ba_dt(t.suppose)]))
+          : __("dont retenue à la source {0}", [ba_dt(t.retenue)]), "vert")}
         ${this.carte(m.dette, ba_dt(t.dette), ba_nul(t.depuis) ? (ba_nul(t.attente) ? "" : __("dont chèques, traites et cartes pas encore encaissés {0}", [ba_dt(t.attente)]))
           : `${m.depuis.replace(/^dont /, "")} ${ba_dt(t.depuis)} · ${m.du} ${ba_dt(t.du)}`, ba_nul(t.dette) ? "" : "rouge")}
         ${this.carte(m.avant, ba_dt(d.avant.totaux.total), __("{0} factures", [d.avant.totaux.factures]), "orange")}
@@ -193,7 +196,7 @@ class BilanAnnuel {
         <input type="search" class="form-control ba-cherche" data-zone="${zone}" placeholder="${m.cherche}" value="${ba_esc(this.q[zone])}">
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="${zone}">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      <div class="ba-note">${vente ? __("Une facture sans paiement, une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année. Touchez une ligne pour voir chaque paiement.")
+      <div class="ba-note">${vente ? __("La part d’une facture sans paiement rattaché compte comme des espèces, comme une perte de non-paiement. Une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année. Touchez une ligne pour voir chaque paiement.")
         : __("« Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}</div>
       <div class="ba-zone" data-zone="${zone}">${this.tables_factures(zone)}</div>`;
   }
@@ -274,11 +277,12 @@ class BilanAnnuel {
       return `<span class="ba-pastille dette">${r.etat === "en_attente" ? __("pas encore encaissé : dette") : r.etat === "impaye" ? __("impayé : dette") : __("dette")}</span>`;
     };
     $td.html(fs.map((f) => `<div class="ba-facture">
-      <div class="tete"><a href="/app/${doc}/${encodeURIComponent(f.name)}" target="_blank"><b>${ba_esc(f.name)}</b></a>
+      <div class="tete"><a href="/app/${doc}/${encodeURIComponent(f.name)}" target="_blank"><b>${ba_esc(f.numero || f.name)}</b></a>
+        ${f.numero && f.numero !== f.name ? `<span class="text-muted">${ba_esc(f.name)}</span>` : ""}
         <span>${ba_jour(f.date)}</span><span><b>${ba_dt(f.ttc)}</b> ${__("TTC")}</span>
         ${ba_nul(f.dette) ? "" : `<span class="ba-pastille reste">${vente ? __("dette {0} : {1}", [fin, ba_dt(f.dette)]) : __("reste à payer {0} : {1}", [fin, ba_dt(f.dette)])}</span>`}</div>
-      ${f.reglements.map((r) => `<div class="regl"><span>${ba_jour(r.date)}</span><span>${BA_MODES[r.colonne] || ba_esc(r.colonne)}${r.perte ? ` (${vente ? __("perte de non-paiement") : __("écart d’arrondi")})` : ""}</span>
-        <b>${ba_dt(r.montant)}</b>${pastille(r)}<span class="text-muted">${ba_esc(r.libelle)} · ${ba_esc(r.piece)}</span></div>`).join("")
+      ${f.reglements.map((r) => `<div class="regl"><span>${ba_jour(r.date)}</span><span>${BA_MODES[r.colonne] || ba_esc(r.colonne)}${r.perte ? ` (${vente ? __("perte de non-paiement") : __("écart d’arrondi")})` : ""}${r.suppose ? ` (${__("sans paiement rattaché")})` : ""}</span>
+        <b>${ba_dt(r.montant)}</b>${pastille(r)}<span class="text-muted">${ba_esc(r.libelle)}${r.piece ? ` · ${ba_esc(r.piece)}` : ""}</span></div>`).join("")
         || `<div class="regl"><span class="ba-pastille dette">${vente ? __("aucun paiement : dette") : __("aucun paiement")}</span></div>`}</div>`).join("")
       || `<span class="text-muted">${__("Aucune facture.")}</span>`);
   }
@@ -296,19 +300,21 @@ class BilanAnnuel {
   // ─────────────── Stock ───────────────
   peindre_stock() {
     const d = this.cache.stock, t = d.totaux, s = d.sorties;
-    const sans_initial = !d.initial.articles;
+    const sans_initial = d.initial.type === "aucun", reporte = d.initial.type === "report";
     const sources = Object.keys(BA_COMPOSITION).filter((k) => s.par_source[k]).map((k) => `${s.par_source[k]} ${__("d’après")} ${BA_COMPOSITION[k]}`).join(" · ");
     this.$corps.html(`
       ${sans_initial ? `<div class="ba-bandeau"><div class="gros">⚠️ ${__("Le stock initial de {0} n’est pas saisi", [this.annee])}</div>
         <div>${__("Sans lui, le stock ne part que des achats de l’année : beaucoup d’articles sortent sans valeur ou passent en négatif.")}</div></div>` : ""}
+      ${reporte ? `<div class="ba-note">${__("Le stock initial de {0} est le stock final calculé de {1} (année de départ : {2}). Un article fini en négatif repart de zéro.", [this.annee, +this.annee - 1, d.initial.depart])}</div>` : ""}
       <div class="ba-cartes">
-        ${this.carte(__("Stock initial"), ba_dt(t.valeur_initiale), __("{0} articles saisis", [d.initial.articles]), "")}
+        ${this.carte(__("Stock initial"), ba_dt(t.valeur_initiale), reporte ? __("{0} articles · repris du stock final de {1}", [d.initial.articles, +this.annee - 1])
+          : __("{0} articles saisis", [d.initial.articles]), "")}
         ${this.carte(__("Achats de l’année (HT)"), ba_dt(t.valeur_entree), __("{0} lignes de factures d’achat", [d.entrees.lignes]), "bleu")}
         ${this.carte(__("Coût des ventes facturées"), ba_dt(t.cout_sorties), __("au coût moyen des factures d’achat"), "orange")}
         ${this.carte(__("Stock final"), ba_dt(t.valeur_finale), __("{0} articles", [t.articles]), "vert")}
       </div>
       <div class="ba-outils">
-        <button type="button" class="btn btn-primary btn-sm" data-action="stock-initial">📋 ${sans_initial ? __("Saisir le stock initial") : __("Modifier le stock initial")}</button>
+        <button type="button" class="btn btn-primary btn-sm" data-action="stock-initial">📋 ${sans_initial ? __("Saisir le stock initial") : reporte ? __("Saisir un autre stock initial pour {0}", [this.annee]) : __("Modifier le stock initial")}</button>
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="stock">⬇ ${__("Exporter (Excel)")}</button>
       </div>
       <div class="ba-note">${__("Stock calculé d’après les factures seulement, pas un inventaire : entrées = factures d’achat, sorties = factures de vente.")}
@@ -362,7 +368,7 @@ class BilanAnnuel {
     const e = d.entrees.map((l) => `<div class="regl"><span>${ba_jour(l.date)}</span><span>+ ${ba_qte(l.qty)}</span><b>${ba_dt(l.montant)}</b>
       <span class="text-muted">${ba_esc(l.tiers)} · ${ba_esc(l.piece)}${Math.abs(l.coefficient - 1) > 1e-9 ? ` · ${__("import × {0}", [ba_qte(l.coefficient)])}` : ""}</span></div>`).join("");
     const s = d.sorties.map((l) => `<div class="regl"><span>${ba_jour(l.date)}</span><span>− ${ba_qte(l.qty)}</span>
-      <span class="text-muted">${ba_esc(l.tiers)} · ${ba_esc(l.piece)}${l.ensemble ? ` · ${__("dans l’ensemble {0}", [ba_esc(l.ensemble)])}` : ""}</span></div>`).join("");
+      <span class="text-muted">${ba_esc(l.tiers)} · ${ba_esc(l.numero || l.piece)}${l.ensemble ? ` · ${__("dans l’ensemble {0}", [ba_esc(l.ensemble)])}` : ""}</span></div>`).join("");
     $td.html(`<div class="ba-facture"><div class="tete"><b>${__("Entrées (factures d’achat)")}</b></div>${e || `<div class="regl text-muted">${__("Aucune facture d’achat cette année.")}</div>`}</div>
       <div class="ba-facture"><div class="tete"><b>${__("Sorties (factures de vente)")}</b></div>${s || `<div class="regl text-muted">${__("Aucune.")}</div>`}</div>`);
   }
@@ -449,14 +455,14 @@ class BilanAnnuel {
     if (zone === "ventes" || zone === "achats") {
       const vente = zone === "ventes", d = vente ? this.cache.ventes : this.cache.achats.factures, m = this.mots(vente);
       const par_facture = this.vue[zone] === "factures";
-      const debut_t = par_facture ? ["Facture", "Date", m.tiers] : [m.tiers, "Factures"];
-      const debut = (l) => (par_facture ? [l.name, l.date, l.nom] : [l.nom, l.factures]);
+      const debut_t = par_facture ? ["Facture", "Pièce ERPNext", "Date", m.tiers] : [m.tiers, "Factures"];
+      const debut = (l) => (par_facture ? [l.numero || l.name, l.name, l.date, l.nom] : [l.nom, l.factures]);
       if (quoi.endsWith("-avant")) {
         titres = [...debut_t, ...d.colonnes.map((c) => BA_MODES[c]), "Total"];
         lignes = (par_facture ? d.avant.factures : d.avant.lignes).map((l) => [...debut(l), ...d.colonnes.map((c) => n(l[c])), n(l.total)]);
       } else {
-        titres = [...debut_t, "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", m.dette, m.depuis, m.du, "Détail depuis"];
-        lignes = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]).map((l) => [...debut(l), n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.dette), n(l.depuis), n(l.du), this.depuis_texte(l)]);
+        titres = [...debut_t, "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", "Dont sans paiement rattaché", m.dette, m.depuis, m.du, "Détail depuis"];
+        lignes = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]).map((l) => [...debut(l), n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.suppose), n(l.dette), n(l.depuis), n(l.du), this.depuis_texte(l)]);
       }
     } else if (quoi === "depenses") {
       const d = this.cache.achats.depenses, par_ecriture = this.vue.depenses === "ecritures";

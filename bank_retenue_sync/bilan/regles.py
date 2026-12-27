@@ -120,16 +120,27 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
     return {"colonne": colonne, "etat": "encaisse", "perte": False}
 
 
+def sans_paiement(reste: float, date: str) -> dict:
+    """La part d'une facture de VENTE sans aucun paiement rattaché : comptée comme des espèces reçues à la date de la
+    facture, comme une perte de non-paiement (règle du propriétaire, 28/12/2026 : facture de 100, 90 de paiements
+    rattachés → 10 en espèces). Les dettes restent ce qui est SAISI comme dette et ce qui n'est pas encore encaissé.
+    """
+    return {"date": str(date)[:10], "piece": "", "type": "Sans paiement", "montant": round(float(reste), 3),
+            "libelle": "Aucun paiement rattaché : compté comme espèces", "colonne": "especes", "etat": "encaisse",
+            "perte": False, "suppose": True}
+
+
 def situer(facture: dict, fin: str, colonnes) -> dict:
     """La facture vue au 31 décembre de son année (`fin`, « AAAA-12-31 »).
 
     Règles du propriétaire (28/12/2026) : ce qui n'est pas encaissé à la fin de l'année est une DETTE de cette année —
-    facture sans paiement, « dette non payée », chèque encore en portefeuille, chèque encaissé l'année suivante. Un
+    « dette non payée », chèque encore en portefeuille, chèque encaissé l'année suivante (et, pour un ACHAT, la facture
+    sans paiement ; pour une VENTE la part sans paiement arrive ici déjà comptée en espèces, voir `sans_paiement`). Un
     encaissement d'une année suivante reste dans la dette et se lit à part, avec son type (`depuis_modes`).
     Chaque règlement reçoit `quand` : « annee » (encaissé dans l'année ou avant), « depuis » (encaissé après), « du ».
     """
     l = {c: 0.0 for c in colonnes}
-    l.update({"ttc": float(facture["ttc"]), "perte": 0.0, "depuis": 0.0, "attente": 0.0})
+    l.update({"ttc": float(facture["ttc"]), "perte": 0.0, "suppose": 0.0, "depuis": 0.0, "attente": 0.0})
     depuis, paye = {}, 0.0
     for r in facture["reglements"]:
         m = float(r["montant"])
@@ -139,6 +150,8 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
             paye += m
             if r.get("perte"):
                 l["perte"] += m
+            if r.get("suppose"):
+                l["suppose"] += m
         elif r["etat"] == "encaisse":
             r["quand"] = "depuis"
             l["depuis"] += m
@@ -158,7 +171,7 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
 def cumuler(lignes: list, colonnes) -> dict:
     """Additionne des factures déjà situées (`situer`) : un client, un fournisseur ou toute l'année."""
     t = {c: 0.0 for c in colonnes}
-    t.update({"factures": 0, "ttc": 0.0, "perte": 0.0, "depuis": 0.0, "attente": 0.0, "dette": 0.0, "du": 0.0})
+    t.update({"factures": 0, "ttc": 0.0, "perte": 0.0, "suppose": 0.0, "depuis": 0.0, "attente": 0.0, "dette": 0.0, "du": 0.0})
     depuis = {}
     for l in lignes:
         t["factures"] += 1
@@ -341,3 +354,12 @@ def valoriser(initial: list, entrees: list, sorties: list) -> dict:
     for k in ("valeur_initiale", "valeur_entree", "cout_sorties", "valeur_finale"):
         tot[k] = round(tot[k], 3)
     return {"lignes": lignes, "totaux": tot}
+
+
+def reporter(lignes: list) -> list:
+    """Le stock final d'une année devient le stock initial de la suivante : quantité finale, au coût moyen.
+
+    Un article fini à zéro ou en négatif (plus de sorties facturées que de stock connu) repart de zéro.
+    """
+    return [{"item_code": l["item_code"], "qty": l["qty_finale"], "valeur": l["cout_moyen"]}
+            for l in lignes if l["qty_finale"] > 1e-6 and l["cout_moyen"] is not None]

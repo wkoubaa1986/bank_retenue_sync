@@ -70,9 +70,21 @@ class TestSituation(unittest.TestCase):
     def facture(self, ttc, *regs):
         return {"ttc": ttc, "reglements": [{"date": d, "montant": m, "colonne": c, "etat": e, "perte": p} for d, m, c, e, p in regs]}
 
-    def test_sans_paiement_tout_est_dette(self):
-        l = R.situer(self.facture(500.0), "2025-12-31", R.COLONNES_VENTE)
+    def test_achat_sans_paiement_tout_est_dette(self):
+        l = R.situer(self.facture(500.0), "2025-12-31", R.COLONNES_ACHAT)
         self.assertEqual((l["dette"], l["du"], l["depuis"]), (500.0, 500.0, 0.0))
+
+    def test_vente_la_part_sans_paiement_compte_comme_des_especes(self):
+        # son exemple : facture de 100, 90 de paiements rattachés → les 10 sont des espèces
+        f = self.facture(100.0, ("2026-03-02", 90.0, "virement", "encaisse", False))
+        f["reglements"].append(R.sans_paiement(10.0, "2026-03-01"))
+        l = R.situer(f, "2026-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["virement"], l["especes"], l["suppose"], l["dette"]), (90.0, 10.0, 10.0, 0.0))
+        # une dette saisie et un chèque en portefeuille restent des dettes
+        g = self.facture(100.0, ("2026-03-02", 40.0, "dette", "dette", False), ("2026-12-20", 50.0, "cheque", "en_attente", False))
+        g["reglements"].append(R.sans_paiement(10.0, "2026-03-01"))
+        l = R.situer(g, "2026-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["especes"], l["dette"], l["attente"]), (10.0, 90.0, 50.0))
 
     def test_cheque_encaisse_l_annee_suivante(self):
         f = self.facture(1000.0, ("2025-11-02", 400.0, "especes", "encaisse", False),
@@ -108,6 +120,15 @@ class TestSituation(unittest.TestCase):
         t = R.cumuler_encaissements([{"montant": 300.0, "colonne": "cheque"}, {"montant": 100.0, "colonne": "virement"},
                                      {"montant": 50.0, "colonne": "cheque"}], R.COLONNES_VENTE)
         self.assertEqual((t["cheque"], t["virement"], t["especes"], t["total"]), (350.0, 100.0, 0.0, 450.0))
+
+
+class TestNumero(unittest.TestCase):
+    def test_numero_imprime(self):
+        from bank_retenue_sync.bilan.lecture import numero_facture
+        self.assertEqual(numero_facture("2005", "ACC-SINV-2026-01500"), "Fac-2005")
+        self.assertEqual(numero_facture(" 12 ", "ACC-SINV-2025-00012"), "Fac-12")
+        self.assertEqual(numero_facture(None, "ACC-PINV-2026-00014"), "ACC-PINV-2026-00014")     # facture d'achat : sa pièce
+        self.assertEqual(numero_facture("", "ACC-SINV-2026-00001"), "ACC-SINV-2026-00001")
 
 
 class TestDepenses(unittest.TestCase):
@@ -167,6 +188,16 @@ class TestStock(unittest.TestCase):
         self.assertEqual((c["cout_moyen"], c["alertes"]), (None, ["sans_valeur", "negatif"]))
         t = v["totaux"]
         self.assertEqual((t["valeur_initiale"], t["valeur_entree"], t["valeur_finale"], t["sans_valeur"], t["negatifs"]), (40.0, 110.0, 25.0, 1, 2))
+
+    def test_le_stock_final_devient_le_stock_initial(self):
+        v1 = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 4.0}, {"item_code": "B", "qty": 2, "valeur": 9.0}],
+                         [{"item_code": "A", "qty": 10, "montant": 60.0}],
+                         [{"item_code": "A", "qty": 15}, {"item_code": "B", "qty": 3}, {"item_code": "C", "qty": 1}])
+        suite = R.reporter(v1["lignes"])
+        self.assertEqual(suite, [{"item_code": "A", "qty": 5.0, "valeur": 5.0}])  # B fini en négatif et C sans valeur repartent de zéro
+        v2 = R.valoriser(suite, [{"item_code": "A", "qty": 5, "montant": 35.0}], [{"item_code": "A", "qty": 4}])
+        self.assertEqual(v2["totaux"]["valeur_initiale"], v1["totaux"]["valeur_finale"])   # 25 : rien ne se perd d'une année à l'autre
+        self.assertEqual((v2["lignes"][0]["cout_moyen"], v2["lignes"][0]["valeur_finale"]), (6.0, 36.0))
 
     def test_import_ramene_au_montant_retenu(self):
         k = R.coefficient_import(200.0, 150.0)
