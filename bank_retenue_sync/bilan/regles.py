@@ -27,6 +27,8 @@ COMPTES_ATTENTE = ("cheques", "traite bancaire", "cartes a encaisser", "economiq
 COMPTES_IMPAYE = ("cheques sans provision", "traite bancaire sans provision")
 COMPTES_PERTE = ("perte de non paiement",)
 COMPTES_CARTE = ("carte technologique", "carte total")
+# Règle du propriétaire (28/12/2026) : ce compte de charge n'entre pas dans les dépenses du bilan.
+COMPTES_HORS_DEPENSES = ("depenses non declarees",)
 
 CENTIME = 0.0005
 
@@ -118,35 +120,66 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
     return {"colonne": colonne, "etat": "encaisse", "perte": False}
 
 
-def ligne_vide(colonnes) -> dict:
-    d = {"factures": 0, "ttc": 0.0, "reste": 0.0, "dette": 0.0, "perte": 0.0,
-         "encaisse": 0.0, "en_attente": 0.0, "impaye": 0.0}
-    d.update({c: 0.0 for c in colonnes})
-    return d
+def situer(facture: dict, fin: str, colonnes) -> dict:
+    """La facture vue au 31 décembre de son année (`fin`, « AAAA-12-31 »).
 
-
-def cumuler(factures: list, colonnes) -> dict:
-    """Additionne des factures déjà classées : {"ttc", "reste", "reglements": [{"montant", "colonne", "etat", "perte"}]}."""
-    t = ligne_vide(colonnes)
-    for f in factures:
-        t["factures"] += 1
-        t["ttc"] += f["ttc"]
-        t["reste"] += f["reste"]
-        for r in f["reglements"]:
-            m = r["montant"]
-            if r["etat"] == "dette":
-                t["dette"] += m
-                continue
-            t[r["colonne"]] += m
-            t[r["etat"]] += m
+    Règles du propriétaire (28/12/2026) : ce qui n'est pas encaissé à la fin de l'année est une DETTE de cette année —
+    facture sans paiement, « dette non payée », chèque encore en portefeuille, chèque encaissé l'année suivante. Un
+    encaissement d'une année suivante reste dans la dette et se lit à part, avec son type (`depuis_modes`).
+    Chaque règlement reçoit `quand` : « annee » (encaissé dans l'année ou avant), « depuis » (encaissé après), « du ».
+    """
+    l = {c: 0.0 for c in colonnes}
+    l.update({"ttc": float(facture["ttc"]), "perte": 0.0, "depuis": 0.0, "attente": 0.0})
+    depuis, paye = {}, 0.0
+    for r in facture["reglements"]:
+        m = float(r["montant"])
+        if r["etat"] == "encaisse" and str(r["date"])[:10] <= fin:
+            r["quand"] = "annee"
+            l[r["colonne"]] += m
+            paye += m
             if r.get("perte"):
-                t["perte"] += m
-    return {k: (round(v, 3) if isinstance(v, float) else v) for k, v in t.items()}
+                l["perte"] += m
+        elif r["etat"] == "encaisse":
+            r["quand"] = "depuis"
+            l["depuis"] += m
+            cle = "%s|%s" % (r["colonne"], str(r["date"])[:4])
+            depuis[cle] = depuis.get(cle, 0.0) + m
+        else:
+            r["quand"] = "du"
+            if r["etat"] == "en_attente":
+                l["attente"] += m
+    l["dette"] = l["ttc"] - paye
+    l["du"] = l["dette"] - l["depuis"]
+    l = {k: round(v, 3) for k, v in l.items()}
+    l["depuis_modes"] = {k: round(v, 3) for k, v in depuis.items()}
+    return l
 
 
-def pas_encore_paye(t: dict) -> float:
-    """Ce qui n'est pas payé : le reste dû, les dettes et les chèques / traites revenus impayés."""
-    return round(t["reste"] + t["dette"] + t["impaye"], 3)
+def cumuler(lignes: list, colonnes) -> dict:
+    """Additionne des factures déjà situées (`situer`) : un client, un fournisseur ou toute l'année."""
+    t = {c: 0.0 for c in colonnes}
+    t.update({"factures": 0, "ttc": 0.0, "perte": 0.0, "depuis": 0.0, "attente": 0.0, "dette": 0.0, "du": 0.0})
+    depuis = {}
+    for l in lignes:
+        t["factures"] += 1
+        for k in t:
+            if k != "factures":
+                t[k] += l[k]
+        for k, v in (l.get("depuis_modes") or {}).items():
+            depuis[k] = depuis.get(k, 0.0) + v
+    t = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in t.items()}
+    t["depuis_modes"] = {k: round(v, 3) for k, v in depuis.items()}
+    return t
+
+
+def cumuler_encaissements(reglements: list, colonnes) -> dict:
+    """Additionne des encaissements par colonne : [{"montant", "colonne"}] → {colonne: somme, "total"}."""
+    t = {c: 0.0 for c in colonnes}
+    t["total"] = 0.0
+    for r in reglements:
+        t[r["colonne"]] += float(r["montant"])
+        t["total"] += float(r["montant"])
+    return {k: round(v, 3) for k, v in t.items()}
 
 
 # ───────────────────────────── Dépenses ─────────────────────────────

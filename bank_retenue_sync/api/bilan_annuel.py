@@ -41,22 +41,15 @@ def ventes(annee):
 def achats(annee):
     """Les factures d'achat de l'année, fournisseur par fournisseur, et les dépenses par compte. Lecture seule."""
     _acces()
-    d = L.depenses(annee)
-    d.pop("detail", None)
-    return {"factures": L.par_tiers(annee, vente=False), "depenses": d}
+    return {"factures": L.par_tiers(annee, vente=False), "depenses": L.depenses(annee)}
 
 
 @frappe.whitelist()
-def detail_tiers(annee, tiers, vente=1):
-    """Les factures d'un client (ou d'un fournisseur) avec chaque règlement."""
+def detail_tiers(annee, tiers, vente=1, facture=None):
+    """Les factures d'un client (ou d'un fournisseur) avec chaque règlement ; `facture` pour n'en voir qu'une."""
     _acces()
-    return L.factures(annee, vente=bool(cint(vente)), tiers=tiers)
-
-
-@frappe.whitelist()
-def detail_depense(annee, compte):
-    _acces()
-    return L.depenses(annee, compte=compte)["detail"]
+    fs = L.factures(annee, vente=bool(cint(vente)), tiers=tiers)
+    return [f for f in fs if not facture or f["name"] == facture]
 
 
 @frappe.whitelist()

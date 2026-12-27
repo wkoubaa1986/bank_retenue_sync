@@ -74,15 +74,59 @@ def _suspens() -> set:
     return noms
 
 
-def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
-    """Les factures de l'année avec leurs règlements classés.
+def _reglements(lignes: list, vente: bool, suspens: set) -> list:
+    """Les lignes du grand livre des paiements (hors la facture elle-même) → règlements classés.
 
-    Rend [{"name", "date", "tiers", "nom", "ttc", "reste", "reglements": [{"date", "piece", "type", "libelle",
-    "montant", "colonne", "etat", "perte"}]}].
+    `lignes` : [{"facture", "voucher_type", "voucher_no", "date", "montant"}]. Rend la même liste, dans l'ordre, sous la
+    forme {"facture", "date", "piece", "type", "libelle", "montant", "colonne", "etat", "perte"}.
+
+    La date d'un chèque ou d'une traite encaissé est sa date BANCAIRE : à l'encaissement, le paiement est annulé puis
+    recopié à la date du relevé (server script « Traitement des encaissement »). C'est ce qui permet de dire
+    « encaissé en 2026 » pour une facture de 2025.
+    """
+    pe, je = {}, {}
+    compte = "paid_to" if vente else "paid_from"
+    for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Payment Entry"):
+        for p in frappe.db.sql(f"""select name, mode_of_payment, {compte} as compte, reference_no from `tabPayment Entry`
+                where name in %s""", (tuple(paquet),), as_dict=True):
+            pe[p.name] = p
+    partie = "Customer" if vente else "Supplier"
+    for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Journal Entry"):
+        for a in frappe.db.sql("""select je.name, je.cheque_no, je.user_remark, a.account, a.party_type
+                from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
+                where je.name in %s order by a.idx""", (tuple(paquet),), as_dict=True):
+            texte = (a.cheque_no or a.user_remark or "").strip()
+            x = je.setdefault(a.name, {"libelle": texte.splitlines()[0][:80] if texte else "", "comptes": []})
+            if a.party_type != partie and a.account not in x["comptes"]:
+                x["comptes"].append(a.account)
+    resultat = []
+    for l in lignes:
+        r = {"type": l["voucher_type"], "name": l["voucher_no"]}
+        if l["voucher_type"] == "Payment Entry":
+            p = pe.get(l["voucher_no"]) or {}
+            r.update({"mode": p.get("mode_of_payment"), "compte": p.get("compte")})
+            libelle = " ".join(x for x in (p.get("mode_of_payment"), p.get("reference_no")) if x)[:80]
+        elif l["voucher_type"] == "Journal Entry":
+            x = je.get(l["voucher_no"]) or {}
+            r["comptes"] = x.get("comptes") or []
+            libelle = x.get("libelle") or "Écriture"
+        else:
+            libelle = "Avoir"
+        c = R.classer_reglement(r, suspens, achat=not vente)
+        resultat.append({"facture": l["facture"], "date": str(l["date"]), "piece": l["voucher_no"], "type": l["voucher_type"],
+                         "libelle": libelle, "montant": round(-flt(l["montant"]), 3), **c})
+    return resultat
+
+
+def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
+    """Les factures de l'année, leurs règlements classés, et leur situation au 31 décembre (`regles.situer`).
+
+    Rend [{"name", "date", "tiers", "nom", "ttc", <colonnes>, "dette", "depuis", "du", "depuis_modes", "reglements"}].
     """
     debut, fin = bornes(annee)
     dt = "Sales Invoice" if vente else "Purchase Invoice"
     champ = "customer" if vente else "supplier"
+    colonnes = R.COLONNES_VENTE if vente else R.COLONNES_ACHAT
     cond, args = "", [debut, fin]
     if tiers:
         cond, args = f" and {champ} = %s", [debut, fin, tiers]
@@ -99,23 +143,6 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
             where delinked = 0 and against_voucher_type = %s and against_voucher_no in %s
             group by against_voucher_no, voucher_type, voucher_no""", (dt, tuple(paquet)), as_dict=True)
 
-    pe = {}
-    compte = "paid_to" if vente else "paid_from"
-    for paquet in _par_paquets(l.voucher_no for l in lignes if l.voucher_type == "Payment Entry"):
-        for p in frappe.db.sql(f"""select name, mode_of_payment, {compte} as compte, reference_no from `tabPayment Entry`
-                where name in %s""", (tuple(paquet),), as_dict=True):
-            pe[p.name] = p
-    je = {}
-    partie = "Customer" if vente else "Supplier"
-    for paquet in _par_paquets(l.voucher_no for l in lignes if l.voucher_type == "Journal Entry"):
-        for a in frappe.db.sql("""select je.name, je.cheque_no, je.user_remark, a.account, a.party_type
-                from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
-                where je.name in %s order by a.idx""", (tuple(paquet),), as_dict=True):
-            x = je.setdefault(a.name, {"libelle": (a.cheque_no or a.user_remark or "").strip().splitlines()[0][:80]
-                                       if (a.cheque_no or a.user_remark or "").strip() else "", "comptes": []})
-            if a.party_type != partie and a.account not in x["comptes"]:
-                x["comptes"].append(a.account)
-
     retenues = {}
     if not vente:
         for paquet in _par_paquets(par_nom):
@@ -124,35 +151,24 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
                     and parent in %s group by parent""", ("%etenue%", tuple(paquet)), as_dict=True):
                 retenues[t.parent] = flt(t.montant)
 
-    suspens = _suspens() if vente else set()
     for f in fs:
         f.update({"date": str(f.pop("posting_date")), "ttc": None, "reste": 0.0, "reglements": []})
+    autres = []
     for l in lignes:
         f = par_nom[l.facture]
         f["reste"] += flt(l.montant)
         if l.voucher_no == l.facture and l.voucher_type == dt:
             f["ttc"] = flt(f["ttc"]) + flt(l.montant)
-            continue
-        r = {"type": l.voucher_type, "name": l.voucher_no}
-        libelle = ""
-        if l.voucher_type == "Payment Entry":
-            p = pe.get(l.voucher_no) or {}
-            r.update({"mode": p.get("mode_of_payment"), "compte": p.get("compte")})
-            libelle = " ".join(x for x in (p.get("mode_of_payment"), p.get("reference_no")) if x)[:80]
-        elif l.voucher_type == "Journal Entry":
-            x = je.get(l.voucher_no) or {}
-            r["comptes"] = x.get("comptes") or []
-            libelle = x.get("libelle") or "Écriture"
         else:
-            libelle = "Avoir"
-        c = R.classer_reglement(r, suspens, achat=not vente)
-        f["reglements"].append({"date": str(l.date), "piece": l.voucher_no, "type": l.voucher_type, "libelle": libelle,
-                                "montant": round(-flt(l.montant), 3), **c})
+            autres.append(l)
+    for r in _reglements(autres, vente, _suspens() if vente else set()):
+        par_nom[r.pop("facture")]["reglements"].append(r)
+
     resultat = []
     for f in fs:
         if f["ttc"] is None:
             continue  # un avoir rattaché à une autre facture : il y figure comme règlement
-        if f.name in retenues and retenues[f.name]:
+        if retenues.get(f.name):
             # La retenue est déduite du net à payer de la facture d'achat : on la remet dans le TTC et dans sa colonne.
             f["ttc"] += retenues[f.name]
             f["reglements"].append({"date": f["date"], "piece": f.name, "type": "Retenue", "montant": round(retenues[f.name], 3),
@@ -160,33 +176,86 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
                                     "etat": "encaisse", "perte": False})
         f["ttc"], f["reste"] = round(f["ttc"], 3), round(f["reste"], 3)
         f["reglements"].sort(key=lambda r: (r["date"], r["piece"]))
+        f.update(R.situer(f, fin, colonnes))
         resultat.append(dict(f))
     return resultat
 
 
+def anterieurs(annee, vente: bool = True) -> list:
+    """Ce qui a été encaissé (ou payé) PENDANT l'année sur des factures des années précédentes.
+
+    Rend [{"name", "date" (de la facture), "tiers", "nom", <colonnes>, "total"}], une ligne par facture.
+    """
+    debut, fin = bornes(annee)
+    dt = "Sales Invoice" if vente else "Purchase Invoice"
+    champ = "customer" if vente else "supplier"
+    colonnes = R.COLONNES_VENTE if vente else R.COLONNES_ACHAT
+    lignes = frappe.db.sql(f"""select p.against_voucher_no as facture, p.voucher_type, p.voucher_no, min(p.posting_date) as date,
+            sum(p.amount) as montant, f.posting_date as date_facture, f.{champ} as tiers, f.{champ}_name as nom
+        from `tabPayment Ledger Entry` p join `tab{dt}` f on f.name = p.against_voucher_no
+        where p.delinked = 0 and p.against_voucher_type = %s and f.docstatus = 1 and f.posting_date < %s
+            and p.posting_date between %s and %s and p.voucher_no != p.against_voucher_no
+        group by p.against_voucher_no, p.voucher_type, p.voucher_no""", (dt, debut, debut, fin), as_dict=True)
+    infos = {l.facture: l for l in lignes}
+    par_facture = {}
+    for r in _reglements(lignes, vente, _suspens() if vente else set()):
+        if r["etat"] == "encaisse":
+            par_facture.setdefault(r["facture"], []).append(r)
+    resultat = []
+    for nom, regs in par_facture.items():
+        i = infos[nom]
+        c = R.cumuler_encaissements(regs, colonnes)
+        if abs(c["total"]) <= R.CENTIME:
+            continue
+        resultat.append({"name": nom, "date": str(i.date_facture), "tiers": i.tiers, "nom": i.nom or i.tiers, **c})
+    resultat.sort(key=lambda x: (x["date"], x["name"]))
+    return resultat
+
+
+def _grouper(lignes: list, cumul) -> list:
+    groupes, noms = {}, {}
+    for l in lignes:
+        groupes.setdefault(l["tiers"], []).append(l)
+        noms[l["tiers"]] = l["nom"] or l["tiers"]
+    resultat = []
+    for t, liste in groupes.items():
+        c = cumul(liste)
+        c.update({"tiers": t, "nom": noms[t]})
+        resultat.append(c)
+    return resultat
+
+
 def par_tiers(annee, vente: bool = True) -> dict:
+    """Tout l'onglet : factures de l'année (par tiers et une à une) et encaissements de l'année sur les années d'avant."""
     colonnes = R.COLONNES_VENTE if vente else R.COLONNES_ACHAT
     fs = factures(annee, vente)
-    groupes, noms = {}, {}
-    for f in fs:
-        groupes.setdefault(f["tiers"], []).append(f)
-        noms[f["tiers"]] = f["nom"] or f["tiers"]
-    lignes = []
-    for t, liste in groupes.items():
-        c = R.cumuler(liste, colonnes)
-        c.update({"tiers": t, "nom": noms[t], "pas_paye": R.pas_encore_paye(c)})
-        lignes.append(c)
+    lignes = _grouper(fs, lambda liste: R.cumuler(liste, colonnes))
     lignes.sort(key=lambda x: -x["ttc"])
     totaux = R.cumuler(fs, colonnes)
-    totaux["pas_paye"] = R.pas_encore_paye(totaux)
     totaux["tiers"] = len(lignes)
-    return {"colonnes": list(colonnes), "totaux": totaux, "lignes": lignes}
+    for f in fs:
+        f.pop("reglements", None)
+        f.pop("reste", None)
+
+    def somme(liste):
+        t = {c: round(sum(l[c] for l in liste), 3) for c in colonnes + ("total",)}
+        t["factures"] = len(liste)
+        return t
+
+    avant = anterieurs(annee, vente)
+    avant_tiers = _grouper(avant, somme)
+    avant_tiers.sort(key=lambda x: -x["total"])
+    return {"colonnes": list(colonnes), "totaux": totaux, "lignes": lignes, "factures": fs,
+            "avant": {"totaux": {**somme(avant), "tiers": len(avant_tiers)}, "lignes": avant_tiers, "factures": avant}}
 
 
 # ───────────────────────────── Dépenses ─────────────────────────────
 
 def _ecritures_de_charge(annee) -> list:
-    """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources"}]."""
+    """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources"}].
+
+    Règle du propriétaire (28/12/2026) : le compte « Dépenses non déclarées » n'entre pas dans les dépenses du bilan.
+    """
     debut, fin = bornes(annee)
     rows = frappe.db.sql("""select je.name, je.posting_date, je.cheque_no, je.user_remark, a.account, a.debit, a.credit,
             acc.account_type, acc.root_type
@@ -199,6 +268,8 @@ def _ecritures_de_charge(annee) -> list:
         e = par_je.setdefault(r.name, {"name": r.name, "date": str(r.posting_date), "charges": {}, "sources": {},
                                        "libelle": ((r.cheque_no or r.user_remark or "").strip().splitlines() or [""])[0][:90]})
         if r.root_type == "Expense":
+            if R.nom_compte(r.account) in R.COMPTES_HORS_DEPENSES:
+                continue
             e["charges"][r.account] = e["charges"].get(r.account, 0.0) + flt(r.debit) - flt(r.credit)
         else:
             s = R.source_du_compte(r.account, r.account_type, r.root_type)
@@ -206,9 +277,9 @@ def _ecritures_de_charge(annee) -> list:
     return [e for e in par_je.values() if any(abs(m) > R.CENTIME for m in e["charges"].values())]
 
 
-def depenses(annee, compte: str | None = None) -> dict:
-    """Les dépenses passées par écriture, par compte de charge, réparties selon ce qui les a payées."""
-    comptes, detail = {}, []
+def depenses(annee) -> dict:
+    """Les dépenses passées par écriture : par compte de charge et écriture par écriture, selon ce qui les a payées."""
+    comptes, ecritures = {}, []
     for e in _ecritures_de_charge(annee):
         for c, parts in R.repartir_depense(e["charges"], e["sources"]).items():
             montant = e["charges"][c]
@@ -221,9 +292,8 @@ def depenses(annee, compte: str | None = None) -> dict:
             x["total"] += montant
             for s, m in parts.items():
                 x[s] += m
-            if compte and c == compte:
-                detail.append({"date": e["date"], "piece": e["name"], "libelle": e["libelle"], "montant": round(montant, 3),
-                               "sources": [s for s, m in parts.items() if abs(m) > R.CENTIME]})
+            ecritures.append({"date": e["date"], "piece": e["name"], "libelle": e["libelle"], "compte": c,
+                              "total": round(montant, 3), **{s: round(parts.get(s, 0.0), 3) for s in R.SOURCES_DEPENSE}})
     lignes = sorted(comptes.values(), key=lambda x: -x["total"])
     totaux = {"ecritures": 0, "total": 0.0, **{s: 0.0 for s in R.SOURCES_DEPENSE}}
     for x in lignes:
@@ -232,7 +302,7 @@ def depenses(annee, compte: str | None = None) -> dict:
         for k in ("total",) + R.SOURCES_DEPENSE:
             x[k] = round(x[k], 3)
     totaux = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in totaux.items()}
-    return {"sources": list(R.SOURCES_DEPENSE), "lignes": lignes, "totaux": totaux, "detail": detail}
+    return {"sources": list(R.SOURCES_DEPENSE), "lignes": lignes, "totaux": totaux, "ecritures": ecritures}
 
 
 # ───────────────────────────── Stock d'après les factures ─────────────────────────────

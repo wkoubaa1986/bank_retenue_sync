@@ -64,21 +64,50 @@ class TestClassement(unittest.TestCase):
         self.assertEqual(R.en_suspens(pieces, 9999), {"A", "B", "C"})
 
 
-class TestCumul(unittest.TestCase):
-    def facture(self, ttc, reste, *regs):
-        return {"ttc": ttc, "reste": reste,
-                "reglements": [{"montant": m, "colonne": c, "etat": e, "perte": p} for m, c, e, p in regs]}
+class TestSituation(unittest.TestCase):
+    """La facture vue au 31 décembre de son année : ce qui n'est pas encaissé à cette date est une dette."""
+
+    def facture(self, ttc, *regs):
+        return {"ttc": ttc, "reglements": [{"date": d, "montant": m, "colonne": c, "etat": e, "perte": p} for d, m, c, e, p in regs]}
+
+    def test_sans_paiement_tout_est_dette(self):
+        l = R.situer(self.facture(500.0), "2025-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["dette"], l["du"], l["depuis"]), (500.0, 500.0, 0.0))
+
+    def test_cheque_encaisse_l_annee_suivante(self):
+        f = self.facture(1000.0, ("2025-11-02", 400.0, "especes", "encaisse", False),
+                         ("2026-01-15", 600.0, "cheque", "encaisse", False))
+        l = R.situer(f, "2025-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["especes"], l["cheque"]), (400.0, 0.0))             # le chèque n'est pas un encaissement de 2025
+        self.assertEqual((l["dette"], l["depuis"], l["du"]), (600.0, 600.0, 0.0))
+        self.assertEqual(l["depuis_modes"], {"cheque|2026": 600.0})             # … mais un encaissement de 2026, par chèque
+        self.assertEqual([r["quand"] for r in f["reglements"]], ["annee", "depuis"])
+
+    def test_dette_saisie_et_cheque_en_portefeuille(self):
+        f = self.facture(900.0, ("2026-03-01", 300.0, "dette", "dette", False), ("2026-12-24", 200.0, "cheque", "en_attente", False),
+                         ("2026-05-01", 100.0, "cheque", "impaye", False), ("2026-02-01", 300.0, "especes", "encaisse", True))
+        l = R.situer(f, "2026-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["especes"], l["perte"], l["cheque"]), (300.0, 300.0, 0.0))   # la perte compte comme des espèces
+        self.assertEqual((l["dette"], l["du"], l["attente"]), (600.0, 600.0, 200.0))
+
+    def test_acompte_de_l_annee_d_avant(self):
+        l = R.situer(self.facture(100.0, ("2024-12-20", 100.0, "virement", "encaisse", False)), "2025-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["virement"], l["dette"]), (100.0, 0.0))
 
     def test_le_ttc_se_retrouve(self):
-        fs = [self.facture(1000, 100, (500, "especes", "encaisse", False), (300, "cheque", "en_attente", False),
-                           (100, "dette", "dette", False)),
-              self.facture(200, 0, (50, "especes", "encaisse", True), (150, "cheque", "impaye", False))]
-        t = R.cumuler(fs, R.COLONNES_VENTE)
-        self.assertEqual(t["factures"], 2)
-        self.assertEqual((t["especes"], t["cheque"], t["dette"], t["reste"], t["perte"]), (550, 450, 100, 100, 50))
-        self.assertEqual((t["encaisse"], t["en_attente"], t["impaye"]), (550, 300, 150))
-        self.assertAlmostEqual(sum(t[c] for c in R.COLONNES_VENTE) + t["dette"] + t["reste"], t["ttc"])
-        self.assertEqual(R.pas_encore_paye(t), 350)                             # reste 100 + dette 100 + impayé 150
+        fs = [self.facture(1000.0, ("2025-02-01", 500.0, "especes", "encaisse", False), ("2026-02-01", 300.0, "cheque", "encaisse", False)),
+              self.facture(200.0, ("2025-03-01", 50.0, "especes", "encaisse", True), ("2026-03-01", 100.0, "virement", "encaisse", False)),
+              self.facture(80.0)]
+        t = R.cumuler([R.situer(f, "2025-12-31", R.COLONNES_VENTE) for f in fs], R.COLONNES_VENTE)
+        self.assertEqual((t["factures"], t["ttc"], t["especes"], t["perte"]), (3, 1280.0, 550.0, 50.0))
+        self.assertEqual((t["dette"], t["depuis"], t["du"]), (730.0, 400.0, 330.0))
+        self.assertEqual(t["depuis_modes"], {"cheque|2026": 300.0, "virement|2026": 100.0})
+        self.assertAlmostEqual(sum(t[c] for c in R.COLONNES_VENTE) + t["dette"], t["ttc"])
+
+    def test_encaissements_des_annees_d_avant(self):
+        t = R.cumuler_encaissements([{"montant": 300.0, "colonne": "cheque"}, {"montant": 100.0, "colonne": "virement"},
+                                     {"montant": 50.0, "colonne": "cheque"}], R.COLONNES_VENTE)
+        self.assertEqual((t["cheque"], t["virement"], t["especes"], t["total"]), (350.0, 100.0, 0.0, 450.0))
 
 
 class TestDepenses(unittest.TestCase):

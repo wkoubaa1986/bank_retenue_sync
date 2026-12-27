@@ -39,15 +39,20 @@ class BilanAnnuel {
     this.cache = {};
     this.filtre_stock = "tous";
     this.limite = 200;
+    this.vue = { ventes: "tiers", achats: "tiers", depenses: "comptes" };   // par client / facture par facture
+    this.q = { ventes: "", achats: "", depenses: "" };
+    this.lim = { ventes: 300, achats: 300, depenses: 300 };
     this.$root.on("click", ".ba-onglet", (ev) => this.aller($(ev.currentTarget).attr("data-onglet")));
     this.$root.on("change", ".ba-annee", (ev) => { this.annee = $(ev.currentTarget).val(); this.cache = {}; this.aller(this.onglet); });
     this.$root.on("click", "tr.ligne[data-tiers]", (ev) => this.detail_tiers($(ev.currentTarget)));
     this.$root.on("click", "tr.ligne[data-compte]", (ev) => this.detail_depense($(ev.currentTarget)));
     this.$root.on("click", "tr.ligne[data-article]", (ev) => this.detail_article($(ev.currentTarget)));
-    this.$root.on("input", ".ba-cherche", frappe.utils.debounce((ev) => this.chercher($(ev.currentTarget)), 200));
+    this.$root.on("input", ".ba-cherche", frappe.utils.debounce((ev) => this.chercher($(ev.currentTarget)), 250));
+    this.$root.on("click", ".ba-vue", (ev) => { const $b = $(ev.currentTarget), z = $b.attr("data-zone"); this.vue[z] = $b.attr("data-vue"); this.lim[z] = 300; this.repeindre(z); });
+    this.$root.on("click", '[data-action="suite"]', (ev) => { const z = $(ev.currentTarget).attr("data-zone"); this.lim[z] += 600; this.repeindre(z); });
     this.$root.on("click", '[data-action="exporter"]', (ev) => this.exporter($(ev.currentTarget).attr("data-quoi")));
     this.$root.on("click", '[data-action="stock-initial"]', () => this.saisir_stock_initial());
-    this.$root.on("click", ".ba-filtre", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
+    this.$root.on("click", ".ba-filtre[data-filtre]", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
     this.$root.on("click", '[data-action="plus"]', () => { this.limite += 400; this.peindre_stock(); });
     this.$root.on("change", ".ba-import input[type=checkbox]", (ev) => this.cocher_import($(ev.currentTarget).closest(".ba-import")));
     this.$root.on("click", '[data-action="retenir"]', (ev) => this.retenir($(ev.currentTarget).closest(".ba-import"), false));
@@ -101,81 +106,150 @@ class BilanAnnuel {
       <b>${ba_dt(t[c])}</b>${c === "especes" && !ba_nul(t.perte) ? ` <span class="text-muted">(${__("dont pertes de non-paiement {0}", [ba_dt(t.perte)])})</span>` : ""}</span>`).join("")}</div>`;
   }
 
-  // ─────────────── Ventes ───────────────
-  peindre_ventes() {
-    const d = this.cache.ventes, t = d.totaux;
-    const cols = ["especes", "cheque", "traite", "virement", "carte", "retenue"];
-    const divers = (l) => (l.avoir || 0) + (l.autre || 0);
-    const ligne = (l, total) => `<tr class="${total ? "total" : "ligne"}" ${total ? "" : `data-tiers="${ba_esc(l.tiers)}" data-vente="1" data-cherche="${ba_esc((l.nom + " " + l.tiers).toLowerCase())}"`}>
-      <td>${total ? __("Total · {0} clients", [t.tiers]) : ba_esc(l.nom)}</td><td>${l.factures}</td>${ba_td(l.ttc)}
-      ${cols.map((c) => ba_td(l[c])).join("")}${ba_td(divers(l))}${ba_td(l.en_attente, "attente")}${ba_td(l.pas_paye, "alerte")}</tr>`;
-    this.$corps.html(`
-      <div class="ba-cartes">
-        ${this.carte(__("Facturé TTC en {0}", [this.annee]), ba_dt(t.ttc), __("{0} factures · {1} clients", [t.factures, t.tiers]), "bleu")}
-        ${this.carte(__("Encaissé"), ba_dt(t.encaisse), __("pertes comptées comme espèces"), "vert")}
-        ${this.carte(__("En attente d’encaissement"), ba_dt(t.en_attente), __("chèques et traites en portefeuille, cartes, partenaire"), "orange")}
-        ${this.carte(__("Pas encore payé"), ba_dt(t.pas_paye), __("reste dû {0} · dettes {1} · impayés {2}", [ba_dt(t.reste), ba_dt(t.dette), ba_dt(t.impaye)]), "rouge")}
-      </div>
-      ${this.modes(t, d.colonnes)}
-      <div class="ba-outils">
-        <input type="search" class="form-control ba-cherche" placeholder="${__("Chercher un client")}">
-        <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="ventes">⬇ ${__("Exporter (Excel)")}</button>
-        <span class="ba-note" style="margin:0">${__("Touchez un client pour voir ses factures et chaque paiement.")}</span>
-      </div>
-      <div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Client")}</th><th>${__("Factures")}</th><th>${__("TTC")}</th>
-        ${cols.map((c) => `<th>${BA_MODES[c]}</th>`).join("")}<th>${__("Avoir / autre")}</th><th>${__("En attente")}</th><th>${__("Pas payé")}</th></tr></thead>
-        <tbody>${ligne(t, true)}${d.lignes.map((l) => ligne(l)).join("")}</tbody></table></div>`);
+  // ─────────────── Ventes, achats : factures et règlements ───────────────
+  finie() { return +this.annee < new Date().getFullYear(); }
+
+  mots(vente) {
+    const fin = this.finie() ? __("au 31/12/{0}", [this.annee]) : __("à ce jour");
+    return vente
+      ? { tiers: __("Client"), tous: __("clients"), paye: __("Encaissé {0}", [fin]), dette: __("Dette {0}", [fin]), depuis: __("dont encaissé depuis"),
+          du: __("toujours dû"), avant: __("Encaissé en {0} sur des factures d’avant", [this.annee]), cherche: __("Chercher un client ou une facture") }
+      : { tiers: __("Fournisseur"), tous: __("fournisseurs"), paye: __("Payé {0}", [fin]), dette: __("Reste à payer {0}", [fin]), depuis: __("dont payé depuis"),
+          du: __("toujours à payer"), avant: __("Payé en {0} sur des factures d’avant", [this.annee]), cherche: __("Chercher un fournisseur ou une facture") };
   }
 
+  colonnes(vente) {
+    return vente
+      ? { modes: ["especes", "cheque", "traite", "virement", "carte", "retenue"], divers: ["avoir", "autre"], titre: __("Avoir / autre") }
+      : { modes: ["virement", "cheque", "especes", "traite", "retenue", "ecriture"], divers: ["carte", "avoir"], titre: __("Carte / avoir") };
+  }
+
+  depuis_texte(l) {
+    return Object.entries(l.depuis_modes || {}).filter(([, v]) => !ba_nul(v))
+      .map(([k, v]) => { const [mode, an] = k.split("|"); return `${BA_MODES[mode] || mode} ${an} : ${ba_dt(v)}`; }).join(" · ");
+  }
+
+  filtrer(liste, q) {
+    if (!q) return liste;
+    return liste.filter((l) => ((l.nom || "") + " " + (l.tiers || "") + " " + (l.name || "") + " " + (l.libelle || "") + " " + (l.compte || "") + " " + (l.piece || "")).toLowerCase().includes(q));
+  }
+
+  vues(zone, un, plusieurs) {
+    return `<div class="ba-filtres">${[[un[0], un[1]], [plusieurs[0], plusieurs[1]]].map(([v, t]) =>
+      `<button type="button" class="ba-filtre ba-vue ${this.vue[zone] === v ? "actif" : ""}" data-zone="${zone}" data-vue="${v}">${t}</button>`).join("")}</div>`;
+  }
+
+  // Les deux tableaux d'un onglet de factures : celles de l'année, puis les encaissements sur les années d'avant.
+  tables_factures(zone) {
+    const vente = zone === "ventes", d = vente ? this.cache.ventes : this.cache.achats.factures;
+    const m = this.mots(vente), c = this.colonnes(vente), t = d.totaux, par_facture = this.vue[zone] === "factures";
+    const divers = (l) => c.divers.reduce((x, k) => x + (l[k] || 0), 0);
+    const source = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]);
+    const vues = source.slice(0, this.lim[zone]);
+    const tete = par_facture ? `<th>${__("Facture")}</th><th>${__("Date")}</th><th style="text-align:left">${m.tiers}</th>` : `<th>${m.tiers}</th><th>${__("Factures")}</th>`;
+    const debut = (l) => par_facture
+      ? `<td style="white-space:nowrap"><b>${ba_esc(l.name)}</b></td><td>${ba_jour(l.date)}</td><td style="text-align:left;white-space:normal">${ba_esc(l.nom)}</td>`
+      : `<td>${ba_esc(l.nom)}</td><td>${l.factures}</td>`;
+    const ligne = (l) => `<tr class="ligne" data-tiers="${ba_esc(l.tiers)}" data-vente="${vente ? 1 : 0}" ${par_facture ? `data-facture="${ba_esc(l.name)}"` : ""}>
+      ${debut(l)}${ba_td(l.ttc)}${c.modes.map((k) => ba_td(l[k])).join("")}${ba_td(divers(l))}${ba_td(l.dette, "alerte")}
+      <td class="${ba_nul(l.depuis) ? "zero" : "attente"}" title="${ba_esc(this.depuis_texte(l))}">${ba_nul(l.depuis) ? "–" : ba_dt(l.depuis)}${par_facture && !ba_nul(l.depuis) ? ` <span class="text-muted" style="font-weight:400">${ba_esc(this.depuis_texte(l).replace(/ : [^·]*/g, ""))}</span>` : ""}</td></tr>`;
+    const total = `<tr class="total"><td colspan="${par_facture ? 3 : 1}">${__("Total · {0} factures · {1} {2}", [t.factures, t.tiers, m.tous])}</td>${par_facture ? "" : `<td>${t.factures}</td>`}
+      ${ba_td(t.ttc)}${c.modes.map((k) => ba_td(t[k])).join("")}${ba_td(divers(t))}${ba_td(t.dette, "alerte")}${ba_td(t.depuis, "attente")}</tr>`;
+    const suite = (n, tout) => (tout > n ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="suite" data-zone="${zone}">${__("Afficher la suite ({0} sur {1})", [n, tout])}</button></div>` : "");
+
+    const a = d.avant, ta = a.totaux;
+    const src_a = this.filtrer(par_facture ? a.factures : a.lignes, this.q[zone]);
+    const ligne_a = (l) => `<tr class="${par_facture ? "ligne" : ""}" ${par_facture ? `data-tiers="${ba_esc(l.tiers)}" data-vente="${vente ? 1 : 0}" data-facture="${ba_esc(l.name)}" data-annee="${String(l.date).slice(0, 4)}"` : ""}>
+      ${debut(l)}${c.modes.map((k) => ba_td(l[k])).join("")}${ba_td(divers(l))}${ba_td(l.total)}</tr>`;
+    return `<div class="ba-defile"><table class="ba-table"><thead><tr>${tete}<th>${__("TTC")}</th>
+        ${c.modes.map((k) => `<th>${BA_MODES[k]}</th>`).join("")}<th>${c.titre}</th><th>${m.dette}</th><th>${m.depuis}</th></tr></thead>
+        <tbody>${total}${vues.map(ligne).join("") || `<tr><td colspan="14" class="ba-vide">${__("Rien ne correspond.")}</td></tr>`}</tbody></table></div>
+      ${suite(vues.length, source.length)}
+      <div class="ba-titre">${m.avant}</div>
+      <div class="ba-note">${vente ? __("Ces encaissements soldent des dettes des années précédentes : ils ne font pas partie des factures de {0}.", [this.annee])
+        : __("Ces paiements soldent des factures des années précédentes : ils ne font pas partie des factures de {0}.", [this.annee])}
+        <button type="button" class="btn btn-default btn-xs" data-action="exporter" data-quoi="${zone}-avant">⬇ ${__("Exporter")}</button></div>
+      ${a.factures.length ? `<div class="ba-defile"><table class="ba-table"><thead><tr>${tete}
+        ${c.modes.map((k) => `<th>${BA_MODES[k]}</th>`).join("")}<th>${c.titre}</th><th>${__("Total")}</th></tr></thead>
+        <tbody><tr class="total"><td colspan="${par_facture ? 3 : 1}">${__("Total · {0} factures", [ta.factures])}</td>${par_facture ? "" : `<td>${ta.factures}</td>`}
+          ${c.modes.map((k) => ba_td(ta[k])).join("")}${ba_td(divers(ta))}${ba_td(ta.total)}</tr>
+          ${src_a.map(ligne_a).join("")}</tbody></table></div>` : `<div class="ba-note">${__("Rien cette année.")}</div>`}`;
+  }
+
+  bloc_factures(zone) {
+    const vente = zone === "ventes", d = vente ? this.cache.ventes : this.cache.achats.factures, t = d.totaux, m = this.mots(vente);
+    const paye = t.ttc - t.dette, depuis = this.depuis_texte(t);
+    return `<div class="ba-cartes">
+        ${this.carte(vente ? __("Facturé TTC en {0}", [this.annee]) : __("Factures d’achat TTC en {0}", [this.annee]), ba_dt(t.ttc), __("{0} factures · {1} {2}", [t.factures, t.tiers, m.tous]), "bleu")}
+        ${this.carte(m.paye, ba_dt(paye), vente ? __("pertes de non-paiement comptées comme espèces") : __("dont retenue à la source {0}", [ba_dt(t.retenue)]), "vert")}
+        ${this.carte(m.dette, ba_dt(t.dette), ba_nul(t.depuis) ? (ba_nul(t.attente) ? "" : __("dont chèques, traites et cartes pas encore encaissés {0}", [ba_dt(t.attente)]))
+          : `${m.depuis.replace(/^dont /, "")} ${ba_dt(t.depuis)} · ${m.du} ${ba_dt(t.du)}`, ba_nul(t.dette) ? "" : "rouge")}
+        ${this.carte(m.avant, ba_dt(d.avant.totaux.total), __("{0} factures", [d.avant.totaux.factures]), "orange")}
+      </div>
+      ${this.modes(t, d.colonnes)}
+      ${depuis ? `<div class="ba-note">${vente ? __("Dette de {0} encaissée depuis", [this.annee]) : __("Reste de {0} payé depuis", [this.annee])} — ${ba_esc(depuis)}</div>` : ""}
+      <div class="ba-outils">
+        ${this.vues(zone, ["tiers", vente ? __("Par client") : __("Par fournisseur")], ["factures", __("Facture par facture")])}
+        <input type="search" class="form-control ba-cherche" data-zone="${zone}" placeholder="${m.cherche}" value="${ba_esc(this.q[zone])}">
+        <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="${zone}">⬇ ${__("Exporter (Excel)")}</button>
+      </div>
+      <div class="ba-note">${vente ? __("Une facture sans paiement, une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année. Touchez une ligne pour voir chaque paiement.")
+        : __("« Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}</div>
+      <div class="ba-zone" data-zone="${zone}">${this.tables_factures(zone)}</div>`;
+  }
+
+  peindre_ventes() { this.$corps.html(this.bloc_factures("ventes")); }
+
   // ─────────────── Achats et dépenses ───────────────
+  table_depenses() {
+    const dep = this.cache.achats.depenses, td = dep.totaux, sources = dep.sources, par_ecriture = this.vue.depenses === "ecritures";
+    const nom = (c) => String(c).replace(/ - [^-]+$/, "");
+    const source = this.filtrer(par_ecriture ? dep.ecritures : dep.lignes, this.q.depenses);
+    const vues = source.slice(0, this.lim.depenses);
+    const ligne = (l) => par_ecriture
+      ? `<tr><td>${ba_jour(l.date)}</td><td><a href="/app/journal-entry/${encodeURIComponent(l.piece)}" target="_blank">${ba_esc(l.piece)}</a></td>
+          <td style="text-align:left;white-space:normal">${ba_esc(l.libelle)}</td><td style="text-align:left">${ba_esc(nom(l.compte))}</td>${ba_td(l.total)}${sources.map((s) => ba_td(l[s])).join("")}</tr>`
+      : `<tr class="ligne" data-compte="${ba_esc(l.compte)}"><td>${ba_esc(nom(l.compte))}</td><td>${l.ecritures}</td>${ba_td(l.total)}${sources.map((s) => ba_td(l[s])).join("")}</tr>`;
+    return `<div class="ba-defile"><table class="ba-table"><thead><tr>${par_ecriture
+        ? `<th>${__("Date")}</th><th>${__("Écriture")}</th><th style="text-align:left">${__("Libellé")}</th><th style="text-align:left">${__("Compte de charge")}</th>`
+        : `<th>${__("Compte de charge")}</th><th>${__("Lignes")}</th>`}<th>${__("Total")}</th>${sources.map((s) => `<th>${BA_SOURCES[s]}</th>`).join("")}</tr></thead>
+      <tbody><tr class="total"><td colspan="${par_ecriture ? 4 : 1}">${__("Total · {0} lignes d’écriture", [td.ecritures])}</td>${par_ecriture ? "" : `<td>${td.ecritures}</td>`}
+        ${ba_td(td.total)}${sources.map((s) => ba_td(td[s])).join("")}</tr>${vues.map(ligne).join("")}</tbody></table></div>
+      ${source.length > vues.length ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="suite" data-zone="depenses">${__("Afficher la suite ({0} sur {1})", [vues.length, source.length])}</button></div>` : ""}`;
+  }
+
   peindre_achats() {
-    const d = this.cache.achats, f = d.factures, t = f.totaux, dep = d.depenses, td = dep.totaux;
-    const cols = ["virement", "cheque", "especes", "traite", "retenue", "ecriture"];
-    const paye = t.ttc - t.reste;
-    const ligne = (l, total) => `<tr class="${total ? "total" : "ligne"}" ${total ? "" : `data-tiers="${ba_esc(l.tiers)}" data-vente="0" data-cherche="${ba_esc((l.nom + " " + l.tiers).toLowerCase())}"`}>
-      <td>${total ? __("Total · {0} fournisseurs", [t.tiers]) : ba_esc(l.nom)}</td><td>${l.factures}</td>${ba_td(l.ttc)}
-      ${cols.map((c) => ba_td(l[c])).join("")}${ba_td((l.carte || 0) + (l.avoir || 0))}${ba_td(l.reste, "alerte")}</tr>`;
-    const sources = dep.sources;
-    const ligne_dep = (l, total) => `<tr class="${total ? "total" : "ligne"}" ${total ? "" : `data-compte="${ba_esc(l.compte)}"`}>
-      <td>${total ? __("Total") : ba_esc(String(l.compte).replace(/ - [^-]+$/, ""))}</td><td>${l.ecritures}</td>${ba_td(l.total)}
-      ${sources.map((s) => ba_td(l[s])).join("")}</tr>`;
+    const td = this.cache.achats.depenses.totaux;
     this.$corps.html(`
       <div class="ba-titre">${__("Factures d’achat")}</div>
-      <div class="ba-cartes">
-        ${this.carte(__("Factures d’achat TTC en {0}", [this.annee]), ba_dt(t.ttc), __("{0} factures · {1} fournisseurs", [t.factures, t.tiers]), "bleu")}
-        ${this.carte(__("Payé"), ba_dt(paye), __("dont retenue à la source {0}", [ba_dt(t.retenue)]), "vert")}
-        ${this.carte(__("Reste à payer"), ba_dt(t.reste), "", ba_nul(t.reste) ? "" : "rouge")}
-      </div>
-      ${this.modes(t, f.colonnes)}
-      <div class="ba-outils">
-        <input type="search" class="form-control ba-cherche" placeholder="${__("Chercher un fournisseur")}">
-        <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="achats">⬇ ${__("Exporter (Excel)")}</button>
-      </div>
-      <div class="ba-note">${__("« Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez un fournisseur pour le détail.")}</div>
-      <div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Fournisseur")}</th><th>${__("Factures")}</th><th>${__("TTC")}</th>
-        ${cols.map((c) => `<th>${BA_MODES[c]}</th>`).join("")}<th>${__("Carte / avoir")}</th><th>${__("Reste")}</th></tr></thead>
-        <tbody>${ligne(t, true)}${f.lignes.map((l) => ligne(l)).join("")}</tbody></table></div>
-
+      ${this.bloc_factures("achats")}
       <div class="ba-titre">${__("Dépenses passées par écriture")}</div>
       <div class="ba-cartes">
         ${this.carte(__("Dépenses en {0}", [this.annee]), ba_dt(td.total), __("{0} lignes d’écriture", [td.ecritures]), "bleu")}
         ${this.carte(__("Payées en espèces"), ba_dt(td.especes), "", "")}
         ${this.carte(__("Payées par la banque"), ba_dt(td.banque), __("carte : {0}", [ba_dt(td.carte)]), "")}
       </div>
-      <div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="depenses">⬇ ${__("Exporter (Excel)")}</button></div>
-      <div class="ba-note">${__("Tous les comptes de charge touchés par une écriture, sans rien écarter. « Autre » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
-      <div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Compte de charge")}</th><th>${__("Lignes")}</th><th>${__("Total")}</th>
-        ${sources.map((s) => `<th>${BA_SOURCES[s]}</th>`).join("")}</tr></thead>
-        <tbody>${ligne_dep(td, true)}${dep.lignes.map((l) => ligne_dep(l)).join("")}</tbody></table></div>`);
+      <div class="ba-outils">
+        ${this.vues("depenses", ["comptes", __("Par compte")], ["ecritures", __("Écriture par écriture")])}
+        <input type="search" class="form-control ba-cherche" data-zone="depenses" placeholder="${__("Chercher un compte ou un libellé")}" value="${ba_esc(this.q.depenses)}">
+        <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="depenses">⬇ ${__("Exporter (Excel)")}</button>
+      </div>
+      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». « Autre » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
+      <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>`);
+  }
+
+  repeindre(zone) {
+    this.$corps.find(`.ba-vue[data-zone="${zone}"]`).each((i, b) => $(b).toggleClass("actif", $(b).attr("data-vue") === this.vue[zone]));
+    this.$corps.find(`.ba-zone[data-zone="${zone}"]`).html(zone === "depenses" ? this.table_depenses() : this.tables_factures(zone));
   }
 
   chercher($champ) {
     const q = ($champ.val() || "").trim().toLowerCase();
     if (this.onglet === "stock") { this.recherche_stock = q; this.limite = 200; return this.peindre_table_stock(); }
-    this.$corps.find("tr.ba-detail").remove();
-    $champ.closest(".ba-outils").nextAll(".ba-defile").first().find("tr.ligne").each(function () {
-      $(this).toggle(!q || ($(this).attr("data-cherche") || "").includes(q));
-    });
+    const zone = $champ.attr("data-zone");
+    this.q[zone] = q;
+    this.lim[zone] = 300;
+    this.repeindre(zone);
   }
 
   ouvrir($ligne, colonnes) {
@@ -187,28 +261,35 @@ class BilanAnnuel {
   }
 
   async detail_tiers($ligne) {
-    const $td = this.ouvrir($ligne, $ligne.children().length);
+    const $td = this.ouvrir($ligne, 16);
     if (!$td) return;
     const vente = $ligne.attr("data-vente") === "1" ? 1 : 0;
-    const fs = (await frappe.call({ method: BA_API + "detail_tiers", args: { annee: this.annee, tiers: $ligne.attr("data-tiers"), vente } })).message || [];
+    const annee = $ligne.attr("data-annee") || this.annee;
+    const fs = (await frappe.call({ method: BA_API + "detail_tiers", args: { annee, tiers: $ligne.attr("data-tiers"), vente, facture: $ligne.attr("data-facture") || "" } })).message || [];
     const doc = vente ? "sales-invoice" : "purchase-invoice";
+    const fin = +annee < new Date().getFullYear() ? __("au 31/12/{0}", [annee]) : __("à ce jour");
+    const pastille = (r) => {
+      if (r.quand === "annee") return `<span class="ba-pastille encaisse">${vente ? __("encaissé") : __("payé")}</span>`;
+      if (r.quand === "depuis") return `<span class="ba-pastille en_attente">${vente ? __("encaissé en {0} : dette de {1}", [String(r.date).slice(0, 4), annee]) : __("payé en {0}", [String(r.date).slice(0, 4)])}</span>`;
+      return `<span class="ba-pastille dette">${r.etat === "en_attente" ? __("pas encore encaissé : dette") : r.etat === "impaye" ? __("impayé : dette") : __("dette")}</span>`;
+    };
     $td.html(fs.map((f) => `<div class="ba-facture">
       <div class="tete"><a href="/app/${doc}/${encodeURIComponent(f.name)}" target="_blank"><b>${ba_esc(f.name)}</b></a>
         <span>${ba_jour(f.date)}</span><span><b>${ba_dt(f.ttc)}</b> ${__("TTC")}</span>
-        ${ba_nul(f.reste) ? "" : `<span class="ba-pastille reste">${__("reste dû {0}", [ba_dt(f.reste)])}</span>`}</div>
+        ${ba_nul(f.dette) ? "" : `<span class="ba-pastille reste">${vente ? __("dette {0} : {1}", [fin, ba_dt(f.dette)]) : __("reste à payer {0} : {1}", [fin, ba_dt(f.dette)])}</span>`}</div>
       ${f.reglements.map((r) => `<div class="regl"><span>${ba_jour(r.date)}</span><span>${BA_MODES[r.colonne] || ba_esc(r.colonne)}${r.perte ? ` (${vente ? __("perte de non-paiement") : __("écart d’arrondi")})` : ""}</span>
-        <b>${ba_dt(r.montant)}</b>${vente || r.etat !== "encaisse" ? `<span class="ba-pastille ${r.etat}">${BA_ETATS[r.etat]}</span>` : ""}
-        <span class="text-muted">${ba_esc(r.libelle)} · ${ba_esc(r.piece)}</span></div>`).join("")
-        || `<div class="regl text-muted">${__("Aucun paiement rattaché à cette facture.")}</div>`}</div>`).join("")
+        <b>${ba_dt(r.montant)}</b>${pastille(r)}<span class="text-muted">${ba_esc(r.libelle)} · ${ba_esc(r.piece)}</span></div>`).join("")
+        || `<div class="regl"><span class="ba-pastille dette">${vente ? __("aucun paiement : dette") : __("aucun paiement")}</span></div>`}</div>`).join("")
       || `<span class="text-muted">${__("Aucune facture.")}</span>`);
   }
 
-  async detail_depense($ligne) {
-    const $td = this.ouvrir($ligne, $ligne.children().length);
+  detail_depense($ligne) {
+    const $td = this.ouvrir($ligne, 8);
     if (!$td) return;
-    const ls = (await frappe.call({ method: BA_API + "detail_depense", args: { annee: this.annee, compte: $ligne.attr("data-compte") } })).message || [];
-    $td.html(ls.map((l) => `<div class="ba-facture"><div class="tete"><span>${ba_jour(l.date)}</span><b>${ba_dt(l.montant)}</b>
-      <span>${ba_esc(l.libelle)}</span>${l.sources.map((s) => `<span class="ba-pastille gris">${BA_SOURCES[s]}</span>`).join("")}
+    const compte = $ligne.attr("data-compte");
+    const ls = this.cache.achats.depenses.ecritures.filter((l) => l.compte === compte);
+    $td.html(ls.map((l) => `<div class="ba-facture"><div class="tete"><span>${ba_jour(l.date)}</span><b>${ba_dt(l.total)}</b>
+      <span>${ba_esc(l.libelle)}</span>${Object.keys(BA_SOURCES).filter((s) => !ba_nul(l[s])).map((s) => `<span class="ba-pastille gris">${BA_SOURCES[s]}</span>`).join("")}
       <a href="/app/journal-entry/${encodeURIComponent(l.piece)}" target="_blank" class="text-muted">${ba_esc(l.piece)}</a></div></div>`).join(""));
   }
 
@@ -364,14 +445,23 @@ class BilanAnnuel {
   exporter(quoi) {
     const n = (x) => String(Math.round((+x || 0) * 1000) / 1000).replace(".", ",");
     let titres = [], lignes = [];
-    if (quoi === "ventes" || quoi === "achats") {
-      const d = quoi === "ventes" ? this.cache.ventes : this.cache.achats.factures;
-      titres = [quoi === "ventes" ? "Client" : "Fournisseur", "Factures", "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", "Dettes", "Reste dû", "Encaissé", "En attente", "Impayé", "Pas encore payé"];
-      lignes = d.lignes.map((l) => [l.nom, l.factures, n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.dette), n(l.reste), n(l.encaisse), n(l.en_attente), n(l.impaye), n(l.pas_paye)]);
+    const zone = quoi.replace("-avant", "");
+    if (zone === "ventes" || zone === "achats") {
+      const vente = zone === "ventes", d = vente ? this.cache.ventes : this.cache.achats.factures, m = this.mots(vente);
+      const par_facture = this.vue[zone] === "factures";
+      const debut_t = par_facture ? ["Facture", "Date", m.tiers] : [m.tiers, "Factures"];
+      const debut = (l) => (par_facture ? [l.name, l.date, l.nom] : [l.nom, l.factures]);
+      if (quoi.endsWith("-avant")) {
+        titres = [...debut_t, ...d.colonnes.map((c) => BA_MODES[c]), "Total"];
+        lignes = (par_facture ? d.avant.factures : d.avant.lignes).map((l) => [...debut(l), ...d.colonnes.map((c) => n(l[c])), n(l.total)]);
+      } else {
+        titres = [...debut_t, "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", m.dette, m.depuis, m.du, "Détail depuis"];
+        lignes = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]).map((l) => [...debut(l), n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.dette), n(l.depuis), n(l.du), this.depuis_texte(l)]);
+      }
     } else if (quoi === "depenses") {
-      const d = this.cache.achats.depenses;
-      titres = ["Compte de charge", "Lignes", "Total", ...d.sources.map((s) => BA_SOURCES[s])];
-      lignes = d.lignes.map((l) => [l.compte, l.ecritures, n(l.total), ...d.sources.map((s) => n(l[s]))]);
+      const d = this.cache.achats.depenses, par_ecriture = this.vue.depenses === "ecritures";
+      titres = [...(par_ecriture ? ["Date", "Écriture", "Libellé", "Compte de charge"] : ["Compte de charge", "Lignes"]), "Total", ...d.sources.map((s) => BA_SOURCES[s])];
+      lignes = this.filtrer(par_ecriture ? d.ecritures : d.lignes, this.q.depenses).map((l) => [...(par_ecriture ? [l.date, l.piece, l.libelle, l.compte] : [l.compte, l.ecritures]), n(l.total), ...d.sources.map((s) => n(l[s]))]);
     } else {
       titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté sortie", "Qté finale", "Coût moyen", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
       lignes = this.lignes_stock().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_initiale), n(l.qty_entree), n(l.qty_sortie), n(l.qty_finale),
@@ -381,7 +471,7 @@ class BilanAnnuel {
     const csv = "\ufeff" + [titres, ...lignes].map((l) => l.map(cellule).join(";")).join("\r\n");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
-    a.download = `bilan-${this.annee}-${quoi}.csv`;
+    a.download = `bilan-${this.annee}-${quoi}${zone !== "stock" && quoi !== "depenses" && this.vue[zone] === "factures" ? "-par-facture" : ""}.csv`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
