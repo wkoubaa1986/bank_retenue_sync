@@ -57,6 +57,8 @@ class BilanAnnuel {
     this.$root.on("click", ".ba-filtre[data-filtre]", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
     this.$root.on("click", '[data-action="plus"]', () => { this.limite += 400; this.peindre_stock(); });
     this.$root.on("change", ".ba-postes input[type=checkbox]", (ev) => this.cocher_postes($(ev.currentTarget).closest(".ba-postes")));
+    this.$root.on("click", '[data-action="evolution"]', () => this.basculer_evolution());
+    this.$root.on("click", ".ba-evo-mode", (ev) => { this.evo_mode = $(ev.currentTarget).attr("data-mode"); this.peindre_evolution(); });
     this.$root.on("click", '[data-action="exclure"]', (ev) => this.exclure($(ev.currentTarget).closest(".ba-postes"), false));
     this.$root.on("click", '[data-action="defaire"]', (ev) => this.exclure($(ev.currentTarget).closest(".ba-postes"), true));
     this.demarrer();
@@ -239,6 +241,8 @@ class BilanAnnuel {
   peindre_achats() {
     const td = this.cache.achats.depenses.totaux;
     this.$corps.html(`
+      <div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="evolution">📈 ${__("Évolution de l’argent sorti (achats et dépenses)")}</button></div>
+      <div class="ba-evolution" style="display:none"></div>
       <div class="ba-titre">${__("Factures d’achat")}</div>
       ${this.bloc_factures("achats")}
       <div class="ba-titre">${__("Dépenses passées par écriture")}</div>
@@ -304,6 +308,65 @@ class BilanAnnuel {
       || `<span class="text-muted">${__("Aucune facture.")}</span>`);
   }
 
+  // ─────────────── Évolution de l'argent sorti ───────────────
+  // La courbe de la page Caisse Espèces, pour les achats et les dépenses : ce qui est sorti jour après jour, cumulé.
+  async basculer_evolution() {
+    const $z = this.$corps.find(".ba-evolution");
+    if ($z.is(":visible")) return $z.hide();
+    $z.show().html(`<div class="ba-vide">${__("Calcul en cours…")}</div>`);
+    if (!this.cache_evolution || this.cache_evolution.annee !== this.annee) {
+      const annee = this.annee;
+      const d = (await frappe.call({ method: BA_API + "evolution", args: { annee } })).message;
+      this.cache_evolution = { annee, ...d };
+    }
+    this.peindre_evolution();
+  }
+
+  peindre_evolution() {
+    const $z = this.$corps.find(".ba-evolution"), d = this.cache_evolution;
+    if (!d || !$z.length) return;
+    const mode = this.evo_mode || "especes";
+    const garde = d.lignes.filter((l) => mode === "tout" || l.mode === mode);
+    const jour = { achat: {}, depense: {} }, mois = Array.from({ length: 12 }, () => ({ achat: 0, depense: 0 }));
+    garde.forEach((l) => {
+      jour[l.type][l.date] = (jour[l.type][l.date] || 0) + l.montant;
+      mois[+l.date.slice(5, 7) - 1][l.type] += l.montant;
+    });
+    // Un point par jour, du 1er janvier au dernier jour connu (aujourd'hui pour l'année en cours).
+    const fin = +this.annee < new Date().getFullYear() ? `${this.annee}-12-31` : frappe.datetime.get_today();
+    const labels = [], achats = [], depenses = [], total = [];
+    let a = 0, dp = 0;
+    for (let c = new Date(`${this.annee}-01-01T00:00:00Z`); c.toISOString().slice(0, 10) <= fin; c.setUTCDate(c.getUTCDate() + 1)) {
+      const j = c.toISOString().slice(0, 10);
+      a += jour.achat[j] || 0;
+      dp += jour.depense[j] || 0;
+      labels.push(ba_jour(j));
+      achats.push(+a.toFixed(3)); depenses.push(+dp.toFixed(3)); total.push(+(a + dp).toFixed(3));
+    }
+    const noms = { especes: __("Espèces (caisse)"), cheque: __("Chèque"), virement: __("Virement"), traite: __("Traite"), carte: __("Carte"), tout: __("Tout") };
+    const nom_mois = (i) => new Date(Date.UTC(2000, i, 1)).toLocaleDateString("fr-FR", { month: "long", timeZone: "UTC" });
+    let cumul = 0;
+    const dernier = +fin.slice(5, 7);
+    $z.html(`<div class="ba-import">
+      <div class="tete"><span class="nom">${__("Argent sorti en {0} : {1}", [this.annee, noms[mode]])}</span>
+        <span><b>${ba_dt(a + dp)}</b> · ${__("achats {0} · dépenses {1}", [ba_dt(a), ba_dt(dp)])}</span></div>
+      <div class="ba-filtres" style="margin:8px 0">${["especes", "cheque", "virement", "traite", "carte", "tout"].map((m) =>
+        `<button type="button" class="ba-filtre ba-evo-mode ${m === mode ? "actif" : ""}" data-mode="${m}">${noms[m]}</button>`).join("")}</div>
+      <div class="ba-evo-courbe"></div>
+      <div class="ba-defile"><table class="ba-table"><thead><tr><th style="text-align:left">${__("Mois")}</th><th>${__("Factures d’achat")}</th><th>${__("Dépenses")}</th><th>${__("Total du mois")}</th><th>${__("Cumul depuis janvier")}</th></tr></thead>
+        <tbody>${mois.slice(0, dernier).map((m, i) => { cumul += m.achat + m.depense;
+          return `<tr><td style="text-align:left;text-transform:capitalize">${nom_mois(i)}</td>${ba_td(m.achat)}${ba_td(m.depense)}${ba_td(m.achat + m.depense)}${ba_td(cumul)}</tr>`; }).join("")}
+          <tr class="total"><td style="text-align:left">${__("Total")}</td>${ba_td(a)}${ba_td(dp)}${ba_td(a + dp)}<td></td></tr></tbody></table></div>
+      <div class="ba-note">${__("Chaque paiement est compté le jour où il est sorti : paiements des factures d’achat datés de {0} (même pour une facture d’une autre année) et dépenses passées par écriture. « Espèces » suit la même règle que la page Caisse Espèces. Les postes non comptés et ce que vous payez vous-même n’y sont pas.", [this.annee])}</div></div>`);
+    new frappe.Chart($z.find(".ba-evo-courbe")[0], {
+      data: { labels, datasets: [{ name: __("Total"), values: total, chartType: "line" }, { name: __("Dépenses"), values: depenses, chartType: "line" },
+        { name: __("Factures d’achat"), values: achats, chartType: "line" }] },
+      type: "axis-mixed", height: 300, colors: ["#7e57c2", "#f59e0b", "#2563eb"],
+      lineOptions: { hideDots: 1 }, axisOptions: { xIsSeries: true },
+      tooltipOptions: { formatTooltipY: (v) => ba_dt(v) + " DT" },
+    });
+  }
+
   // Ce qui a réglé une facture d'achat, poste par poste : le propriétaire coche ce qui ne doit pas compter.
   bloc_postes(f) {
     const ps = f.postes || [];
@@ -334,6 +397,7 @@ class BilanAnnuel {
     await frappe.call({ method: BA_API + "exclure_postes", args: { facture: $bloc.attr("data-facture"), exclus, defaire: defaire ? 1 : 0 }, freeze: true });
     delete this.cache.achats;
     delete this.cache.stock;
+    this.cache_evolution = null;
     frappe.show_alert({ message: defaire ? __("Choix oublié : retour à la règle automatique.") : __("Enregistré : les achats et le stock sont recalculés."), indicator: "green" });
     this.aller(this.onglet);
   }

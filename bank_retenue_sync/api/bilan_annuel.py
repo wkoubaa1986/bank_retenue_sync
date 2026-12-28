@@ -45,6 +45,13 @@ def achats(annee):
 
 
 @frappe.whitelist()
+def evolution(annee):
+    """L'argent sorti pendant l'année, jour par jour et par façon de payer (achats et dépenses). Lecture seule."""
+    _acces()
+    return L.evolution(annee)
+
+
+@frappe.whitelist()
 def detail_tiers(annee, tiers, vente=1, facture=None):
     """Les factures d'un client (ou d'un fournisseur) avec chaque règlement ; `facture` pour n'en voir qu'une."""
     _acces()

@@ -516,6 +516,41 @@ def depenses(annee) -> dict:
     return {"sources": list(R.SOURCES_DEPENSE), "lignes": lignes, "totaux": totaux, "ecritures": ecritures}
 
 
+MODES_SORTIE = ("especes", "cheque", "virement", "traite", "carte")
+
+
+def evolution(annee) -> dict:
+    """L'argent sorti pendant l'année, jour par jour : paiements des factures d'achat et dépenses par écriture.
+
+    Rend {"modes", "lignes": [{"date", "type" (« achat » | « depense »), "mode", "montant"}]}, une ligne par jour, type
+    et mode. Achats : tout paiement DATÉ de l'année sur une facture d'achat, quelle que soit l'année de la facture
+    (les postes à ne pas compter n'y sont pas). Dépenses : à la date de l'écriture, lignes d'annulation comprises
+    quand elles portent un mode. C'est la courbe de la page Caisse Espèces, pour chaque façon de payer.
+    """
+    debut, fin = bornes(annee)
+    cumul = {}
+
+    def ajouter(date, type_, mode, montant):
+        if mode in MODES_SORTIE and abs(montant) > R.CENTIME:
+            cle = (str(date)[:10], type_, mode)
+            cumul[cle] = cumul.get(cle, 0.0) + montant
+
+    lignes = frappe.db.sql("""select p.against_voucher_no as facture, p.voucher_type, p.voucher_no, min(p.posting_date) as date,
+            sum(p.amount) as montant
+        from `tabPayment Ledger Entry` p join `tabPurchase Invoice` f on f.name = p.against_voucher_no
+        where p.delinked = 0 and p.against_voucher_type = 'Purchase Invoice' and f.docstatus = 1
+            and p.posting_date between %s and %s and p.voucher_no != p.against_voucher_no
+        group by p.against_voucher_no, p.voucher_type, p.voucher_no""", (debut, fin), as_dict=True)
+    for r in _reglements(lignes, False, set()):
+        if r["etat"] == "encaisse":
+            ajouter(r["date"], "achat", r["colonne"], r["montant"])
+    for e in depenses(annee)["ecritures"]:
+        for mode in MODES_SORTIE:
+            ajouter(e["date"], "depense", mode, e.get(mode) or 0.0)
+    return {"modes": list(MODES_SORTIE),
+            "lignes": [{"date": d, "type": t, "mode": m, "montant": round(v, 3)} for (d, t, m), v in sorted(cumul.items())]}
+
+
 # ───────────────────────────── Stock d'après les factures ─────────────────────────────
 
 def _est_import(pays, groupe) -> bool:
