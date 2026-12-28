@@ -50,13 +50,36 @@ def nom_compte(compte) -> str:
 
 
 # Règle du propriétaire (28/12/2026) : ce qu'il paie lui-même, de son compte en euros ou de Revolut, n'est pas de
-# l'argent sorti de la société — retiré de la valeur d'une facture d'import, et des dépenses.
+# l'argent sorti de la société — retiré des dépenses, et de la valeur d'une facture d'import tant qu'il n'a pas coché
+# lui-même les postes à ne pas compter (`postes_exclus`).
 COMPTES_PERSONNELS = ("compte wassim euros", "revolut")
 
 
 def est_personnel(compte) -> bool:
     """Un compte du propriétaire lui-même : « Compte Wassim Euros - A&S », « Revolut - A&S »."""
     return nom_compte(compte) in COMPTES_PERSONNELS
+
+
+def postes_exclus(postes: list, choix, est_import: bool) -> set:
+    """Les postes d'une facture d'achat qui ne comptent pas dans sa valeur : {id}.
+
+    `postes` : [{"id", "compte", "montant", "tva"}] — ce qui a réglé la facture, ligne par ligne. `choix` : la liste
+    que le propriétaire a cochée et enregistrée (elle fait foi, même vide), ou None s'il n'a rien enregistré : alors,
+    pour une facture d'import seulement, ce qu'il a payé lui-même (`est_personnel`).
+    """
+    if choix is not None:
+        return {str(i) for i in choix} & {p["id"] for p in postes}
+    if not est_import:
+        return set()
+    return {p["id"] for p in postes if est_personnel(p.get("compte"))}
+
+
+def retrait(postes: list, ids) -> tuple:
+    """Ce que les postes exclus retirent de la facture : (total, dont TVA)."""
+    total = sum(float(p["montant"]) for p in postes if p["id"] in ids)
+    tva = sum(float(p["montant"]) for p in postes if p["id"] in ids and p.get("tva"))
+    total = max(total, 0.0)
+    return round(total, 3), round(max(min(tva, total), 0.0), 3)
 
 
 def retirer_personnel(ht: float, tva: float, parts: dict) -> tuple:

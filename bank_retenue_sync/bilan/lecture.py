@@ -85,14 +85,67 @@ def numero_facture(numero, piece: str) -> str:
     return f"Fac-{numero}" if numero else piece
 
 
-def _factures_import(noms) -> set:
-    """Parmi ces factures d'achat, celles d'un import (fournisseur hors Tunisie ou groupe « Importation »)."""
-    resultat = set()
+def postes(facture) -> list:
+    """Ce qui a réglé une facture d'achat, poste par poste : [{"id", "piece", "date", "compte", "libelle", "montant", "tva"}].
+
+    Une écriture donne une ligne par compte (prêt, réalisation de la lettre de crédit, douane, avance du propriétaire…),
+    un paiement une seule. C'est là que le propriétaire coche ce qui ne doit pas compter dans la valeur de la facture.
+    """
+    lignes = []
+    regs = frappe.db.sql("""select voucher_type, voucher_no, sum(amount) as montant from `tabPayment Ledger Entry`
+        where delinked = 0 and against_voucher_type = 'Purchase Invoice' and against_voucher_no = %s and voucher_no != %s
+        group by voucher_type, voucher_no""", (facture, facture), as_dict=True)
+    for r in regs:
+        if r.voucher_type == "Journal Entry":
+            for a in frappe.db.sql("""select a.name, a.account, a.debit, a.credit, a.party, a.reference_name, a.user_remark,
+                    je.user_remark as note, je.posting_date from `tabJournal Entry Account` a
+                    join `tabJournal Entry` je on je.name = a.parent where a.parent = %s order by a.idx""",
+                    r.voucher_no, as_dict=True):
+                if a.reference_name == facture:
+                    continue  # la ligne qui solde la facture elle-même
+                montant = flt(a.credit) - flt(a.debit)
+                if abs(montant) <= R.CENTIME:
+                    continue
+                lignes.append({"id": a.name, "piece": r.voucher_no, "date": str(a.posting_date), "compte": a.account,
+                               "libelle": ((a.user_remark or "").strip().splitlines() or [""])[0][:90] or R.nom_compte(a.account),
+                               "montant": round(montant, 3), "tva": R.nom_compte(a.account).startswith("tva")})
+        else:
+            pe = frappe.db.get_value("Payment Entry", r.voucher_no, ["mode_of_payment", "paid_from", "reference_no", "posting_date"], as_dict=True) or {}
+            if abs(flt(r.montant)) <= R.CENTIME:
+                continue
+            lignes.append({"id": r.voucher_no, "piece": r.voucher_no, "date": str(pe.get("posting_date") or ""),
+                           "compte": pe.get("paid_from"), "montant": round(-flt(r.montant), 3), "tva": False,
+                           "libelle": " ".join(x for x in (pe.get("mode_of_payment"), pe.get("reference_no")) if x)[:90]})
+    return lignes
+
+
+def choix_postes(noms) -> dict:
+    """Les factures d'achat dont des postes peuvent être retirés : celles d'un import et celles où il a enregistré un choix.
+
+    Rend {facture: {"postes" (chacun avec "exclu"), "exclus": {id}, "choisi": bool, "import": bool, "retire", "retire_tva"}}.
+    Le choix est rangé dans les réglages de l'année de la facture (`regles.postes_exclus` dit ce qui compte).
+    """
+    infos = {}
     for paquet in _par_paquets(noms):
-        for f in frappe.db.sql("""select p.name, s.country, s.supplier_group from `tabPurchase Invoice` p
-                join `tabSupplier` s on s.name = p.supplier where p.name in %s""", (tuple(paquet),), as_dict=True):
-            if _est_import(f.country, f.supplier_group):
-                resultat.add(f.name)
+        for f in frappe.db.sql("""select p.name, year(p.posting_date) as annee, s.country, s.supplier_group
+                from `tabPurchase Invoice` p join `tabSupplier` s on s.name = p.supplier where p.name in %s""",
+                (tuple(paquet),), as_dict=True):
+            infos[f.name] = f
+    regl, resultat = {}, {}
+    for nom, f in infos.items():
+        if f.annee not in regl:
+            regl[f.annee] = reglages(f.annee)["imports"]
+        choix = (regl[f.annee].get(nom) or {}).get("exclus")
+        est_import = _est_import(f.country, f.supplier_group)
+        if choix is None and not est_import:
+            continue
+        ps = postes(nom)
+        ids = R.postes_exclus(ps, choix, est_import)
+        for x in ps:
+            x["exclu"] = x["id"] in ids
+        total, tva = R.retrait(ps, ids)
+        resultat[nom] = {"postes": ps, "exclus": ids, "choisi": choix is not None, "import": est_import,
+                         "retire": total, "retire_tva": tva}
     return resultat
 
 
@@ -108,8 +161,10 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
     « encaissé en 2026 » pour une facture de 2025.
     """
     pe, je = {}, {}
-    # Facture d'import : la part payée par le propriétaire lui-même sort à part (colonne « perso »), pour être retirée.
-    imports = set() if vente else _factures_import({l["facture"] for l in lignes})
+    # Facture d'achat : les postes à ne pas compter (cochés par le propriétaire, ou payés par lui-même pour un import)
+    # sortent à part, colonne « perso », pour être retirés de la valeur de la facture.
+    choix = {} if vente else choix_postes({l["facture"] for l in lignes})
+    exclus = set().union(*(c["exclus"] for c in choix.values())) if choix else set()
     compte = "paid_to" if vente else "paid_from"
     for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Payment Entry"):
         for p in frappe.db.sql(f"""select pe.name, pe.mode_of_payment, pe.{compte} as compte, pe.reference_no, a.account_type
@@ -119,15 +174,17 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
     partie = "Customer" if vente else "Supplier"
     for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Journal Entry"):
         for a in frappe.db.sql("""select je.name, je.voucher_type, je.cheque_no, je.user_remark, a.account, a.party_type,
-                    a.debit, a.credit, a.reference_type
+                    a.debit, a.credit, a.reference_type, a.name as ligne
                 from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
                 where je.name in %s order by a.idx""", (tuple(paquet),), as_dict=True):
             texte = (a.cheque_no or a.user_remark or "").strip()
             x = je.setdefault(a.name, {"libelle": texte.splitlines()[0][:80] if texte else "", "comptes": [], "nature": a.voucher_type,
                                        "texte": "%s %s" % (a.cheque_no or "", a.user_remark or ""), "caisse": 0.0, "traite": 0.0,
-                                       "regle": 0.0, "perso": 0.0})
-            if R.est_personnel(a.account):
-                x["perso"] += flt(a.credit) - flt(a.debit)           # ce que le propriétaire a payé lui-même
+                                       "regle": 0.0, "perso": 0.0, "perso_tva": 0.0})
+            if a.ligne in exclus:
+                x["perso"] += flt(a.credit) - flt(a.debit)           # un poste à ne pas compter
+                if R.nom_compte(a.account).startswith("tva"):
+                    x["perso_tva"] += flt(a.credit) - flt(a.debit)
             elif R.est_caisse(a.account):
                 x["caisse"] += flt(a.credit) - flt(a.debit)          # ce que l'écriture sort de la caisse
             elif R.source_du_compte(a.account, None, textes=(x["texte"],)) == "traite":
@@ -152,15 +209,23 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
         c = R.classer_reglement(r, suspens, achat=not vente)
         montant = round(-flt(l["montant"]), 3)
         ligne = {"facture": l["facture"], "date": str(l["date"]), "piece": l["voucher_no"], "type": l["voucher_type"], "libelle": libelle}
-        if l["facture"] in imports and l["voucher_type"] == "Payment Entry" and R.est_personnel(r.get("compte")):
+        total = montant
+        if l["voucher_type"] == "Payment Entry" and l["voucher_no"] in (choix.get(l["facture"]) or {}).get("exclus", ()):
             c = {**c, "colonne": "perso"}
+        elif l["voucher_type"] == "Journal Entry" and l["facture"] in choix:
+            x = je.get(l["voucher_no"]) or {}
+            part = min(montant, R.part_especes(total, x.get("perso"), x.get("regle")))
+            if part > R.CENTIME:
+                tva = round(part * max(x["perso_tva"], 0.0) / x["perso"], 3)
+                resultat.append({**ligne, "montant": part, **c, "colonne": "perso", "tva": tva})
+                montant = round(montant - part, 3)
+                if montant <= R.CENTIME:
+                    continue
         if not vente and l["voucher_type"] == "Journal Entry" and c["colonne"] == "ecriture":
             # Une facture d'achat réglée par une écriture qui sort de la caisse : la part en espèces, comme la page
             # Caisse Espèces (au prorata quand l'écriture règle plusieurs factures). Pareil pour une traite émise.
             x = je.get(l["voucher_no"]) or {}
-            total = montant
-            perso = (("perso", x.get("perso")),) if l["facture"] in imports else ()
-            for colonne, sorti in perso + (("especes", x.get("caisse")), ("traite", x.get("traite"))):
+            for colonne, sorti in (("especes", x.get("caisse")), ("traite", x.get("traite"))):
                 part = min(montant, R.part_especes(total, sorti, x.get("regle")))
                 if part > R.CENTIME:
                     resultat.append({**ligne, "montant": part, **c, "colonne": colonne})
@@ -237,13 +302,15 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
             f["reglements"].append({"date": f["date"], "piece": f.name, "type": "Retenue", "montant": round(retenues[f.name], 3),
                                     "libelle": "Retenue à la source (sur la facture)", "colonne": "retenue",
                                     "etat": "encaisse", "perte": False})
-        # Import : ce que le propriétaire a payé lui-même (compte en euros, Revolut) ne compte pas dans la valeur de
-        # la facture — il a payé le fournisseur, donc du hors taxe ; la TVA, payée à la douane, ne bouge pas.
-        f["perso"] = round(sum(r["montant"] for r in f["reglements"] if r["colonne"] == "perso"), 3)
-        if f["perso"]:
+        # Les postes à ne pas compter sortent de la valeur de la facture : du hors taxe, sauf un poste de TVA.
+        retires = [r for r in f["reglements"] if r["colonne"] == "perso"]
+        f["perso"] = round(sum(r["montant"] for r in retires), 3)
+        if retires:
+            tva = min(sum(r.get("tva") or 0.0 for r in retires), f["perso"])
             f["reglements"] = [r for r in f["reglements"] if r["colonne"] != "perso"]
             f["ttc"] -= f["perso"]
-            f["ht"] = round(f["ht"] - f["perso"], 3)
+            f["tva"] = round(f["tva"] - tva, 3)
+            f["ht"] = round(f["ht"] - (f["perso"] - tva), 3)
         f["ttc"], f["reste"] = round(f["ttc"], 3), round(f["reste"], 3)
         if vente and f["reste"] > R.CENTIME:
             f["reglements"].append(R.sans_paiement(f["reste"], f["date"]))
@@ -455,63 +522,34 @@ def _est_import(pays, groupe) -> bool:
     return (R.sans_accent(pays) not in PAYS_LOCAUX) or (groupe == GROUPE_IMPORT)
 
 
-def imports(annee, regl: dict | None = None) -> list:
-    """Les factures d'import de l'année, avec ce qui les a réglées, ligne par ligne, et le montant retenu."""
+def imports(annee) -> list:
+    """Les factures d'achat de l'année dont la valeur est ajustée : les imports, et celles où il a coché des postes.
+
+    La valeur des articles = le hors taxe moins les postes à ne pas compter ; toutes les lignes de la facture prennent
+    le même coefficient (200 000 HT, 50 000 retirés → prix × 0,75).
+    """
     debut, fin = bornes(annee)
-    regl = regl if regl is not None else reglages(annee)["imports"]
     fs = frappe.db.sql("""select p.name, p.posting_date, p.supplier, p.supplier_name, p.base_net_total, p.base_grand_total,
-            p.base_total_taxes_and_charges, s.country, s.supplier_group,
+            p.base_total_taxes_and_charges,
             (select count(*) from `tabPurchase Invoice Item` i where i.parent = p.name) as lignes
-        from `tabPurchase Invoice` p join `tabSupplier` s on s.name = p.supplier
+        from `tabPurchase Invoice` p
         where p.docstatus = 1 and p.is_return = 0 and p.posting_date between %s and %s order by p.posting_date, p.name""",
         (debut, fin), as_dict=True)
+    choix = choix_postes([f.name for f in fs])
     resultat = []
     for f in fs:
-        choix = regl.get(f.name) or {}
-        if not (_est_import(f.country, f.supplier_group) or choix.get("manuel")) or choix.get("exclu"):
+        c = choix.get(f.name)
+        if not c:
             continue
-        lignes = []
-        regs = frappe.db.sql("""select voucher_type, voucher_no, sum(amount) as montant from `tabPayment Ledger Entry`
-            where delinked = 0 and against_voucher_type = 'Purchase Invoice' and against_voucher_no = %s and voucher_no != %s
-            group by voucher_type, voucher_no""", (f.name, f.name), as_dict=True)
-        for r in regs:
-            if r.voucher_type == "Journal Entry":
-                for a in frappe.db.sql("""select a.name, a.account, a.debit, a.credit, a.party, a.reference_name, a.user_remark,
-                        je.user_remark as note, je.posting_date from `tabJournal Entry Account` a
-                        join `tabJournal Entry` je on je.name = a.parent where a.parent = %s order by a.idx""",
-                        r.voucher_no, as_dict=True):
-                    if a.reference_name == f.name:
-                        continue  # la ligne qui solde la facture elle-même
-                    montant = flt(a.credit) - flt(a.debit)
-                    if abs(montant) <= R.CENTIME:
-                        continue
-                    lignes.append({"id": a.name, "piece": r.voucher_no, "date": str(a.posting_date), "compte": a.account,
-                                   "libelle": ((a.user_remark or "").strip().splitlines() or [""])[0][:90] or R.nom_compte(a.account),
-                                   "montant": round(montant, 3), "tva": R.nom_compte(a.account).startswith("tva")})
-            else:
-                p = frappe.db.get_value("Payment Entry", r.voucher_no, ["mode_of_payment", "paid_from", "reference_no", "posting_date"], as_dict=True) or {}
-                if abs(flt(r.montant)) <= R.CENTIME:
-                    continue
-                lignes.append({"id": r.voucher_no, "piece": r.voucher_no, "date": str(p.get("posting_date") or ""),
-                               "compte": p.get("paid_from"), "montant": round(-flt(r.montant), 3), "tva": False,
-                               "libelle": " ".join(x for x in (p.get("mode_of_payment"), p.get("reference_no")) if x)[:90]})
-        cochees = set(choix.get("lignes") or [])
-        for l in lignes:
-            l["retenue"] = l["id"] in cochees
-            l["perso"] = R.est_personnel(l["compte"])
-        retenu = choix.get("retenu")
-        retenu = flt(retenu) if retenu not in (None, "") else None
         ht = flt(f.base_net_total)
-        # Sans montant saisi : la valeur HT moins ce que le propriétaire a payé lui-même (compte en euros, Revolut).
-        perso = round(sum(l["montant"] for l in lignes if l["perso"] and l["montant"] > 0), 3)
-        defaut = round(max(ht - perso, 0.0), 3)
-        applique = retenu if retenu is not None else (defaut if perso > R.CENTIME else None)
+        retire = c["retire"] - c["retire_tva"]
+        valeur = max(ht - retire, 0.0)
         resultat.append({"facture": f.name, "date": str(f.posting_date), "fournisseur": f.supplier_name or f.supplier,
                          "ht": round(ht, 3), "tva": round(flt(f.base_total_taxes_and_charges), 3),
-                         "ttc": round(flt(f.base_grand_total), 3), "articles": cint(f.lignes), "lignes": lignes,
-                         "retenu": retenu, "perso": perso, "defaut": defaut,
-                         "coefficient": round(R.coefficient_import(ht, applique), 6),
-                         "valeur": round(ht * R.coefficient_import(ht, applique), 3), "manuel": bool(choix.get("manuel"))})
+                         "ttc": round(flt(f.base_grand_total), 3), "articles": cint(f.lignes), "lignes": c["postes"],
+                         "perso": c["retire"], "choisi": c["choisi"], "import": c["import"],
+                         "coefficient": round(R.coefficient_import(ht, valeur) if retire > R.CENTIME else 1.0, 6),
+                         "valeur": round(valeur if retire > R.CENTIME else ht, 3)})
     return resultat
 
 
@@ -628,7 +666,7 @@ def sorties(annee) -> dict:
 
 def _mouvements(annee) -> tuple:
     """Les factures d'import, les entrées et les sorties d'une année."""
-    imp = imports(annee, reglages(annee)["imports"])
+    imp = imports(annee)
     return imp, entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), sorties(annee)
 
 

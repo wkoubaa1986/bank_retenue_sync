@@ -4,15 +4,15 @@ Pour une année : les factures de vente et ce qui les a réglées, client par cl
 d'achat, plus les dépenses passées par écriture ; et un stock « d'après les factures » (stock initial fourni, entrées
 des factures d'achat, sorties des factures de vente, ensembles éclatés en composants).
 
-L'écran ne passe aucune écriture. Il n'enregistre que deux listes par année : le stock initial et le montant retenu
-de chaque facture d'import (`BRS Bilan Annuel`). Réservé à la direction.
+L'écran ne passe aucune écriture. Il n'enregistre que deux listes par année : le stock initial et, par facture
+d'achat, les postes à ne pas compter dans sa valeur (`BRS Bilan Annuel`). Réservé à la direction.
 """
 from __future__ import annotations
 
 import json
 
 import frappe
-from frappe.utils import cint, flt
+from frappe.utils import cint, flt, getdate
 
 from bank_retenue_sync.bilan import lecture as L
 from bank_retenue_sync.bilan import regles as R
@@ -48,8 +48,15 @@ def achats(annee):
 def detail_tiers(annee, tiers, vente=1, facture=None):
     """Les factures d'un client (ou d'un fournisseur) avec chaque règlement ; `facture` pour n'en voir qu'une."""
     _acces()
-    fs = L.factures(annee, vente=bool(cint(vente)), tiers=tiers)
-    return [f for f in fs if not facture or f["name"] == facture]
+    fs = [f for f in L.factures(annee, vente=bool(cint(vente)), tiers=tiers) if not facture or f["name"] == facture]
+    if not cint(vente):
+        # Achat : ce qui a réglé la facture, poste par poste, pour cocher ce qui ne doit pas compter.
+        choix = L.choix_postes([f["name"] for f in fs])
+        for f in fs:
+            c = choix.get(f["name"])
+            f["postes"] = c["postes"] if c else [dict(p, exclu=False) for p in L.postes(f["name"])]
+            f["choisi"] = bool(c and c["choisi"])
+    return fs
 
 
 @frappe.whitelist()
@@ -87,37 +94,26 @@ def enregistrer_stock_initial(annee, texte, essai=0):
 
 
 @frappe.whitelist()
-def retenir_import(annee, facture, retenu=None, lignes=None):
-    """Le montant retenu pour une facture d'import (vide = la valeur HT de la facture) et les lignes cochées."""
-    _acces()
-    if not frappe.db.exists("Purchase Invoice", {"name": facture, "docstatus": 1}):
-        frappe.throw("Facture d'achat introuvable.")
-    lignes = json.loads(lignes) if isinstance(lignes, str) else (lignes or [])
-    montant = R.nombre(retenu) if retenu not in (None, "") else None
-    if retenu not in (None, "") and montant is None:
-        frappe.throw("Montant retenu illisible.")
-    if montant is not None and montant < 0:
-        frappe.throw("Le montant retenu ne peut pas être négatif.")
-    imp = L.reglages(annee)["imports"]
-    choix = imp.get(facture) or {}
-    choix.update({"retenu": montant, "lignes": [str(x) for x in lignes]})
-    imp[facture] = choix
-    L.enregistrer(annee, imports=imp)
-    return next((i for i in L.imports(annee, imp) if i["facture"] == facture), None)
+def exclure_postes(facture, exclus=None, defaire=0):
+    """Enregistre les postes d'une facture d'achat à ne pas compter dans sa valeur (achats et stock).
 
-
-@frappe.whitelist()
-def marquer_import(annee, facture, est_import=1):
-    """Traiter une facture d'achat comme un import (ou cesser de le faire) quand le fournisseur ne le dit pas."""
+    `exclus` : les identifiants cochés (liste, même vide : « tout compte »). `defaire` : oublier ce choix et revenir à
+    la règle automatique (import : ce que le propriétaire a payé lui-même). Rangé dans l'année de la facture.
+    """
     _acces()
-    if not frappe.db.exists("Purchase Invoice", {"name": facture, "docstatus": 1}):
+    date = frappe.db.get_value("Purchase Invoice", {"name": facture, "docstatus": 1}, "posting_date")
+    if not date:
         frappe.throw("Facture d'achat introuvable.")
+    annee = getdate(date).year
+    exclus = json.loads(exclus) if isinstance(exclus, str) else (exclus or [])
     imp = L.reglages(annee)["imports"]
-    choix = imp.get(facture) or {}
-    if cint(est_import):
-        choix.update({"manuel": True, "exclu": False})
+    if cint(defaire):
+        imp.pop(facture, None)
     else:
-        choix.update({"manuel": False, "exclu": True, "retenu": None, "lignes": []})
-    imp[facture] = choix
+        connus = {p["id"] for p in L.postes(facture)}
+        inconnus = [x for x in exclus if str(x) not in connus]
+        if inconnus:
+            frappe.throw("Ces postes ne sont plus sur la facture : rechargez la page.")
+        imp[facture] = {"exclus": [str(x) for x in exclus]}
     L.enregistrer(annee, imports=imp)
     return True

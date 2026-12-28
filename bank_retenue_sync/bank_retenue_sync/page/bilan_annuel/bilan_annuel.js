@@ -56,9 +56,9 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="stock-initial"]', () => this.saisir_stock_initial());
     this.$root.on("click", ".ba-filtre[data-filtre]", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
     this.$root.on("click", '[data-action="plus"]', () => { this.limite += 400; this.peindre_stock(); });
-    this.$root.on("change", ".ba-import input[type=checkbox]", (ev) => this.cocher_import($(ev.currentTarget).closest(".ba-import")));
-    this.$root.on("click", '[data-action="retenir"]', (ev) => this.retenir($(ev.currentTarget).closest(".ba-import"), false));
-    this.$root.on("click", '[data-action="defaire"]', (ev) => this.retenir($(ev.currentTarget).closest(".ba-import"), true));
+    this.$root.on("change", ".ba-postes input[type=checkbox]", (ev) => this.cocher_postes($(ev.currentTarget).closest(".ba-postes")));
+    this.$root.on("click", '[data-action="exclure"]', (ev) => this.exclure($(ev.currentTarget).closest(".ba-postes"), false));
+    this.$root.on("click", '[data-action="defaire"]', (ev) => this.exclure($(ev.currentTarget).closest(".ba-postes"), true));
     this.demarrer();
   }
 
@@ -157,8 +157,8 @@ class BilanAnnuel {
     const source = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]);
     const vues = source.slice(0, this.lim[zone]);
     const tete = par_facture ? `<th>${__("Facture")}</th><th>${__("Date")}</th><th style="text-align:left">${m.tiers}</th>` : `<th>${m.tiers}</th><th>${__("Factures")}</th>`;
-    // Import : ce que le propriétaire a payé lui-même (compte en euros, Revolut), déjà retiré de la valeur.
-    const retire = (l) => (ba_nul(l.perso) ? "" : ` <span class="ba-pastille gris">${__("{0} payés par vous-même, retirés", [ba_dt(l.perso)])}</span>`);
+    // Les postes à ne pas compter (cochés dans le détail de la facture), déjà retirés de la valeur.
+    const retire = (l) => (ba_nul(l.perso) ? "" : `<br><span class="ba-pastille gris" style="white-space:nowrap">${__("{0} retirés (postes non comptés)", [ba_dt(l.perso)])}</span>`);
     const debut = (l) => par_facture
       ? `<td style="white-space:nowrap"><b>${ba_esc(l.numero || l.name)}</b></td><td>${ba_jour(l.date)}</td><td style="text-align:left;white-space:normal">${ba_esc(l.nom)}${retire(l)}</td>`
       : `<td>${ba_esc(l.nom)}${retire(l)}</td><td>${l.factures}</td>`;
@@ -211,7 +211,8 @@ class BilanAnnuel {
       </div>
       <div class="ba-note">${vente ? __("« Espèces » = ce qui est entré dans la caisse (compte Espèces) et les espèces encaissées par Economiq, comme dans la page Caisse Espèces ; des espèces versées sur une banque sont avec les virements. La part d’une facture sans paiement rattaché compte aussi comme des espèces, comme une perte de non-paiement et comme un avoir. Une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année ; « dont pas encore encaissé » = les chèques, traites et cartes reçus qui ne sont pas encore passés en banque. Touchez une ligne pour voir chaque paiement. TTC = HT + TVA + timbre fiscal.")
         : __("TTC = HT + TVA + timbre fiscal, avant retenue à la source. « Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}
-        ${vente || ba_nul(t.perso) ? "" : `<br><b>${__("Imports : {0} payés par vous-même (Compte Wassim Euros, Revolut) sont retirés de la valeur HT et TTC des factures.", [ba_dt(t.perso)])}</b>`}</div>
+        ${vente || ba_nul(t.perso) ? "" : `<br><b>${__("{0} retirés de la valeur des factures (postes non comptés).", [ba_dt(t.perso)])}</b>`}
+        ${vente ? "" : `<br>${__("Pour ne pas compter un poste d’une facture (prêt, avance payée par vous-même…) : touchez la facture, cochez le poste, enregistrez. Sans choix de votre part, une facture d’import perd ce que vous avez payé de Compte Wassim Euros ou de Revolut.")}`}</div>
       <div class="ba-zone" data-zone="${zone}">${this.tables_factures(zone)}</div>`;
   }
 
@@ -298,8 +299,43 @@ class BilanAnnuel {
         ${ba_nul(f.dette) ? "" : `<span class="ba-pastille reste">${vente ? __("dette {0} : {1}", [fin, ba_dt(f.dette)]) : __("reste à payer {0} : {1}", [fin, ba_dt(f.dette)])}</span>`}</div>
       ${f.reglements.map((r) => `<div class="regl"><span>${ba_jour(r.date)}</span><span>${BA_MODES[r.colonne] || ba_esc(r.colonne)}${r.perte ? ` (${vente ? __("perte de non-paiement") : __("écart d’arrondi")})` : ""}${r.suppose ? ` (${__("sans paiement rattaché")})` : ""}${r.avoir ? ` (${__("avoir")})` : ""}</span>
         <b>${ba_dt(r.montant)}</b>${pastille(r)}<span class="text-muted">${ba_esc(r.libelle)}${r.piece ? ` · ${ba_esc(r.piece)}` : ""}</span></div>`).join("")
-        || `<div class="regl"><span class="ba-pastille dette">${vente ? __("aucun paiement : dette") : __("aucun paiement")}</span></div>`}</div>`).join("")
+        || `<div class="regl"><span class="ba-pastille dette">${vente ? __("aucun paiement : dette") : __("aucun paiement")}</span></div>`}
+      ${vente ? "" : this.bloc_postes(f)}</div>`).join("")
       || `<span class="text-muted">${__("Aucune facture.")}</span>`);
+  }
+
+  // Ce qui a réglé une facture d'achat, poste par poste : le propriétaire coche ce qui ne doit pas compter.
+  bloc_postes(f) {
+    const ps = f.postes || [];
+    if (!ps.length) return "";
+    const somme = ps.filter((p) => p.exclu).reduce((x, p) => x + p.montant, 0), n = ps.filter((p) => p.exclu).length;
+    return `<details class="ba-import ba-postes" data-facture="${ba_esc(f.name)}" style="margin-top:8px" ${n ? "open" : ""}>
+      <summary style="cursor:pointer;font-weight:600">${__("Postes à ne pas compter")}
+        <span class="ba-pastille ${n ? "en_attente" : "gris"}">${n ? (n > 1 ? __("{0} cochés · {1} retirés", [n, ba_dt(somme)]) : __("1 coché · {0} retirés", [ba_dt(somme)])) : __("aucun")}</span>
+        <span class="text-muted" style="font-weight:400">${f.choisi ? __("votre choix enregistré") : n ? __("choix automatique : payé par vous-même") : ""}</span></summary>
+      <div class="ba-note" style="margin:6px 0">${__("Cochez ce qui ne doit pas compter dans la valeur de cette facture, puis enregistrez : la facture, ses colonnes et le stock sont recalculés.")}</div>
+      ${ps.map((p) => `<label class="lg"><input type="checkbox" data-id="${ba_esc(p.id)}" data-montant="${p.montant}" ${p.exclu ? "checked" : ""}>
+        <span class="m" style="margin-left:0;min-width:110px;text-align:right;font-weight:600">${ba_dt(p.montant)}</span>
+        <span>${ba_esc(p.libelle)}${p.tva ? ` <span class="ba-pastille gris">${__("TVA")}</span>` : ""}
+        <span class="text-muted">· ${ba_esc(String(p.compte || "").replace(/ - [^-]+$/, ""))} · ${ba_esc(p.piece)}</span></span></label>`).join("")}
+      <div class="pied"><span>${__("À retirer")}</span> <b class="ba-somme">${ba_dt(somme)}</b>
+        <button type="button" class="btn btn-primary btn-sm" data-action="exclure">${__("Enregistrer")}</button>
+        ${f.choisi ? `<button type="button" class="btn btn-default btn-sm" data-action="defaire">↩ ${__("Revenir au choix automatique")}</button>` : ""}</div></details>`;
+  }
+
+  cocher_postes($bloc) {
+    let somme = 0;
+    $bloc.find("input[type=checkbox]:checked").each(function () { somme += parseFloat($(this).attr("data-montant")) || 0; });
+    $bloc.find(".ba-somme").text(ba_dt(somme));
+  }
+
+  async exclure($bloc, defaire) {
+    const exclus = defaire ? [] : $bloc.find("input[type=checkbox]:checked").map(function () { return $(this).attr("data-id"); }).get();
+    await frappe.call({ method: BA_API + "exclure_postes", args: { facture: $bloc.attr("data-facture"), exclus, defaire: defaire ? 1 : 0 }, freeze: true });
+    delete this.cache.achats;
+    delete this.cache.stock;
+    frappe.show_alert({ message: defaire ? __("Choix oublié : retour à la règle automatique.") : __("Enregistré : les achats et le stock sont recalculés."), indicator: "green" });
+    this.aller(this.onglet);
   }
 
   detail_depense($ligne) {
@@ -337,7 +373,7 @@ class BilanAnnuel {
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
 
       <div class="ba-titre">${__("Factures d’import")}</div>
-      <div class="ba-note">${__("Cochez ce que vous retenez, ou tapez le montant : les prix de toutes les lignes de la facture prennent le même coefficient. Vide = valeur HT de la facture, moins ce que vous avez payé vous-même (Compte Wassim Euros, Revolut).")}</div>
+      <div class="ba-note">${__("La valeur des articles = le hors taxe de la facture moins les postes à ne pas compter ; les prix de toutes ses lignes prennent le même coefficient. Pour choisir les postes : onglet « Achats et dépenses », touchez la facture, cochez, enregistrez.")}</div>
       <div class="ba-imports">${d.imports.map((i) => this.bloc_import(i)).join("") || `<div class="ba-note">${__("Aucune facture d’import cette année.")}</div>`}</div>
 
       <div class="ba-titre">${__("Articles")}</div>
@@ -389,39 +425,16 @@ class BilanAnnuel {
   }
 
   bloc_import(i) {
-    const ajuste = i.retenu != null;
-    return `<div class="ba-import" data-facture="${ba_esc(i.facture)}" data-ht="${i.ht}">
+    const exclus = i.lignes.filter((l) => l.exclu);
+    return `<div class="ba-import" data-facture="${ba_esc(i.facture)}">
       <div class="tete"><span class="nom">${ba_esc(i.fournisseur)}</span>
         <span><a href="/app/purchase-invoice/${encodeURIComponent(i.facture)}" target="_blank">${ba_esc(i.facture)}</a> · ${ba_jour(i.date)} · ${__("{0} lignes d’articles", [i.articles])}</span></div>
       <div class="ba-note" style="margin:4px 0 6px">${__("HT {0} · TVA {1} · TTC {2}", [ba_dt(i.ht), ba_dt(i.tva), ba_dt(i.ttc)])}</div>
-      ${i.lignes.map((l) => `<label class="lg"><input type="checkbox" data-id="${ba_esc(l.id)}" data-montant="${l.montant}" ${l.retenue ? "checked" : ""}>
-        <span>${ba_esc(l.libelle)}${l.tva ? ` <span class="ba-pastille gris">${__("TVA")}</span>` : ""}
-        <span class="text-muted">· ${ba_esc(String(l.compte || "").replace(/ - [^-]+$/, ""))}</span>${l.perso ? ` <span class="ba-pastille gris">${__("payé par vous-même")}</span>` : ""}</span><span class="m">${ba_dt(l.montant)}</span></label>`).join("")
-        || `<div class="ba-note">${__("Aucun règlement rattaché à cette facture.")}</div>`}
-      <div class="pied"><span>${__("Montant retenu")}</span>
-        <input type="text" inputmode="decimal" class="form-control input-sm ba-retenu" value="${ajuste ? ba_dt(i.retenu) : ""}" placeholder="${ba_dt(i.defaut != null ? i.defaut : i.ht)}">
-        <button type="button" class="btn btn-primary btn-sm" data-action="retenir">${__("Enregistrer")}</button>
-        ${ajuste ? `<button type="button" class="btn btn-default btn-sm" data-action="defaire">↩ ${__("Revenir à la valeur de la facture")}</button>` : ""}
-        <span class="ba-resultat">${ajuste ? `<span class="ba-pastille en_attente">${__("valeur des articles : {0} (prix × {1})", [ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`
-          : ba_nul(i.perso) ? `<span class="ba-pastille gris">${__("valeur de la facture, non ajustée")}</span>`
-          : `<span class="ba-pastille en_attente">${__("{0} payés par vous-même retirés · valeur des articles : {1} (prix × {2})", [ba_dt(i.perso), ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`}</span></div></div>`;
-  }
-
-  cocher_import($bloc) {
-    let somme = 0;
-    $bloc.find("input[type=checkbox]:checked").each(function () { somme += parseFloat($(this).attr("data-montant")) || 0; });
-    $bloc.find(".ba-retenu").val(ba_dt(somme));
-    const ht = parseFloat($bloc.attr("data-ht")) || 0;
-    $bloc.find(".ba-resultat").html(`<span class="ba-pastille gris">${__("à enregistrer : prix × {0}", [ba_qte(ht ? somme / ht : 1)])}</span>`);
-  }
-
-  async retenir($bloc, defaire) {
-    const lignes = defaire ? [] : $bloc.find("input[type=checkbox]:checked").map(function () { return $(this).attr("data-id"); }).get();
-    const retenu = defaire ? "" : ($bloc.find(".ba-retenu").val() || "").trim();
-    await frappe.call({ method: BA_API + "retenir_import", args: { annee: this.annee, facture: $bloc.attr("data-facture"), retenu, lignes }, freeze: true });
-    delete this.cache.stock;
-    frappe.show_alert({ message: __("Enregistré : le stock est recalculé."), indicator: "green" });
-    this.aller("stock");
+      ${exclus.map((l) => `<div class="lg" style="display:flex;gap:8px"><span>${ba_esc(l.libelle)}${l.tva ? ` <span class="ba-pastille gris">${__("TVA")}</span>` : ""}
+        <span class="text-muted">· ${ba_esc(String(l.compte || "").replace(/ - [^-]+$/, ""))}</span></span><span class="m" style="margin-left:auto">− ${ba_dt(l.montant)}</span></div>`).join("")}
+      <div class="pied"><span class="ba-resultat">${ba_nul(i.perso) ? `<span class="ba-pastille gris">${__("tous les postes comptent : valeur de la facture")}</span>`
+        : `<span class="ba-pastille en_attente">${__("{0} retirés · valeur des articles : {1} (prix × {2})", [ba_dt(i.perso), ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`}
+        <span class="text-muted">${i.choisi ? __("votre choix enregistré") : __("choix automatique")}</span></span></div></div>`;
   }
 
   async saisir_stock_initial() {

@@ -248,6 +248,19 @@ class TestDepenses(unittest.TestCase):
         # rien de personnel : rien ne bouge
         self.assertEqual(R.retirer_personnel(100.0, 19.0, {"cheque": 119.0}), (100.0, 19.0, {"cheque": 119.0}, 0.0))
 
+    def test_les_postes_a_ne_pas_compter_d_une_facture_d_achat(self):
+        postes = [{"id": "a", "compte": "Prêts garantis - A&S", "montant": 80000.0, "tva": False},
+                  {"id": "b", "compte": "Compte Wassim Euros - A&S", "montant": 58371.945, "tva": False},
+                  {"id": "c", "compte": "TVA 19% - A&S", "montant": 79.672, "tva": True}]
+        # rien d'enregistré : un import perd ce que le propriétaire a payé lui-même, une facture locale rien
+        self.assertEqual(R.postes_exclus(postes, None, True), {"b"})
+        self.assertEqual(R.postes_exclus(postes, None, False), set())
+        # son choix enregistré fait foi, même vide ; un poste disparu de la facture est oublié
+        self.assertEqual(R.postes_exclus(postes, ["a", "c", "zzz"], True), {"a", "c"})
+        self.assertEqual(R.postes_exclus(postes, [], True), set())
+        self.assertEqual(R.retrait(postes, {"a", "c"}), (80079.672, 79.672))      # total retiré, dont TVA
+        self.assertEqual(R.retrait(postes, set()), (0.0, 0.0))
+
     def test_la_tva_d_une_depense_suit_le_hors_taxe(self):
         self.assertEqual(R.tva_de_la_charge({"Fournitures": 300.0, "Entretien": 100.0}, 76.0), {"Fournitures": 57.0, "Entretien": 19.0})
         self.assertEqual(R.tva_de_la_charge({"Loyer": 900.0}, 0), {"Loyer": 0.0})
