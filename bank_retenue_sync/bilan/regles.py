@@ -478,6 +478,36 @@ def lire_stock_initial(texte: str, connus=None) -> dict:
     return {"lignes": lignes, "refus": refus}
 
 
+# Règle du comptable (29/12/2026) : pour le STOCK, un import vaut ce que la douane a retenu, plus le transport
+# maritime, le transitaire, le transport, les droits de douane et les frais locaux — rien d'autre.
+LIGNES_STOCK_IMPORT = (("douane", "Valeur en douane"), ("maritime", "Transport maritime"), ("transitaire", "Transitaire"),
+                       ("transport", "Transport"), ("dd", "Droits de douane (DD)"), ("locaux", "Frais locaux"))
+
+
+def valeur_stock_import(saisie) -> float | None:
+    """La valeur d'un import pour le stock : la somme des lignes saisies, ou None si rien n'est saisi."""
+    cles = [c for c, _ in LIGNES_STOCK_IMPORT]
+    montants = [float(saisie[c]) for c in cles if (saisie or {}).get(c) not in (None, "")]
+    return round(sum(montants), 3) if montants else None
+
+
+def proposer_stock_import(postes: list) -> dict:
+    """Ce que les postes de la facture laissent deviner, hors TVA : {"maritime", "transitaire", "transport"}.
+
+    La valeur en douane et les droits de douane ne s'y lisent pas (le poste « douane » mêle droits et TVA) : ils
+    viennent de la déclaration en douane, c'est le propriétaire qui les tape.
+    """
+    resultat = {}
+    for p in postes:
+        if p.get("tva") or float(p["montant"]) <= CENTIME:
+            continue
+        t = sans_accent(p.get("libelle"))
+        cle = "maritime" if "maritime" in t else "transitaire" if "transitaire" in t else "transport" if "transport" in t else None
+        if cle:
+            resultat[cle] = round(resultat.get(cle, 0.0) + float(p["montant"]), 3)
+    return resultat
+
+
 def coefficient_import(ht: float, retenu) -> float:
     """Facture d'import ramenée à un montant retenu : 200 000 HT, 150 000 retenus → 0,75 sur chaque ligne."""
     if retenu is None or not ht or ht <= 0:

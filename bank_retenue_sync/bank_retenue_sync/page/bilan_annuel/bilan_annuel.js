@@ -57,6 +57,9 @@ class BilanAnnuel {
     this.$root.on("click", ".ba-filtre[data-filtre]", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
     this.$root.on("click", '[data-action="plus"]', () => { this.limite += 400; this.peindre_stock(); });
     this.$root.on("change", ".ba-postes input[type=checkbox]", (ev) => this.cocher_postes($(ev.currentTarget).closest(".ba-postes")));
+    this.$root.on("input", ".ba-vs", (ev) => this.somme_valeur_stock($(ev.currentTarget).closest(".ba-import")));
+    this.$root.on("click", '[data-action="valoriser"]', (ev) => this.valoriser($(ev.currentTarget).closest(".ba-import"), false));
+    this.$root.on("click", '[data-action="devaloriser"]', (ev) => this.valoriser($(ev.currentTarget).closest(".ba-import"), true));
     this.$root.on("click", '[data-action="evolution"]', () => this.basculer_evolution());
     this.$root.on("click", ".ba-evo-mode", (ev) => { this.evo_mode = $(ev.currentTarget).attr("data-mode"); this.peindre_evolution(); });
     this.$root.on("click", '[data-action="exclure"]', (ev) => this.exclure($(ev.currentTarget).closest(".ba-postes"), false));
@@ -488,7 +491,7 @@ class BilanAnnuel {
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
 
       <div class="ba-titre">${__("Factures d’import")}</div>
-      <div class="ba-note">${__("La valeur des articles = le hors taxe de la facture moins les postes à ne pas compter ; les prix de toutes ses lignes prennent le même coefficient. Pour choisir les postes : onglet « Achats et dépenses », touchez la facture, cochez, enregistrez.")}</div>
+      <div class="ba-note">${__("Règle du comptable : pour le stock, un import vaut sa valeur en douane + le transport maritime + le transitaire + le transport + les droits de douane + les frais locaux. Ouvrez « Valeur pour le stock », tapez ces montants, enregistrez : les prix de toutes les lignes de la facture prennent le même coefficient. Tant que rien n’est saisi, la valeur est le hors taxe de la facture moins les postes non comptés des achats.")}</div>
       <div class="ba-imports">${d.imports.map((i) => this.bloc_import(i)).join("") || `<div class="ba-note">${__("Aucune facture d’import cette année.")}</div>`}</div>
 
       <div class="ba-titre">${__("Articles")}</div>
@@ -540,16 +543,56 @@ class BilanAnnuel {
   }
 
   bloc_import(i) {
-    const exclus = i.lignes.filter((l) => l.exclu);
-    return `<div class="ba-import" data-facture="${ba_esc(i.facture)}">
+    const exclus = i.lignes.filter((l) => l.exclu), saisi = i.comptable != null;
+    const lignes = [["douane", __("Valeur en douane")], ["maritime", __("Transport maritime")], ["transitaire", __("Transitaire")],
+      ["transport", __("Transport")], ["dd", __("Droits de douane (DD)")], ["locaux", __("Frais locaux")]];
+    const valeur = (k) => (saisi ? i.stock[k] : i.propose[k]);
+    return `<div class="ba-import" data-facture="${ba_esc(i.facture)}" data-ht="${i.ht}">
       <div class="tete"><span class="nom">${ba_esc(i.fournisseur)}</span>
         <span><a href="/app/purchase-invoice/${encodeURIComponent(i.facture)}" target="_blank">${ba_esc(i.facture)}</a> · ${ba_jour(i.date)} · ${__("{0} lignes d’articles", [i.articles])}</span></div>
       <div class="ba-note" style="margin:4px 0 6px">${__("HT {0} · TVA {1} · TTC {2}", [ba_dt(i.ht), ba_dt(i.tva), ba_dt(i.ttc)])}</div>
-      ${exclus.map((l) => `<div class="lg" style="display:flex;gap:8px"><span>${ba_esc(l.libelle)}${l.tva ? ` <span class="ba-pastille gris">${__("TVA")}</span>` : ""}
-        <span class="text-muted">· ${ba_esc(String(l.compte || "").replace(/ - [^-]+$/, ""))}</span></span><span class="m" style="margin-left:auto">− ${ba_dt(l.montant)}</span></div>`).join("")}
-      <div class="pied"><span class="ba-resultat">${ba_nul(i.perso) ? `<span class="ba-pastille gris">${__("tous les postes comptent : valeur de la facture")}</span>`
-        : `<span class="ba-pastille en_attente">${__("{0} retirés · valeur des articles : {1} (prix × {2})", [ba_dt(i.perso), ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`}
-        <span class="text-muted">${i.choisi ? __("votre choix enregistré") : __("choix automatique")}</span></span></div></div>`;
+      <div class="pied" style="border-top:0;margin-top:0;padding-top:0"><span class="ba-resultat">${saisi
+        ? `<span class="ba-pastille encaisse">${__("valeur du comptable : {0} (prix × {1})", [ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`
+        : ba_nul(i.perso) ? `<span class="ba-pastille gris">${__("valeur de la facture")}</span>`
+        : `<span class="ba-pastille en_attente">${__("{0} de postes non comptés retirés · valeur des articles : {1} (prix × {2})", [ba_dt(i.perso), ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`}</span></div>
+      <details class="ba-valeur-stock" style="margin-top:8px" ${saisi ? "open" : ""}>
+        <summary style="cursor:pointer;font-weight:600">${__("Valeur pour le stock, selon le comptable")}</summary>
+        <div class="ba-note" style="margin:6px 0">${__("Tapez les montants hors taxe, en dinars : leur somme devient la valeur des articles de cette facture dans le stock. La valeur en douane et les droits de douane se lisent sur la déclaration en douane. Les achats ne changent pas.")}
+          ${saisi ? "" : Object.keys(i.propose).length ? __("Les montants déjà remplis sont proposés d’après les postes de la facture : vérifiez-les.") : ""}</div>
+        ${lignes.map(([k, nom]) => `<label class="lg"><span style="min-width:200px">${nom}</span>
+          <input type="text" inputmode="decimal" class="form-control input-sm ba-vs" data-cle="${k}" style="width:150px;text-align:right" value="${valeur(k) != null ? ba_dt(valeur(k)) : ""}"></label>`).join("")}
+        <div class="pied"><span>${__("Valeur des articles")}</span> <b class="ba-vs-somme">–</b> <span class="text-muted ba-vs-coef"></span>
+          <button type="button" class="btn btn-primary btn-sm" data-action="valoriser">${__("Enregistrer")}</button>
+          ${saisi ? `<button type="button" class="btn btn-default btn-sm" data-action="devaloriser">↩ ${__("Revenir à la valeur de la facture")}</button>` : ""}</div>
+        <details style="margin-top:6px"><summary class="text-muted" style="cursor:pointer">${__("Les postes de la facture, pour vous aider")}</summary>
+          ${i.lignes.map((l) => `<div class="lg" style="display:flex;gap:8px"><span class="m" style="min-width:110px;text-align:right">${ba_dt(l.montant)}</span>
+            <span>${ba_esc(l.libelle)}${l.tva ? ` <span class="ba-pastille gris">${__("TVA")}</span>` : ""}${l.exclu ? ` <span class="ba-pastille gris">${__("non compté dans les achats")}</span>` : ""}
+            <span class="text-muted">· ${ba_esc(String(l.compte || "").replace(/ - [^-]+$/, ""))}</span></span></div>`).join("")}</details>
+      </details></div>`;
+  }
+
+  // « 1 234,500 » tapé à la française → nombre ; vide → null.
+  lire_montant(texte) {
+    const t = String(texte || "").replace(/[\s\u202f\u00a0]/g, "").replace(",", ".");
+    return t === "" || isNaN(+t) ? null : +t;
+  }
+
+  somme_valeur_stock($bloc) {
+    let somme = 0, saisi = false;
+    $bloc.find(".ba-vs").each((_, e) => { const n = this.lire_montant($(e).val()); if (n != null) { somme += n; saisi = true; } });
+    const ht = parseFloat($bloc.attr("data-ht")) || 0;
+    $bloc.find(".ba-vs-somme").text(saisi ? ba_dt(somme) : "–");
+    $bloc.find(".ba-vs-coef").text(saisi && ht ? __("prix × {0}", [ba_qte(somme / ht)]) : "");
+  }
+
+  async valoriser($bloc, defaire) {
+    const valeurs = {};
+    $bloc.find(".ba-vs").each((_, e) => { valeurs[$(e).attr("data-cle")] = ($(e).val() || "").trim(); });
+    await frappe.call({ method: BA_API + "valoriser_import", args: { facture: $bloc.attr("data-facture"), valeurs, defaire: defaire ? 1 : 0 }, freeze: true });
+    delete this.cache.stock;
+    delete this.cache.resultat;
+    frappe.show_alert({ message: defaire ? __("Retour à la valeur de la facture.") : __("Enregistré : le stock est recalculé."), indicator: "green" });
+    this.aller("stock");
   }
 
   async saisir_stock_initial() {

@@ -137,7 +137,7 @@ def choix_postes(noms) -> dict:
             regl[f.annee] = reglages(f.annee)["imports"]
         choix = (regl[f.annee].get(nom) or {}).get("exclus")
         est_import = _est_import(f.country, f.supplier_group)
-        if choix is None and not est_import:
+        if choix is None and not est_import and not (regl[f.annee].get(nom) or {}).get("stock"):
             continue
         ps = postes(nom)
         ids = R.postes_exclus(ps, choix, est_import)
@@ -145,7 +145,7 @@ def choix_postes(noms) -> dict:
             x["exclu"] = x["id"] in ids
         total, tva = R.retrait(ps, ids)
         resultat[nom] = {"postes": ps, "exclus": ids, "choisi": choix is not None, "import": est_import,
-                         "retire": total, "retire_tva": tva}
+                         "retire": total, "retire_tva": tva, "stock": (regl[f.annee].get(nom) or {}).get("stock") or {}}
     return resultat
 
 
@@ -562,7 +562,9 @@ def imports(annee) -> list:
     """Les factures d'achat de l'année dont la valeur est ajustée : les imports, et celles où il a coché des postes.
 
     La valeur des articles = le hors taxe moins les postes à ne pas compter ; toutes les lignes de la facture prennent
-    le même coefficient (200 000 HT, 50 000 retirés → prix × 0,75).
+    le même coefficient (200 000 HT, 50 000 retirés → prix × 0,75). Si la valeur du comptable est saisie pour le stock
+    (`regles.LIGNES_STOCK_IMPORT` : valeur en douane, transports, transitaire, droits de douane, frais locaux), c'est
+    elle qui vaut pour le stock ; les achats, eux, ne bougent pas.
     """
     debut, fin = bornes(annee)
     fs = frappe.db.sql("""select p.name, p.posting_date, p.supplier, p.supplier_name, p.base_net_total, p.base_grand_total,
@@ -580,12 +582,16 @@ def imports(annee) -> list:
         ht = flt(f.base_net_total)
         retire = c["retire"] - c["retire_tva"]
         valeur = max(ht - retire, 0.0)
+        comptable = R.valeur_stock_import(c["stock"])
+        if comptable is not None:
+            valeur, retire = comptable, ht - comptable      # la règle du comptable l'emporte, pour le stock seulement
         resultat.append({"facture": f.name, "date": str(f.posting_date), "fournisseur": f.supplier_name or f.supplier,
                          "ht": round(ht, 3), "tva": round(flt(f.base_total_taxes_and_charges), 3),
                          "ttc": round(flt(f.base_grand_total), 3), "articles": cint(f.lignes), "lignes": c["postes"],
                          "perso": c["retire"], "choisi": c["choisi"], "import": c["import"],
-                         "coefficient": round(R.coefficient_import(ht, valeur) if retire > R.CENTIME else 1.0, 6),
-                         "valeur": round(valeur if retire > R.CENTIME else ht, 3)})
+                         "stock": c["stock"], "comptable": comptable, "propose": R.proposer_stock_import(c["postes"]),
+                         "coefficient": round(R.coefficient_import(ht, valeur) if abs(retire) > R.CENTIME else 1.0, 6),
+                         "valeur": round(valeur if abs(retire) > R.CENTIME else ht, 3)})
     return resultat
 
 

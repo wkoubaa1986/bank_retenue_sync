@@ -121,13 +121,60 @@ def exclure_postes(facture, exclus=None, defaire=0):
     annee = getdate(date).year
     exclus = json.loads(exclus) if isinstance(exclus, str) else (exclus or [])
     imp = L.reglages(annee)["imports"]
+    choix = imp.get(facture) or {}
     if cint(defaire):
-        imp.pop(facture, None)
+        choix.pop("exclus", None)
     else:
         connus = {p["id"] for p in L.postes(facture)}
         inconnus = [x for x in exclus if str(x) not in connus]
         if inconnus:
             frappe.throw("Ces postes ne sont plus sur la facture : rechargez la page.")
-        imp[facture] = {"exclus": [str(x) for x in exclus]}
+        choix["exclus"] = [str(x) for x in exclus]
+    _ranger_choix(imp, facture, choix)
+    L.enregistrer(annee, imports=imp)
+    return True
+
+
+def _ranger_choix(imp: dict, facture: str, choix: dict):
+    """Garde le choix d'une facture (postes exclus, valeur pour le stock) ; plus rien dedans → la facture est oubliée."""
+    choix = {k: v for k, v in choix.items() if k in ("exclus", "stock") and (k == "exclus" or v)}
+    if choix:
+        imp[facture] = choix
+    else:
+        imp.pop(facture, None)
+
+
+@frappe.whitelist()
+def valoriser_import(facture, valeurs=None, defaire=0):
+    """La valeur d'une facture d'import POUR LE STOCK, selon la règle du comptable (`regles.LIGNES_STOCK_IMPORT`).
+
+    `valeurs` : {"douane", "maritime", "transitaire", "transport", "dd", "locaux"} en DT hors taxe, tapés par le
+    propriétaire ; leur somme devient la valeur des articles (prix × coefficient). `defaire` : revenir à la valeur
+    tirée de la facture. Les achats ne bougent pas. Rangé dans l'année de la facture.
+    """
+    _acces()
+    date = frappe.db.get_value("Purchase Invoice", {"name": facture, "docstatus": 1}, "posting_date")
+    if not date:
+        frappe.throw("Facture d'achat introuvable.")
+    annee = getdate(date).year
+    valeurs = json.loads(valeurs) if isinstance(valeurs, str) else (valeurs or {})
+    imp = L.reglages(annee)["imports"]
+    choix = imp.get(facture) or {}
+    if cint(defaire):
+        choix.pop("stock", None)
+    else:
+        stock = {}
+        for cle, nom in R.LIGNES_STOCK_IMPORT:
+            texte = valeurs.get(cle)
+            if texte in (None, ""):
+                continue
+            montant = R.nombre(texte)
+            if montant is None or montant < 0:
+                frappe.throw("« %s » : montant illisible ou négatif." % nom)
+            stock[cle] = round(montant, 3)
+        if not R.valeur_stock_import(stock):
+            frappe.throw("Tapez au moins la valeur en douane.")
+        choix["stock"] = stock
+    _ranger_choix(imp, facture, choix)
     L.enregistrer(annee, imports=imp)
     return True

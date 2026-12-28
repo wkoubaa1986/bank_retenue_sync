@@ -303,6 +303,22 @@ class TestStock(unittest.TestCase):
             (5, "code article inconnu"), (6, "quantité ou valeur négative"), (7, "quantité ou valeur illisible"),
             (8, "il faut trois colonnes : code, quantité, valeur unitaire")])
 
+    def test_la_valeur_d_un_import_pour_le_stock_selon_le_comptable(self):
+        # valeur en douane + transports + transitaire + droits de douane + frais locaux, rien d'autre
+        saisie = {"douane": 126765.484, "maritime": 26509.15, "transitaire": 2534.34, "transport": 691.0, "dd": 2875.0, "locaux": 991.925}
+        self.assertEqual(R.valeur_stock_import(saisie), 160366.899)
+        self.assertEqual(R.valeur_stock_import({"douane": 1000.0, "dd": ""}), 1000.0)
+        self.assertIsNone(R.valeur_stock_import({}))                                # rien de saisi : la facture fait foi
+        self.assertIsNone(R.valeur_stock_import(None))
+        postes = [{"libelle": "Facture Transport MAritime et emagasinage", "montant": 26509.15, "tva": False},
+                  {"libelle": "TVA transport MAritime", "montant": 451.44, "tva": True},
+                  {"libelle": "Facture Transitaire 1", "montant": 1644.566, "tva": False},
+                  {"libelle": "Facture transitaire 2", "montant": 889.774, "tva": False},
+                  {"libelle": "Facture Transport terrestre", "montant": 691.0, "tva": False},
+                  {"libelle": "Douane Frotec", "montant": 28298.542, "tva": False},       # droits et TVA mêlés : pas proposé
+                  {"libelle": "Pret Garantie", "montant": 80000.0, "tva": False}]
+        self.assertEqual(R.proposer_stock_import(postes), {"maritime": 26509.15, "transitaire": 2534.34, "transport": 691.0})
+
     def test_coefficient_d_import(self):
         self.assertEqual(R.coefficient_import(200000, 150000), 0.75)             # l'exemple du propriétaire
         self.assertEqual(R.coefficient_import(200000, None), 1.0)                # rien de retenu = valeur de la facture
