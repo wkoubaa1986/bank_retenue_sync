@@ -266,6 +266,13 @@ class TestDepenses(unittest.TestCase):
         self.assertEqual(R.retrait(postes, {"a", "c"}), (80079.672, 79.672))      # total retiré, dont TVA
         self.assertEqual(R.retrait(postes, set()), (0.0, 0.0))
 
+    def test_le_resultat_de_l_annee(self):
+        self.assertIn("tva collectee", R.COMPTES_HORS_DEPENSES)                    # reversée à l'État : pas une charge
+        # le stock a monté de 30 000 : des achats pas encore vendus, le résultat monte d'autant
+        self.assertEqual(R.resultat(200000, 100000, 60000, 20000, 50000), {"avant_stock": 40000.0, "variation": 30000.0, "resultat": 70000.0})
+        # le stock a baissé : le résultat baisse, jusqu'à la perte
+        self.assertEqual(R.resultat(200000, 100000, 60000, 50000, 5000), {"avant_stock": 40000.0, "variation": -45000.0, "resultat": -5000.0})
+
     def test_la_tva_d_une_depense_suit_le_hors_taxe(self):
         self.assertEqual(R.tva_de_la_charge({"Fournitures": 300.0, "Entretien": 100.0}, 76.0), {"Fournitures": 57.0, "Entretien": 19.0})
         self.assertEqual(R.tva_de_la_charge({"Loyer": 900.0}, 0), {"Loyer": 0.0})

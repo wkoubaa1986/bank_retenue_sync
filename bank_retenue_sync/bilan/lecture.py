@@ -430,7 +430,8 @@ def _a_payer_regle(fin) -> dict:
 def _ecritures_de_charge(annee) -> list:
     """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources", "tva"}].
 
-    Règle du propriétaire (28/12/2026) : le compte « Dépenses non déclarées » n'entre pas dans les dépenses du bilan.
+    Règles du propriétaire : les comptes « Dépenses non déclarées » et « TVA collectee » (la TVA reversée à l'État)
+    n'entrent pas dans les dépenses du bilan (`regles.COMPTES_HORS_DEPENSES`).
     """
     debut, fin = bornes(annee)
     rows = frappe.db.sql("""select je.name, je.posting_date, je.cheque_no, je.user_remark, a.account, a.debit, a.credit,
@@ -703,6 +704,24 @@ def _mouvements(annee) -> tuple:
     """Les factures d'import, les entrées et les sorties d'une année."""
     imp = imports(annee)
     return imp, entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), sorties(annee)
+
+
+def resultat(annee) -> dict:
+    """Bénéfice ou perte de l'année d'après le bilan : ventes HT − achats HT − dépenses HT + variation de stock.
+
+    `stock["connu"]` : faux tant que le stock initial n'est ni saisi ni repris d'une année saisie — la variation ne
+    vaut alors rien, seul le résultat avant stock se lit.
+    """
+    v = par_tiers(annee, vente=True)["totaux"]
+    a = par_tiers(annee, vente=False)["totaux"]
+    d = depenses(annee)["totaux"]
+    s = stock(annee)
+    t = s["totaux"]
+    return {"ventes_ht": v["ht"], "achats_ht": a["ht"], "depenses_ht": d["ht"],
+            **R.resultat(v["ht"], a["ht"], d["ht"], t["valeur_initiale"], t["valeur_finale"]),
+            "stock": {"initial": t["valeur_initiale"], "final": t["valeur_finale"], "connu": s["initial"]["type"] != "aucun",
+                      "origine": s["initial"]["type"], "sans_valeur": t["sans_valeur"], "negatifs": t["negatifs"]},
+            "retire": {"postes": a.get("perso") or 0.0, "depenses": d.get("perso") or 0.0}}
 
 
 def stock_initial(annee) -> tuple:

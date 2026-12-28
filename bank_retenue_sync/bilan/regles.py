@@ -32,8 +32,20 @@ COMPTE_PARTENAIRE = "economiq aqua solution"
 COMPTES_IMPAYE = ("cheques sans provision", "traite bancaire sans provision")
 COMPTES_PERTE = ("perte de non paiement",)
 COMPTES_CARTE = ("carte technologique", "carte total")
-# Règle du propriétaire (28/12/2026) : ce compte de charge n'entre pas dans les dépenses du bilan.
-COMPTES_HORS_DEPENSES = ("depenses non declarees",)
+# Règles du propriétaire : ces comptes de charge n'entrent pas dans les dépenses du bilan. « Dépenses non déclarées »
+# (28/12/2026) ; « TVA collectee » (29/12/2026) : la TVA reversée à l'État à la déclaration mensuelle n'est pas une
+# charge, les ventes et les achats étant déjà comptés hors taxe.
+COMPTES_HORS_DEPENSES = ("depenses non declarees", "tva collectee")
+
+
+def resultat(ventes_ht: float, achats_ht: float, depenses_ht: float, stock_initial: float, stock_final: float) -> dict:
+    """Bénéfice ou perte de l'année : ventes − achats − dépenses + variation de stock (stock final − stock initial).
+
+    Un stock qui monte : des achats pas encore vendus, le résultat monte d'autant ; un stock qui baisse : l'inverse.
+    """
+    avant = float(ventes_ht) - float(achats_ht) - float(depenses_ht)
+    variation = float(stock_final) - float(stock_initial)
+    return {"avant_stock": round(avant, 3), "variation": round(variation, 3), "resultat": round(avant + variation, 3)}
 
 CENTIME = 0.0005
 

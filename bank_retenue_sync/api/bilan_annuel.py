@@ -45,6 +45,13 @@ def achats(annee):
 
 
 @frappe.whitelist()
+def resultat(annee):
+    """Bénéfice ou perte de l'année : ventes − achats − dépenses + variation de stock. Lecture seule."""
+    _acces()
+    return L.resultat(annee)
+
+
+@frappe.whitelist()
 def evolution(annee):
     """L'argent sorti pendant l'année, jour par jour et par façon de payer (achats et dépenses). Lecture seule."""
     _acces()

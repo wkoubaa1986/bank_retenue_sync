@@ -97,7 +97,36 @@ class BilanAnnuel {
     }
     if (onglet === "ventes") this.peindre_ventes();
     else if (onglet === "achats") this.peindre_achats();
+    else if (onglet === "resultat") this.peindre_resultat();
     else this.peindre_stock();
+  }
+
+  // ─────────────── Résultat ───────────────
+  // Bénéfice ou perte : ventes HT − achats HT − dépenses HT + variation de stock.
+  peindre_resultat() {
+    const r = this.cache.resultat, s = r.stock;
+    const signe = (n) => (n >= 0 ? "+ " : "− ") + ba_dt(Math.abs(n));
+    const mot = (n) => (n >= 0 ? __("Bénéfice") : __("Perte"));
+    const ligne = (nom, montant, note, classe) => `<tr class="${classe || ""}"><td style="text-align:left">${nom}${note ? `<br><span class="text-muted" style="font-weight:400">${note}</span>` : ""}</td>
+      <td style="white-space:nowrap">${montant}</td></tr>`;
+    this.$corps.html(`
+      ${s.connu ? "" : `<div class="ba-bandeau"><div class="gros">⚠️ ${__("Le stock initial de {0} n’est pas saisi", [this.annee])}</div>
+        <div>${__("La variation de stock ne vaut rien sans lui : seul le résultat avant variation de stock se lit. Saisissez le stock initial dans l’onglet Stock.")}</div></div>`}
+      <div class="ba-cartes">
+        ${this.carte(__("Résultat avant variation de stock"), ba_dt(r.avant_stock), mot(r.avant_stock), r.avant_stock >= 0 ? "vert" : "rouge")}
+        ${this.carte(__("Variation de stock"), s.connu ? signe(r.variation) : "?", s.connu ? (r.variation >= 0 ? __("le stock a monté : le résultat monte") : __("le stock a baissé : le résultat baisse")) : __("stock initial manquant"), "orange")}
+        ${this.carte(__("Résultat de {0}", [this.annee]), s.connu ? ba_dt(r.resultat) : "?", s.connu ? mot(r.resultat) : __("à calculer quand le stock initial sera saisi"), !s.connu ? "" : r.resultat >= 0 ? "vert" : "rouge")}
+      </div>
+      <div class="ba-defile"><table class="ba-table"><tbody>
+        ${ligne(__("Ventes HT"), ba_dt(r.ventes_ht), __("factures de vente de l’année"))}
+        ${ligne(__("Achats HT"), "− " + ba_dt(r.achats_ht), ba_nul(r.retire.postes) ? __("factures d’achat de l’année") : __("factures d’achat de l’année, après {0} de postes non comptés", [ba_dt(r.retire.postes)]))}
+        ${ligne(__("Dépenses HT"), "− " + ba_dt(r.depenses_ht), __("écritures de charge, sans « Dépenses non déclarées », sans « TVA collectee »{0}", [ba_nul(r.retire.depenses) ? "" : __(" et sans {0} payés par vous-même", [ba_dt(r.retire.depenses)])]))}
+        ${ligne(__("Résultat avant variation de stock"), ba_dt(r.avant_stock), "", "total")}
+        ${ligne(__("Variation de stock"), s.connu ? signe(r.variation) : "?", __("stock final {0} − stock initial {1}", [ba_dt(s.final), ba_dt(s.initial)])
+          + (s.sans_valeur || s.negatifs ? " · " + __("{0} articles sans valeur, {1} en négatif", [s.sans_valeur, s.negatifs]) : ""))}
+        ${ligne(__("Résultat de {0}", [this.annee]), s.connu ? ba_dt(r.resultat) : "?", s.connu ? mot(r.resultat) : "", "total")}
+      </tbody></table></div>
+      <div class="ba-note">${__("Résultat = ventes HT − achats HT − dépenses HT + (stock final − stock initial). Un stock qui monte, ce sont des achats pas encore vendus : le résultat monte d’autant ; un stock qui baisse, l’inverse. Le remboursement des véhicules est compté en dépense, à la place d’un amortissement. Ce résultat ne contient ni les postes non comptés, ni ce que vous payez vous-même, ni l’impôt sur les sociétés.")}</div>`);
   }
 
   carte(titre, valeur, sous, couleur) {
@@ -276,7 +305,7 @@ class BilanAnnuel {
         <input type="search" class="form-control ba-cherche" data-zone="depenses" placeholder="${__("Chercher un compte ou un libellé")}" value="${ba_esc(this.q.depenses)}">
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="depenses">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; les colonnes de paiement, les mêmes que pour les factures d’achat, répartissent le TTC, c’est-à-dire l’argent sorti. Une sortie de banque est un chèque ou une traite quand le libellé de l’écriture le dit (« Chq N° », « Traite ») ; sinon c’est un virement ou un prélèvement. « Reste à payer » = la part d’une dépense pas encore réglée à la fin de l’année ; réglée dans l’année, elle prend le mode de son règlement. « Écriture » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
+      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées » et « TVA collectee » (la TVA reversée à l’État n’est pas une charge). HT = la charge, TVA = celle de l’écriture ; les colonnes de paiement, les mêmes que pour les factures d’achat, répartissent le TTC, c’est-à-dire l’argent sorti. Une sortie de banque est un chèque ou une traite quand le libellé de l’écriture le dit (« Chq N° », « Traite ») ; sinon c’est un virement ou un prélèvement. « Reste à payer » = la part d’une dépense pas encore réglée à la fin de l’année ; réglée dans l’année, elle prend le mode de son règlement. « Écriture » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
       ${ba_nul(td.perso) ? "" : `<div class="ba-note"><b>${__("{0} payés par vous-même (Compte Wassim Euros, Revolut) ne sont pas comptés : {1} lignes retirées.", [ba_dt(td.perso), td.perso_lignes])}</b></div>`}
       <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>
       ${this.total_achats_depenses()}`);
@@ -418,6 +447,7 @@ class BilanAnnuel {
     await frappe.call({ method: BA_API + "exclure_postes", args: { facture: $bloc.attr("data-facture"), exclus, defaire: defaire ? 1 : 0 }, freeze: true });
     delete this.cache.achats;
     delete this.cache.stock;
+    delete this.cache.resultat;
     this.cache_evolution = null;
     frappe.show_alert({ message: defaire ? __("Choix oublié : retour à la règle automatique.") : __("Enregistré : les achats et le stock sont recalculés."), indicator: "green" });
     this.aller(this.onglet);
@@ -551,7 +581,7 @@ class BilanAnnuel {
         }
         const r = await appeler(t, false);
         d.hide();
-        delete this.cache.stock;
+        delete this.cache.stock; delete this.cache.resultat;
         frappe.show_alert({ message: __("Stock initial enregistré : {0} articles, {1} DT.", [r.articles, ba_dt(r.valeur)]), indicator: "green" });
         this.aller("stock");
       },
