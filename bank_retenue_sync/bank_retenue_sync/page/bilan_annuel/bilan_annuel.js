@@ -162,19 +162,19 @@ class BilanAnnuel {
     const attente = (l) => (vente ? `<td class="${ba_nul(l.attente) ? "zero" : "attente"}" title="${ba_esc(this.attente_texte(l))}">${ba_nul(l.attente) ? "–" : ba_dt(l.attente)}${
       ba_nul(l.attente) ? "" : ` <span class="text-muted" style="font-weight:400">${ba_esc(Object.keys(l.attente_modes || {}).map((k) => BA_MODES[k] || k).join(" · "))}</span>`}</td>` : "");
     const ligne = (l) => `<tr class="ligne" data-tiers="${ba_esc(l.tiers)}" data-vente="${vente ? 1 : 0}" ${par_facture ? `data-facture="${ba_esc(l.name)}"` : ""}>
-      ${debut(l)}${ba_td(l.ttc)}${c.modes.map((k) => ba_td(l[k])).join("")}${ba_td(divers(l))}${ba_td(l.dette, "alerte")}${attente(l)}
+      ${debut(l)}${ba_td(l.ht)}${ba_td(l.tva)}${ba_td(l.ttc)}${c.modes.map((k) => ba_td(l[k])).join("")}${ba_td(divers(l))}${ba_td(l.dette, "alerte")}${attente(l)}
       <td class="${ba_nul(l.depuis) ? "zero" : "attente"}" title="${ba_esc(this.depuis_texte(l))}">${ba_nul(l.depuis) ? "–" : ba_dt(l.depuis)}${par_facture && !ba_nul(l.depuis) ? ` <span class="text-muted" style="font-weight:400">${ba_esc(this.depuis_texte(l).replace(/ : [^·]*/g, ""))}</span>` : ""}</td></tr>`;
     const total = `<tr class="total"><td colspan="${par_facture ? 3 : 1}">${__("Total · {0} factures · {1} {2}", [t.factures, t.tiers, m.tous])}</td>${par_facture ? "" : `<td>${t.factures}</td>`}
-      ${ba_td(t.ttc)}${c.modes.map((k) => ba_td(t[k])).join("")}${ba_td(divers(t))}${ba_td(t.dette, "alerte")}${attente(t)}${ba_td(t.depuis, "attente")}</tr>`;
+      ${ba_td(t.ht)}${ba_td(t.tva)}${ba_td(t.ttc)}${c.modes.map((k) => ba_td(t[k])).join("")}${ba_td(divers(t))}${ba_td(t.dette, "alerte")}${attente(t)}${ba_td(t.depuis, "attente")}</tr>`;
     const suite = (n, tout) => (tout > n ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="suite" data-zone="${zone}">${__("Afficher la suite ({0} sur {1})", [n, tout])}</button></div>` : "");
 
     const a = d.avant, ta = a.totaux;
     const src_a = this.filtrer(par_facture ? a.factures : a.lignes, this.q[zone]);
     const ligne_a = (l) => `<tr class="${par_facture ? "ligne" : ""}" ${par_facture ? `data-tiers="${ba_esc(l.tiers)}" data-vente="${vente ? 1 : 0}" data-facture="${ba_esc(l.name)}" data-annee="${String(l.date).slice(0, 4)}"` : ""}>
       ${debut(l)}${c.modes.map((k) => ba_td(l[k])).join("")}${ba_td(divers(l))}${ba_td(l.total)}</tr>`;
-    return `<div class="ba-defile"><table class="ba-table"><thead><tr>${tete}<th>${__("TTC")}</th>
+    return `<div class="ba-defile"><table class="ba-table"><thead><tr>${tete}<th>${__("HT")}</th><th>${__("TVA")}</th><th>${__("TTC")}</th>
         ${c.modes.map((k) => `<th>${BA_MODES[k]}</th>`).join("")}<th>${c.titre}</th><th>${m.dette}</th>${vente ? `<th>${__("dont pas encore encaissé")}</th>` : ""}<th>${m.depuis}</th></tr></thead>
-        <tbody>${total}${vues.map(ligne).join("") || `<tr><td colspan="15" class="ba-vide">${__("Rien ne correspond.")}</td></tr>`}</tbody></table></div>
+        <tbody>${total}${vues.map(ligne).join("") || `<tr><td colspan="17" class="ba-vide">${__("Rien ne correspond.")}</td></tr>`}</tbody></table></div>
       ${suite(vues.length, source.length)}
       <div class="ba-titre">${m.avant}</div>
       <div class="ba-note">${vente ? __("Ces encaissements soldent des dettes des années précédentes : ils ne font pas partie des factures de {0}.", [this.annee])
@@ -205,8 +205,8 @@ class BilanAnnuel {
         <input type="search" class="form-control ba-cherche" data-zone="${zone}" placeholder="${m.cherche}" value="${ba_esc(this.q[zone])}">
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="${zone}">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      <div class="ba-note">${vente ? __("« Espèces » = ce qui est entré dans la caisse (compte Espèces) et les espèces encaissées par Economiq, comme dans la page Caisse Espèces ; des espèces versées sur une banque sont avec les virements. La part d’une facture sans paiement rattaché compte aussi comme des espèces, comme une perte de non-paiement et comme un avoir. Une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année ; « dont pas encore encaissé » = les chèques, traites et cartes reçus qui ne sont pas encore passés en banque. Touchez une ligne pour voir chaque paiement.")
-        : __("« Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}</div>
+      <div class="ba-note">${vente ? __("« Espèces » = ce qui est entré dans la caisse (compte Espèces) et les espèces encaissées par Economiq, comme dans la page Caisse Espèces ; des espèces versées sur une banque sont avec les virements. La part d’une facture sans paiement rattaché compte aussi comme des espèces, comme une perte de non-paiement et comme un avoir. Une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année ; « dont pas encore encaissé » = les chèques, traites et cartes reçus qui ne sont pas encore passés en banque. Touchez une ligne pour voir chaque paiement. TTC = HT + TVA + timbre fiscal.")
+        : __("TTC = HT + TVA + timbre fiscal, avant retenue à la source. « Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}</div>
       <div class="ba-zone" data-zone="${zone}">${this.tables_factures(zone)}</div>`;
   }
 
@@ -220,13 +220,13 @@ class BilanAnnuel {
     const vues = source.slice(0, this.lim.depenses);
     const ligne = (l) => par_ecriture
       ? `<tr><td>${ba_jour(l.date)}</td><td><a href="/app/journal-entry/${encodeURIComponent(l.piece)}" target="_blank">${ba_esc(l.piece)}</a></td>
-          <td style="text-align:left;white-space:normal">${ba_esc(l.libelle)}</td><td style="text-align:left">${ba_esc(nom(l.compte))}</td>${ba_td(l.total)}${sources.map((s) => ba_td(l[s])).join("")}</tr>`
-      : `<tr class="ligne" data-compte="${ba_esc(l.compte)}"><td>${ba_esc(nom(l.compte))}</td><td>${l.ecritures}</td>${ba_td(l.total)}${sources.map((s) => ba_td(l[s])).join("")}</tr>`;
+          <td style="text-align:left;white-space:normal">${ba_esc(l.libelle)}</td><td style="text-align:left">${ba_esc(nom(l.compte))}</td>${ba_td(l.ht)}${ba_td(l.tva)}${ba_td(l.ttc)}${sources.map((s) => ba_td(l[s])).join("")}</tr>`
+      : `<tr class="ligne" data-compte="${ba_esc(l.compte)}"><td>${ba_esc(nom(l.compte))}</td><td>${l.ecritures}</td>${ba_td(l.ht)}${ba_td(l.tva)}${ba_td(l.ttc)}${sources.map((s) => ba_td(l[s])).join("")}</tr>`;
     return `<div class="ba-defile"><table class="ba-table"><thead><tr>${par_ecriture
         ? `<th>${__("Date")}</th><th>${__("Écriture")}</th><th style="text-align:left">${__("Libellé")}</th><th style="text-align:left">${__("Compte de charge")}</th>`
-        : `<th>${__("Compte de charge")}</th><th>${__("Lignes")}</th>`}<th>${__("Total")}</th>${sources.map((s) => `<th>${BA_SOURCES[s]}</th>`).join("")}</tr></thead>
+        : `<th>${__("Compte de charge")}</th><th>${__("Lignes")}</th>`}<th>${__("HT")}</th><th>${__("TVA")}</th><th>${__("TTC")}</th>${sources.map((s) => `<th>${BA_SOURCES[s]}</th>`).join("")}</tr></thead>
       <tbody><tr class="total"><td colspan="${par_ecriture ? 4 : 1}">${__("Total · {0} lignes d’écriture", [td.ecritures])}</td>${par_ecriture ? "" : `<td>${td.ecritures}</td>`}
-        ${ba_td(td.total)}${sources.map((s) => ba_td(td[s])).join("")}</tr>${vues.map(ligne).join("")}</tbody></table></div>
+        ${ba_td(td.ht)}${ba_td(td.tva)}${ba_td(td.ttc)}${sources.map((s) => ba_td(td[s])).join("")}</tr>${vues.map(ligne).join("")}</tbody></table></div>
       ${source.length > vues.length ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="suite" data-zone="depenses">${__("Afficher la suite ({0} sur {1})", [vues.length, source.length])}</button></div>` : ""}`;
   }
 
@@ -237,7 +237,7 @@ class BilanAnnuel {
       ${this.bloc_factures("achats")}
       <div class="ba-titre">${__("Dépenses passées par écriture")}</div>
       <div class="ba-cartes">
-        ${this.carte(__("Dépenses en {0}", [this.annee]), ba_dt(td.total), __("{0} lignes d’écriture", [td.ecritures]), "bleu")}
+        ${this.carte(__("Dépenses HT en {0}", [this.annee]), ba_dt(td.ht), __("{0} lignes d’écriture · TVA {1} · TTC {2}", [td.ecritures, ba_dt(td.tva), ba_dt(td.ttc)]), "bleu")}
         ${this.carte(__("Payées en espèces"), ba_dt(td.especes), "", "")}
         ${this.carte(__("Payées par la banque"), ba_dt(td.banque), __("carte : {0}", [ba_dt(td.carte)]), "")}
       </div>
@@ -246,7 +246,7 @@ class BilanAnnuel {
         <input type="search" class="form-control ba-cherche" data-zone="depenses" placeholder="${__("Chercher un compte ou un libellé")}" value="${ba_esc(this.q.depenses)}">
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="depenses">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». « Autre » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
+      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; Espèces, Banque, Carte et À payer répartissent le TTC, c’est-à-dire l’argent sorti. Une écriture n’a pas de mode de paiement : on sait de quel compte l’argent sort (caisse, banque, carte), pas si c’est un chèque, un virement ou un prélèvement. « Autre » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
       <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>`);
   }
 
@@ -273,7 +273,7 @@ class BilanAnnuel {
   }
 
   async detail_tiers($ligne) {
-    const $td = this.ouvrir($ligne, 16);
+    const $td = this.ouvrir($ligne, 18);
     if (!$td) return;
     const vente = $ligne.attr("data-vente") === "1" ? 1 : 0;
     const annee = $ligne.attr("data-annee") || this.annee;
@@ -297,12 +297,12 @@ class BilanAnnuel {
   }
 
   detail_depense($ligne) {
-    const $td = this.ouvrir($ligne, 8);
+    const $td = this.ouvrir($ligne, 10);
     if (!$td) return;
     const compte = $ligne.attr("data-compte");
     const ls = this.cache.achats.depenses.ecritures.filter((l) => l.compte === compte);
-    $td.html(ls.map((l) => `<div class="ba-facture"><div class="tete"><span>${ba_jour(l.date)}</span><b>${ba_dt(l.total)}</b>
-      <span>${ba_esc(l.libelle)}</span>${Object.keys(BA_SOURCES).filter((s) => !ba_nul(l[s])).map((s) => `<span class="ba-pastille gris">${BA_SOURCES[s]}</span>`).join("")}
+    $td.html(ls.map((l) => `<div class="ba-facture"><div class="tete"><span>${ba_jour(l.date)}</span><b>${ba_dt(l.ttc)}</b> ${__("TTC")}
+      <span class="text-muted">${__("HT {0} · TVA {1}", [ba_dt(l.ht), ba_dt(l.tva)])}</span><span>${ba_esc(l.libelle)}</span>${Object.keys(BA_SOURCES).filter((s) => !ba_nul(l[s])).map((s) => `<span class="ba-pastille gris">${BA_SOURCES[s]}</span>`).join("")}
       <a href="/app/journal-entry/${encodeURIComponent(l.piece)}" target="_blank" class="text-muted">${ba_esc(l.piece)}</a></div></div>`).join(""));
   }
 
@@ -470,13 +470,13 @@ class BilanAnnuel {
         titres = [...debut_t, ...d.colonnes.map((c) => BA_MODES[c]), "Total"];
         lignes = (par_facture ? d.avant.factures : d.avant.lignes).map((l) => [...debut(l), ...d.colonnes.map((c) => n(l[c])), n(l.total)]);
       } else {
-        titres = [...debut_t, "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", "Dont sans paiement rattaché", ...(vente ? ["Dont avoirs"] : []), m.dette, ...(vente ? ["Dont pas encore encaissé", "Détail pas encore encaissé"] : []), m.depuis, m.du, "Détail depuis"];
-        lignes = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]).map((l) => [...debut(l), n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.suppose), ...(vente ? [n(l.avoirs)] : []), n(l.dette), ...(vente ? [n(l.attente), this.attente_texte(l)] : []), n(l.depuis), n(l.du), this.depuis_texte(l)]);
+        titres = [...debut_t, "HT", "TVA", "Timbre et divers", "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", "Dont sans paiement rattaché", ...(vente ? ["Dont avoirs"] : []), m.dette, ...(vente ? ["Dont pas encore encaissé", "Détail pas encore encaissé"] : []), m.depuis, m.du, "Détail depuis"];
+        lignes = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]).map((l) => [...debut(l), n(l.ht), n(l.tva), n(Math.round((l.ttc - l.ht - l.tva) * 1000) / 1000), n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.suppose), ...(vente ? [n(l.avoirs)] : []), n(l.dette), ...(vente ? [n(l.attente), this.attente_texte(l)] : []), n(l.depuis), n(l.du), this.depuis_texte(l)]);
       }
     } else if (quoi === "depenses") {
       const d = this.cache.achats.depenses, par_ecriture = this.vue.depenses === "ecritures";
-      titres = [...(par_ecriture ? ["Date", "Écriture", "Libellé", "Compte de charge"] : ["Compte de charge", "Lignes"]), "Total", ...d.sources.map((s) => BA_SOURCES[s])];
-      lignes = this.filtrer(par_ecriture ? d.ecritures : d.lignes, this.q.depenses).map((l) => [...(par_ecriture ? [l.date, l.piece, l.libelle, l.compte] : [l.compte, l.ecritures]), n(l.total), ...d.sources.map((s) => n(l[s]))]);
+      titres = [...(par_ecriture ? ["Date", "Écriture", "Libellé", "Compte de charge"] : ["Compte de charge", "Lignes"]), "HT", "TVA", "TTC", ...d.sources.map((s) => BA_SOURCES[s])];
+      lignes = this.filtrer(par_ecriture ? d.ecritures : d.lignes, this.q.depenses).map((l) => [...(par_ecriture ? [l.date, l.piece, l.libelle, l.compte] : [l.compte, l.ecritures]), n(l.ht), n(l.tva), n(l.ttc), ...d.sources.map((s) => n(l[s]))]);
     } else {
       titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté sortie", "Qté finale", "Coût moyen", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
       lignes = this.lignes_stock().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_initiale), n(l.qty_entree), n(l.qty_sortie), n(l.qty_finale),

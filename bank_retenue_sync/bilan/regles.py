@@ -211,14 +211,14 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
 def cumuler(lignes: list, colonnes) -> dict:
     """Additionne des factures déjà situées (`situer`) : un client, un fournisseur ou toute l'année."""
     t = {c: 0.0 for c in colonnes}
-    t.update({"factures": 0, "ttc": 0.0, "perte": 0.0, "suppose": 0.0, "avoirs": 0.0, "depuis": 0.0, "attente": 0.0, "dette": 0.0,
-              "du": 0.0})
+    t.update({"factures": 0, "ht": 0.0, "tva": 0.0, "ttc": 0.0, "perte": 0.0, "suppose": 0.0, "avoirs": 0.0, "depuis": 0.0,
+              "attente": 0.0, "dette": 0.0, "du": 0.0})
     depuis, attente = {}, {}
     for l in lignes:
         t["factures"] += 1
         for k in t:
             if k != "factures":
-                t[k] += l[k]
+                t[k] += l.get(k) or 0.0        # « ht » et « tva » viennent de la facture, pas de `situer`
         for k, v in (l.get("depuis_modes") or {}).items():
             depuis[k] = depuis.get(k, 0.0) + v
         for k, v in (l.get("attente_modes") or {}).items():
@@ -253,6 +253,27 @@ def source_du_compte(compte, type_compte: str | None, racine: str | None = None)
     if type_compte == "Bank" and nom not in COMPTES_DETTE + COMPTES_ATTENTE + COMPTES_IMPAYE + COMPTES_PERTE:
         return "banque"
     return "autre"
+
+
+def tva_de_la_charge(charges: dict, tva: float) -> dict:
+    """La TVA d'une écriture répartie sur ses comptes de charge, au prorata du hors taxe : {compte: tva}."""
+    total = sum(charges.values())
+    if abs(total) <= CENTIME:
+        return {c: 0.0 for c in charges}
+    return {c: round(float(tva or 0) * m / total, 3) for c, m in charges.items()}
+
+
+def part_especes(montant: float, caisse: float, regle: float) -> float:
+    """La part en espèces d'une facture d'ACHAT réglée par une écriture, comme la page Caisse Espèces la compte.
+
+    `montant` : ce que l'écriture règle de cette facture ; `caisse` : ce que l'écriture sort de la caisse (net) ;
+    `regle` : tout ce qu'elle règle de factures d'achat. La sortie de caisse se répartit au prorata, sans dépasser.
+    """
+    montant, caisse, regle = float(montant or 0), float(caisse or 0), float(regle or 0)
+    if montant <= CENTIME or caisse <= CENTIME:
+        return 0.0
+    part = caisse * montant / regle if regle > CENTIME else caisse
+    return round(min(montant, part), 3)
 
 
 def repartir_depense(charges: dict, sources: dict) -> dict:

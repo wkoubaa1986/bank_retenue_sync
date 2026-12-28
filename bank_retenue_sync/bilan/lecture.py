@@ -105,12 +105,17 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
             pe[p.name] = p
     partie = "Customer" if vente else "Supplier"
     for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Journal Entry"):
-        for a in frappe.db.sql("""select je.name, je.voucher_type, je.cheque_no, je.user_remark, a.account, a.party_type
+        for a in frappe.db.sql("""select je.name, je.voucher_type, je.cheque_no, je.user_remark, a.account, a.party_type,
+                    a.debit, a.credit, a.reference_type
                 from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
                 where je.name in %s order by a.idx""", (tuple(paquet),), as_dict=True):
             texte = (a.cheque_no or a.user_remark or "").strip()
             x = je.setdefault(a.name, {"libelle": texte.splitlines()[0][:80] if texte else "", "comptes": [], "nature": a.voucher_type,
-                                       "texte": "%s %s" % (a.cheque_no or "", a.user_remark or "")})
+                                       "texte": "%s %s" % (a.cheque_no or "", a.user_remark or ""), "caisse": 0.0, "regle": 0.0})
+            if R.est_caisse(a.account):
+                x["caisse"] += flt(a.credit) - flt(a.debit)          # ce que l'écriture sort de la caisse
+            if a.reference_type == "Purchase Invoice":
+                x["regle"] += flt(a.debit) - flt(a.credit)           # ce qu'elle règle de factures d'achat
             if a.party_type != partie and a.account not in x["comptes"]:
                 x["comptes"].append(a.account)
     resultat = []
@@ -127,8 +132,19 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
         else:
             libelle = "Avoir"
         c = R.classer_reglement(r, suspens, achat=not vente)
-        resultat.append({"facture": l["facture"], "date": str(l["date"]), "piece": l["voucher_no"], "type": l["voucher_type"],
-                         "libelle": libelle, "montant": round(-flt(l["montant"]), 3), **c})
+        montant = round(-flt(l["montant"]), 3)
+        ligne = {"facture": l["facture"], "date": str(l["date"]), "piece": l["voucher_no"], "type": l["voucher_type"], "libelle": libelle}
+        if not vente and l["voucher_type"] == "Journal Entry" and c["colonne"] == "ecriture":
+            # Une facture d'achat réglée par une écriture qui sort de la caisse : la part en espèces, comme la page
+            # Caisse Espèces (au prorata quand l'écriture règle plusieurs factures).
+            x = je.get(l["voucher_no"]) or {}
+            especes = R.part_especes(montant, x.get("caisse"), x.get("regle"))
+            if especes > R.CENTIME:
+                resultat.append({**ligne, "montant": especes, **c, "colonne": "especes"})
+                montant = round(montant - especes, 3)
+                if montant <= R.CENTIME:
+                    continue
+        resultat.append({**ligne, "montant": montant, **c})
     return resultat
 
 
@@ -144,11 +160,20 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
     cond, args = "", [debut, fin]
     if tiers:
         cond, args = f" and {champ} = %s", [debut, fin, tiers]
-    fs = frappe.db.sql(f"""select name, posting_date, {champ} as tiers, {champ}_name as nom, {_numero_sql(vente)} as numero
+    fs = frappe.db.sql(f"""select name, posting_date, {champ} as tiers, {champ}_name as nom, {_numero_sql(vente)} as numero,
+            base_net_total as ht
         from `tab{dt}` where docstatus = 1 and posting_date between %s and %s{cond} order by posting_date, name""", args, as_dict=True)
     if not fs:
         return []
     par_nom = {f.name: f for f in fs}
+    # La TVA de la facture : ses lignes de taxe sur un compte « TVA … » (le timbre et la retenue n'en sont pas).
+    taxes, signe = ("Sales Taxes and Charges", "1") if vente else ("Purchase Taxes and Charges", "if(add_deduct_tax = 'Deduct', -1, 1)")
+    tvas = {}
+    for paquet in _par_paquets(par_nom):
+        for t in frappe.db.sql(f"""select parent, sum(base_tax_amount_after_discount_amount * {signe}) as montant from `tab{taxes}`
+                where parenttype = %s and account_head like %s and parent in %s group by parent""",
+                (dt, "TVA%", tuple(paquet)), as_dict=True):
+            tvas[t.parent] = flt(t.montant)
 
     lignes = []
     for paquet in _par_paquets(par_nom):
@@ -166,7 +191,8 @@ def factures(annee, vente: bool = True, tiers: str | None = None) -> list:
                 retenues[t.parent] = flt(t.montant)
 
     for f in fs:
-        f.update({"date": str(f.pop("posting_date")), "ttc": None, "reste": 0.0, "reglements": [], "numero": numero_facture(f.numero, f.name)})
+        f.update({"date": str(f.pop("posting_date")), "ttc": None, "reste": 0.0, "reglements": [], "numero": numero_facture(f.numero, f.name),
+                  "ht": round(flt(f.ht), 3), "tva": round(tvas.get(f.name, 0.0), 3)})
     autres = []
     for l in lignes:
         f = par_nom[l.facture]
@@ -273,7 +299,7 @@ def par_tiers(annee, vente: bool = True) -> dict:
 # ───────────────────────────── Dépenses ─────────────────────────────
 
 def _ecritures_de_charge(annee) -> list:
-    """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources"}].
+    """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources", "tva"}].
 
     Règle du propriétaire (28/12/2026) : le compte « Dépenses non déclarées » n'entre pas dans les dépenses du bilan.
     """
@@ -286,12 +312,14 @@ def _ecritures_de_charge(annee) -> list:
         (debut, fin), as_dict=True)
     par_je = {}
     for r in rows:
-        e = par_je.setdefault(r.name, {"name": r.name, "date": str(r.posting_date), "charges": {}, "sources": {},
+        e = par_je.setdefault(r.name, {"name": r.name, "date": str(r.posting_date), "charges": {}, "sources": {}, "tva": 0.0,
                                        "libelle": ((r.cheque_no or r.user_remark or "").strip().splitlines() or [""])[0][:90]})
         if r.root_type == "Expense":
             if R.nom_compte(r.account) in R.COMPTES_HORS_DEPENSES:
                 continue
             e["charges"][r.account] = e["charges"].get(r.account, 0.0) + flt(r.debit) - flt(r.credit)
+        elif R.nom_compte(r.account).startswith("tva"):
+            e["tva"] += flt(r.debit) - flt(r.credit)        # la TVA de la dépense : ni une charge, ni ce qui la paie
         else:
             s = R.source_du_compte(r.account, r.account_type, r.root_type)
             e["sources"][s] = e["sources"].get(s, 0.0) + flt(r.credit) - flt(r.debit)
@@ -299,28 +327,38 @@ def _ecritures_de_charge(annee) -> list:
 
 
 def depenses(annee) -> dict:
-    """Les dépenses passées par écriture : par compte de charge et écriture par écriture, selon ce qui les a payées."""
+    """Les dépenses passées par écriture : par compte de charge et écriture par écriture, selon ce qui les a payées.
+
+    Chaque ligne porte son hors taxe (la charge), sa TVA (celle de l'écriture, au prorata) et son TTC ; les colonnes
+    « qui a payé » répartissent le TTC : c'est l'argent réellement sorti de la caisse ou de la banque.
+    """
     comptes, ecritures = {}, []
+    montants = ("ht", "tva", "ttc")
     for e in _ecritures_de_charge(annee):
-        for c, parts in R.repartir_depense(e["charges"], e["sources"]).items():
+        tvas = R.tva_de_la_charge(e["charges"], e["tva"])
+        ttc = {c: m + tvas[c] for c, m in e["charges"].items()}
+        for c, parts in R.repartir_depense(ttc, e["sources"]).items():
             montant = e["charges"][c]
             if abs(montant) <= R.CENTIME:
                 continue
             if montant < 0:
-                parts = {"autre": round(montant, 3)}
-            x = comptes.setdefault(c, {"compte": c, "ecritures": 0, "total": 0.0, **{s: 0.0 for s in R.SOURCES_DEPENSE}})
+                parts = {"autre": round(ttc[c], 3)}
+            x = comptes.setdefault(c, {"compte": c, "ecritures": 0, **{k: 0.0 for k in montants + R.SOURCES_DEPENSE}})
             x["ecritures"] += 1
-            x["total"] += montant
+            x["ht"] += montant
+            x["tva"] += tvas[c]
+            x["ttc"] += ttc[c]
             for s, m in parts.items():
                 x[s] += m
             ecritures.append({"date": e["date"], "piece": e["name"], "libelle": e["libelle"], "compte": c,
-                              "total": round(montant, 3), **{s: round(parts.get(s, 0.0), 3) for s in R.SOURCES_DEPENSE}})
-    lignes = sorted(comptes.values(), key=lambda x: -x["total"])
-    totaux = {"ecritures": 0, "total": 0.0, **{s: 0.0 for s in R.SOURCES_DEPENSE}}
+                              "ht": round(montant, 3), "tva": round(tvas[c], 3), "ttc": round(ttc[c], 3),
+                              **{s: round(parts.get(s, 0.0), 3) for s in R.SOURCES_DEPENSE}})
+    lignes = sorted(comptes.values(), key=lambda x: -x["ht"])
+    totaux = {"ecritures": 0, **{k: 0.0 for k in montants + R.SOURCES_DEPENSE}}
     for x in lignes:
         for k in totaux:
             totaux[k] += x[k]
-        for k in ("total",) + R.SOURCES_DEPENSE:
+        for k in montants + R.SOURCES_DEPENSE:
             x[k] = round(x[k], 3)
     totaux = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in totaux.items()}
     return {"sources": list(R.SOURCES_DEPENSE), "lignes": lignes, "totaux": totaux, "ecritures": ecritures}

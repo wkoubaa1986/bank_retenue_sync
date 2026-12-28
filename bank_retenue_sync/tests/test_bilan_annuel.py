@@ -202,6 +202,24 @@ class TestDepenses(unittest.TestCase):
         self.assertEqual(r["Timbre"], {"banque": 75.0, "especes": 25.0})
         self.assertEqual(R.repartir_depense({"Loyer": 10.0}, {}), {"Loyer": {"autre": 10.0}})
 
+    def test_part_en_especes_d_un_achat_regle_par_ecriture(self):
+        self.assertEqual(R.part_especes(87.537, 87.537, 87.537), 87.537)             # toute l'écriture sort de la caisse
+        self.assertEqual(R.part_especes(1000.0, 300.0, 3000.0), 100.0)               # au prorata des factures réglées
+        self.assertEqual(R.part_especes(50.0, 300.0, 100.0), 50.0)                   # jamais plus que la facture
+        self.assertEqual(R.part_especes(500.0, 0.0, 500.0), 0.0)                     # rien ne sort de la caisse
+        self.assertEqual(R.part_especes(500.0, 120.0, 0.0), 120.0)                   # facture réglée sans référence de ligne
+
+    def test_la_tva_d_une_depense_suit_le_hors_taxe(self):
+        self.assertEqual(R.tva_de_la_charge({"Fournitures": 300.0, "Entretien": 100.0}, 76.0), {"Fournitures": 57.0, "Entretien": 19.0})
+        self.assertEqual(R.tva_de_la_charge({"Loyer": 900.0}, 0), {"Loyer": 0.0})
+        self.assertEqual(R.tva_de_la_charge({"Charges": -52.096}, -9.898), {"Charges": -9.898})     # reclassement : la TVA sort aussi
+        self.assertEqual(R.tva_de_la_charge({"A": 50.0, "B": -50.0}, 19.0), {"A": 0.0, "B": 0.0})
+
+    def test_le_cumul_additionne_ht_et_tva_des_factures(self):
+        l = R.situer({"ttc": 120.0, "reglements": []}, "2026-12-31", R.COLONNES_ACHAT)
+        t = R.cumuler([dict(l, ht=100.0, tva=19.0), dict(l, ht=100.0, tva=19.0), l], R.COLONNES_ACHAT)
+        self.assertEqual((t["ht"], t["tva"], t["ttc"]), (200.0, 38.0, 360.0))
+
 
 class TestStock(unittest.TestCase):
     def test_nombre(self):
