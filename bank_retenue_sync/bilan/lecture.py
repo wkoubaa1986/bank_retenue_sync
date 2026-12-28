@@ -314,7 +314,12 @@ def _ecritures_de_charge(annee) -> list:
     for r in rows:
         e = par_je.setdefault(r.name, {"name": r.name, "date": str(r.posting_date), "charges": {}, "sources": {}, "tva": 0.0,
                                        "libelle": ((r.cheque_no or r.user_remark or "").strip().splitlines() or [""])[0][:90]})
-        if r.root_type == "Expense":
+        if r.root_type == "Expense" and "retenue" in R.nom_compte(r.account):
+            # « Retenue a la source achat » est rangé dans les charges du plan comptable, mais ce n'est pas une
+            # dépense : créditée, c'est la part de la dépense payée par retenue (reversée ensuite à l'État) ; débitée
+            # à la déclaration mensuelle, c'est ce reversement — déjà compté dans le TTC de la dépense d'origine.
+            e["sources"]["retenue"] = e["sources"].get("retenue", 0.0) + flt(r.credit) - flt(r.debit)
+        elif r.root_type == "Expense":
             if R.nom_compte(r.account) in R.COMPTES_HORS_DEPENSES:
                 continue
             e["charges"][r.account] = e["charges"].get(r.account, 0.0) + flt(r.debit) - flt(r.credit)
