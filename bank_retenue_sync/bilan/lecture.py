@@ -430,8 +430,8 @@ def _a_payer_regle(fin) -> dict:
 def _ecritures_de_charge(annee) -> list:
     """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources", "tva"}].
 
-    Règles du propriétaire : les comptes « Dépenses non déclarées » et « TVA collectee » (la TVA reversée à l'État)
-    n'entrent pas dans les dépenses du bilan (`regles.COMPTES_HORS_DEPENSES`).
+    Règles du propriétaire : les comptes « Dépenses non déclarées », « TVA collectee » et « Timbre Fiscal » (la TVA et
+    le timbre reversés à l'État) n'entrent pas dans les dépenses du bilan (`regles.COMPTES_HORS_DEPENSES`).
     """
     debut, fin = bornes(annee)
     rows = frappe.db.sql("""select je.name, je.posting_date, je.cheque_no, je.user_remark, a.account, a.debit, a.credit,

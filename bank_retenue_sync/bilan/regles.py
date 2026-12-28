@@ -33,9 +33,9 @@ COMPTES_IMPAYE = ("cheques sans provision", "traite bancaire sans provision")
 COMPTES_PERTE = ("perte de non paiement",)
 COMPTES_CARTE = ("carte technologique", "carte total")
 # Règles du propriétaire : ces comptes de charge n'entrent pas dans les dépenses du bilan. « Dépenses non déclarées »
-# (28/12/2026) ; « TVA collectee » (29/12/2026) : la TVA reversée à l'État à la déclaration mensuelle n'est pas une
-# charge, les ventes et les achats étant déjà comptés hors taxe.
-COMPTES_HORS_DEPENSES = ("depenses non declarees", "tva collectee")
+# (28/12/2026) ; « TVA collectee » et « Timbre Fiscal » (29/12/2026) : la TVA et le timbre encaissés sur les factures
+# puis reversés à l'État à la déclaration mensuelle ne sont pas des charges, ventes et achats étant comptés hors taxe.
+COMPTES_HORS_DEPENSES = ("depenses non declarees", "tva collectee", "timbre fiscal")
 
 
 def resultat(ventes_ht: float, achats_ht: float, depenses_ht: float, stock_initial: float, stock_final: float) -> dict:

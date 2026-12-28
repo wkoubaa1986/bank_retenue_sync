@@ -268,6 +268,7 @@ class TestDepenses(unittest.TestCase):
 
     def test_le_resultat_de_l_annee(self):
         self.assertIn("tva collectee", R.COMPTES_HORS_DEPENSES)                    # reversée à l'État : pas une charge
+        self.assertIn(R.nom_compte("Timbre Fiscal - A&S"), R.COMPTES_HORS_DEPENSES)   # le timbre des factures, pareil
         # le stock a monté de 30 000 : des achats pas encore vendus, le résultat monte d'autant
         self.assertEqual(R.resultat(200000, 100000, 60000, 20000, 50000), {"avant_stock": 40000.0, "variation": 30000.0, "resultat": 70000.0})
         # le stock a baissé : le résultat baisse, jusqu'à la perte
