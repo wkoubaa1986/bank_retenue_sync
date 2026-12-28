@@ -24,7 +24,9 @@ const BA_MODES = {
   retenue: __("Retenue à la source"), avoir: __("Avoir"), autre: __("Autre"), ecriture: __("Écriture"), dette: __("Dette"),
 };
 const BA_ETATS = { encaisse: __("encaissé"), en_attente: __("en attente"), impaye: __("impayé"), dette: __("pas encore payé") };
-const BA_SOURCES = { especes: __("Espèces"), banque: __("Banque"), carte: __("Carte"), a_payer: __("À payer"), autre: __("Autre") };
+// Dépenses : les colonnes des factures d'achat, dans le même ordre.
+const BA_SOURCES = { virement: __("Virement"), cheque: __("Chèque"), especes: __("Espèces"), traite: __("Traite"), retenue: __("Retenue à la source"),
+  ecriture: __("Écriture"), carte: __("Carte"), a_payer: __("Reste à payer") };
 const BA_COMPOSITION = {
   facture: __("la facture"), livraison: __("le bon de livraison"), commande: __("la ligne de commande"),
   commande_entete: __("la commande citée"), composition_actuelle: __("la composition actuelle de l’ensemble"),
@@ -239,14 +241,14 @@ class BilanAnnuel {
       <div class="ba-cartes">
         ${this.carte(__("Dépenses HT en {0}", [this.annee]), ba_dt(td.ht), __("{0} lignes d’écriture · TVA {1} · TTC {2}", [td.ecritures, ba_dt(td.tva), ba_dt(td.ttc)]), "bleu")}
         ${this.carte(__("Payées en espèces"), ba_dt(td.especes), "", "")}
-        ${this.carte(__("Payées par la banque"), ba_dt(td.banque), __("carte : {0}", [ba_dt(td.carte)]), "")}
+        ${this.carte(__("Payées par la banque"), ba_dt(td.virement + td.cheque + td.traite), __("virement {0} · chèque {1} · traite {2} · carte {3}", [ba_dt(td.virement), ba_dt(td.cheque), ba_dt(td.traite), ba_dt(td.carte)]), "")}
       </div>
       <div class="ba-outils">
         ${this.vues("depenses", ["comptes", __("Par compte")], ["ecritures", __("Écriture par écriture")])}
         <input type="search" class="form-control ba-cherche" data-zone="depenses" placeholder="${__("Chercher un compte ou un libellé")}" value="${ba_esc(this.q.depenses)}">
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="depenses">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; Espèces, Banque, Carte et À payer répartissent le TTC, c’est-à-dire l’argent sorti. Une écriture n’a pas de mode de paiement : on sait de quel compte l’argent sort (caisse, banque, carte), pas si c’est un chèque, un virement ou un prélèvement. « Autre » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
+      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; les colonnes de paiement, les mêmes que pour les factures d’achat, répartissent le TTC, c’est-à-dire l’argent sorti. Une sortie de banque est un chèque ou une traite quand le libellé de l’écriture le dit (« Chq N° », « Traite ») ; sinon c’est un virement ou un prélèvement. « Écriture » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
       <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>`);
   }
 

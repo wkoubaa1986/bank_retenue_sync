@@ -305,7 +305,7 @@ def _ecritures_de_charge(annee) -> list:
     """
     debut, fin = bornes(annee)
     rows = frappe.db.sql("""select je.name, je.posting_date, je.cheque_no, je.user_remark, a.account, a.debit, a.credit,
-            acc.account_type, acc.root_type
+            a.user_remark as note, acc.account_type, acc.root_type
         from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
         join `tabAccount` acc on acc.name = a.account
         where je.docstatus = 1 and je.posting_date between %s and %s order by je.posting_date, je.name, a.idx""",
@@ -321,7 +321,8 @@ def _ecritures_de_charge(annee) -> list:
         elif R.nom_compte(r.account).startswith("tva"):
             e["tva"] += flt(r.debit) - flt(r.credit)        # la TVA de la dépense : ni une charge, ni ce qui la paie
         else:
-            s = R.source_du_compte(r.account, r.account_type, r.root_type)
+            s = R.source_du_compte(r.account, r.account_type, r.root_type,
+                                   textes=(r.note, "%s %s" % (r.cheque_no or "", r.user_remark or "")))
             e["sources"][s] = e["sources"].get(s, 0.0) + flt(r.credit) - flt(r.debit)
     return [e for e in par_je.values() if any(abs(m) > R.CENTIME for m in e["charges"].values())]
 
@@ -342,7 +343,7 @@ def depenses(annee) -> dict:
             if abs(montant) <= R.CENTIME:
                 continue
             if montant < 0:
-                parts = {"autre": round(ttc[c], 3)}
+                parts = {"ecriture": round(ttc[c], 3)}
             x = comptes.setdefault(c, {"compte": c, "ecritures": 0, **{k: 0.0 for k in montants + R.SOURCES_DEPENSE}})
             x["ecritures"] += 1
             x["ht"] += montant

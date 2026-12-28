@@ -190,17 +190,28 @@ class TestNumero(unittest.TestCase):
 class TestDepenses(unittest.TestCase):
     def test_source(self):
         self.assertEqual(R.source_du_compte("Espèces - A&S", "Cash"), "especes")
-        self.assertEqual(R.source_du_compte("STE430127B - Zitouna - A&S", "Bank"), "banque")
+        self.assertEqual(R.source_du_compte("STE430127B - Zitouna - A&S", "Bank"), "virement")
+        zitouna = lambda *textes: R.source_du_compte("STE430127B - Zitouna - A&S", "Bank", textes=textes)
+        self.assertEqual(zitouna(None, "Fac SOGEC du 14-08-2026 Dépense divers\nChq N° 4001011 Bq Zitouna"), "cheque")
+        self.assertEqual(zitouna("", "Achat fournitures — chèque 4000918"), "cheque")
+        self.assertEqual(zitouna("", "Traite N° 0001243 échéance 30/11"), "traite")
+        self.assertEqual(zitouna("", "Echeance leasing Fiat 12-2026 LD2227700127"), "virement")       # prélèvement
+        self.assertEqual(zitouna("Virement FT260688PHTL", "Espèce 5000 / Chèque N 4000918 : 10000"), "virement")  # la ligne d'abord
+        self.assertEqual(R.source_du_compte("Compte de découvert bancaire - A&S", "", textes=("", "Dépense à payer — BL n°283045")), "a_payer")
+        self.assertEqual(R.source_du_compte("Compte de découvert bancaire - A&S", "", textes=("", "Traite N° 12 du 05/01")), "traite")
+        self.assertEqual(R.source_du_compte("Retenue a la source achat - A&S", "Tax"), "retenue")
+        # les colonnes des dépenses sont celles des factures d'achat (l'avoir en moins, le reste à payer en plus)
+        self.assertEqual(set(R.SOURCES_DEPENSE) - {"a_payer"}, set(R.COLONNES_ACHAT) - {"avoir"})
         self.assertEqual(R.source_du_compte("Carte technologique - A&S", "Bank"), "carte")
         self.assertEqual(R.source_du_compte("Créditeurs - A&S", "Payable"), "a_payer")
-        self.assertEqual(R.source_du_compte("Dettes - A&S", "Bank"), "autre")
-        self.assertEqual(R.source_du_compte("TVA 19% - A&S", "Tax"), "autre")
+        self.assertEqual(R.source_du_compte("Dettes - A&S", "Bank"), "ecriture")
+        self.assertEqual(R.source_du_compte("TVA 19% - A&S", "Tax"), "ecriture")
 
     def test_repartition_au_prorata(self):
-        r = R.repartir_depense({"Loyer": 900.0, "Timbre": 100.0}, {"banque": 750.0, "especes": 250.0, "autre": -5.0})
-        self.assertEqual(r["Loyer"], {"banque": 675.0, "especes": 225.0})
-        self.assertEqual(r["Timbre"], {"banque": 75.0, "especes": 25.0})
-        self.assertEqual(R.repartir_depense({"Loyer": 10.0}, {}), {"Loyer": {"autre": 10.0}})
+        r = R.repartir_depense({"Loyer": 900.0, "Timbre": 100.0}, {"virement": 750.0, "especes": 250.0, "ecriture": -5.0})
+        self.assertEqual(r["Loyer"], {"virement": 675.0, "especes": 225.0})
+        self.assertEqual(r["Timbre"], {"virement": 75.0, "especes": 25.0})
+        self.assertEqual(R.repartir_depense({"Loyer": 10.0}, {}), {"Loyer": {"ecriture": 10.0}})
 
     def test_part_en_especes_d_un_achat_regle_par_ecriture(self):
         self.assertEqual(R.part_especes(87.537, 87.537, 87.537), 87.537)             # toute l'écriture sort de la caisse

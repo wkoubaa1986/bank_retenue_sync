@@ -19,7 +19,8 @@ import unicodedata
 # Règle du propriétaire (28/12/2026) : dans une VENTE un avoir compte comme des espèces — pas de colonne « avoir ».
 COLONNES_VENTE = ("especes", "cheque", "traite", "virement", "carte", "retenue", "autre")
 COLONNES_ACHAT = ("especes", "cheque", "traite", "virement", "carte", "retenue", "avoir", "ecriture")
-SOURCES_DEPENSE = ("especes", "banque", "carte", "a_payer", "autre")
+# Les mêmes colonnes, dans le même ordre, que les factures d'achat (demande du propriétaire, 28/12/2026).
+SOURCES_DEPENSE = ("virement", "cheque", "especes", "traite", "retenue", "ecriture", "carte", "a_payer")
 ETATS = ("encaisse", "en_attente", "impaye", "dette")
 
 # Comptes reconnus par leur nom, sans le suffixe de la société (« Chèques - A&S » → « cheques »).
@@ -241,18 +242,44 @@ def cumuler_encaissements(reglements: list, colonnes) -> dict:
 
 # ───────────────────────────── Dépenses ─────────────────────────────
 
-def source_du_compte(compte, type_compte: str | None, racine: str | None = None) -> str:
-    """Le compte crédité par une dépense → qui a payé."""
+def mode_bancaire(*textes) -> str:
+    """Une sortie de banque lue sur le libellé de l'écriture : « traite », « cheque », sinon « virement ».
+
+    Une écriture n'a pas de mode de paiement : la saisie écrit « Chq N° … » pour un chèque et « Traite N° … » pour une
+    traite ; tout le reste d'une sortie de banque est un virement ou un prélèvement (échéance, frais, salaire viré).
+    Les textes sont lus dans l'ordre (la ligne d'abord, l'écriture ensuite) : le premier qui le dit l'emporte.
+    """
+    for texte in textes:
+        t = sans_accent(texte)
+        if "traite" in t or "lettre de change" in t:
+            return "traite"
+        if re.search(r"\bchq\b|\bcheques?\b", t):
+            return "cheque"
+        if re.search(r"\bvirements?\b|\bvir\b|\bprelevements?\b", t):
+            return "virement"
+    return "virement"
+
+
+def source_du_compte(compte, type_compte: str | None, racine: str | None = None, textes: tuple = ()) -> str:
+    """Le compte crédité par une dépense → ce qui l'a payée, dans les colonnes des factures d'achat.
+
+    `textes` : le libellé de la ligne puis celui de l'écriture, pour distinguer chèque, traite et virement.
+    """
     nom = nom_compte(compte)
     if nom in COMPTES_CARTE or nom.startswith("carte"):
         return "carte"
     if type_compte == "Cash":
         return "especes"
+    if "retenue" in nom:
+        return "retenue"
     if type_compte == "Payable" or "crediteur" in nom:
         return "a_payer"
+    if nom.startswith("compte de decouvert"):
+        # La part « pas payé » d'une dépense y attend ; une traite émise y passe aussi (« Traite N° … »).
+        return "traite" if mode_bancaire(*textes) == "traite" else "a_payer"
     if type_compte == "Bank" and nom not in COMPTES_DETTE + COMPTES_ATTENTE + COMPTES_IMPAYE + COMPTES_PERTE:
-        return "banque"
-    return "autre"
+        return mode_bancaire(*textes)
+    return "ecriture"
 
 
 def tva_de_la_charge(charges: dict, tva: float) -> dict:
@@ -280,14 +307,14 @@ def repartir_depense(charges: dict, sources: dict) -> dict:
     """Répartit les charges d'une écriture selon ce qui l'a payée.
 
     `charges` : {compte de charge: montant net}. `sources` : {source: montant crédité}. Rend
-    {compte: {source: montant}} — au prorata quand l'écriture a plusieurs sources ; sans source connue, « autre ».
+    {compte: {source: montant}} — au prorata quand l'écriture a plusieurs sources ; sans source connue, « ecriture ».
     """
     positives = {s: m for s, m in sources.items() if m > CENTIME}
     total = sum(positives.values())
     resultat = {}
     for compte, montant in charges.items():
         if not total:
-            resultat[compte] = {"autre": round(montant, 3)}
+            resultat[compte] = {"ecriture": round(montant, 3)}
             continue
         resultat[compte] = {s: round(montant * m / total, 3) for s, m in positives.items()}
     return resultat
