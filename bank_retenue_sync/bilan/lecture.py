@@ -99,8 +99,9 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
     pe, je = {}, {}
     compte = "paid_to" if vente else "paid_from"
     for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Payment Entry"):
-        for p in frappe.db.sql(f"""select name, mode_of_payment, {compte} as compte, reference_no from `tabPayment Entry`
-                where name in %s""", (tuple(paquet),), as_dict=True):
+        for p in frappe.db.sql(f"""select pe.name, pe.mode_of_payment, pe.{compte} as compte, pe.reference_no, a.account_type
+                from `tabPayment Entry` pe left join `tabAccount` a on a.name = pe.{compte}
+                where pe.name in %s""", (tuple(paquet),), as_dict=True):
             pe[p.name] = p
     partie = "Customer" if vente else "Supplier"
     for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Journal Entry"):
@@ -117,7 +118,7 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
         r = {"type": l["voucher_type"], "name": l["voucher_no"]}
         if l["voucher_type"] == "Payment Entry":
             p = pe.get(l["voucher_no"]) or {}
-            r.update({"mode": p.get("mode_of_payment"), "compte": p.get("compte")})
+            r.update({"mode": p.get("mode_of_payment"), "compte": p.get("compte"), "type_compte": p.get("account_type")})
             libelle = " ".join(x for x in (p.get("mode_of_payment"), p.get("reference_no")) if x)[:80]
         elif l["voucher_type"] == "Journal Entry":
             x = je.get(l["voucher_no"]) or {}

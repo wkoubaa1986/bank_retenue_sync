@@ -45,6 +45,11 @@ def nom_compte(compte) -> str:
     return re.sub(r"\s+", " ", sans_accent(nom))
 
 
+def est_caisse(compte) -> bool:
+    """Un compte de caisse : « Espèces - A&S », « Espèces euros - A&S », « Sabah Espèces - A&S » (type « Cash »)."""
+    return "especes" in nom_compte(compte)
+
+
 def colonne_du_mode(mode) -> str:
     """Le mode de paiement d'ERPNext → la colonne du bilan. « perte » et « dette » sont traités par l'appelant."""
     m = sans_accent(mode)
@@ -94,6 +99,12 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
 
     Règle du propriétaire (28/12/2026) : dans une VENTE, un avoir compte comme des espèces reçues (`avoir` : True le
     signale, comme `perte`). Dans un achat il garde sa colonne.
+
+    Règle du propriétaire (28/12/2026) : l'entrée d'espèces d'une VENTE suit la page CAISSE ESPÈCES (Server Script
+    « get caisse situation api » : paid_to dans Espèces / Sabah Espèces / Perte de non paiement) — est « espèces » ce qui entre
+    dans un compte de caisse (`est_caisse`), quel que soit le mode saisi ; des espèces saisies sur un autre compte
+    n'en sont pas : sur une banque (`type_compte` « Bank ») c'est un versement, rangé avec les virements ; chez le
+    partenaire ou ailleurs, « autre ».
     """
     suspens = suspens or set()
     autre = "ecriture" if achat else "autre"
@@ -111,10 +122,16 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
         if not achat and (r.get("nature") == "Credit Note"
                           or (noms and all(n.startswith("tva") or "debiteur" in n or "vente" in n for n in noms))):
             return avoir
+        if not achat and any(est_caisse(n) for n in noms):
+            return {"colonne": "especes", "etat": "encaisse", "perte": False}
         return {"colonne": autre, "etat": "encaisse", "perte": False}
 
     colonne = colonne_du_mode(r.get("mode"))
     compte = nom_compte(r.get("compte"))
+    if not achat and compte in COMPTES_PERTE:
+        # Le compte fait foi, comme dans la page Caisse Espèces : une « dette non payée » passée au compte de perte
+        # est une perte, donc des espèces.
+        return {"colonne": "especes", "etat": "encaisse", "perte": True}
     if colonne == "dette" or compte in COMPTES_DETTE:
         return {"colonne": "dette", "etat": "dette", "perte": False}
     if colonne == "perte" or compte in COMPTES_PERTE:
@@ -122,6 +139,11 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
         return {"colonne": autre if achat else "especes", "etat": "encaisse", "perte": True}
     if colonne == "avoir" and not achat:
         return avoir
+    if not achat:
+        if est_caisse(compte):
+            colonne = "especes"
+        elif colonne == "especes":
+            colonne = "virement" if r.get("type_compte") == "Bank" and compte not in COMPTES_ATTENTE else "autre"
     if colonne == "autre":
         colonne = autre
     if compte in COMPTES_IMPAYE:

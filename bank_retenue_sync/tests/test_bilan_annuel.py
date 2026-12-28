@@ -67,6 +67,26 @@ class TestClassement(unittest.TestCase):
         self.assertNotIn("avoir", R.COLONNES_VENTE)
         self.assertIn("avoir", R.COLONNES_ACHAT)
 
+    def test_les_especes_d_une_vente_suivent_la_caisse(self):
+        # Règle du propriétaire (28/12/2026) : « espèces » = ce qui entre dans un compte de caisse, pas le mode saisi.
+        col = lambda mode, compte, type_compte=None, **k: R.classer_reglement(
+            dict(pe(mode, compte), type_compte=type_compte), **k)["colonne"]
+        self.assertEqual(col("Espèces", "Espèces - A&S", "Cash"), "especes")
+        self.assertEqual(col("Espèces", "Sabah Espèces - A&S", "Cash"), "especes")
+        self.assertEqual(col("Chèque", "Espèces - A&S", "Cash"), "especes")                       # entré en caisse
+        self.assertEqual(col("Espèces", "STE430127B - Zitouna - A&S", "Bank"), "virement")        # versé sur la banque
+        self.assertEqual(col("Espèces", "Economiq Aqua Solution - A&S", "Bank"), "autre")         # encaissé par le partenaire
+        c = R.classer_reglement(dict(pe("Espèces", "Economiq Aqua Solution - A&S", "E"), type_compte="Bank"), {"E"})
+        self.assertEqual((c["colonne"], c["etat"]), ("autre", "en_attente"))
+        self.assertEqual(col("Dette non payée", "Espèces - A&S", "Cash"), "dette")                # la dette reste une dette
+        c = R.classer_reglement(pe("Dette non payée", "Perte de non paiement - A&S"))             # passée en perte : espèces
+        self.assertEqual((c["colonne"], c["etat"], c["perte"]), ("especes", "encaisse", True))
+        ecriture = {"type": "Journal Entry", "name": "JV", "comptes": ["Espèces - A&S"]}
+        self.assertEqual(R.classer_reglement(ecriture)["colonne"], "especes")
+        # un achat ne change pas : le mode fait foi
+        self.assertEqual(col("Espèces", "STE430127B - Zitouna - A&S", "Bank", achat=True), "especes")
+        self.assertEqual(R.classer_reglement(ecriture, achat=True)["colonne"], "ecriture")
+
     def test_un_avoir_de_vente_est_compte_dans_les_especes(self):
         f = {"ttc": 100.0, "reglements": [
             {"date": "2026-03-01", "montant": 80.0, "colonne": "virement", "etat": "encaisse", "perte": False},
