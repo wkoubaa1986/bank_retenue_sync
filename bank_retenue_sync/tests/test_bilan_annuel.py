@@ -90,6 +90,17 @@ class TestClassement(unittest.TestCase):
         self.assertEqual(col("Espèces", "STE430127B - Zitouna - A&S", "Bank", achat=True), "especes")
         self.assertEqual(R.classer_reglement(ecriture, achat=True)["colonne"], "ecriture")
 
+    def test_cheque_pas_encore_encaisse_se_lit_a_part(self):
+        f = {"ttc": 1000.0, "reglements": [
+            {"date": "2026-11-02", "montant": 400.0, "colonne": "cheque", "etat": "encaisse", "perte": False},
+            {"date": "2026-12-20", "montant": 350.0, "colonne": "cheque", "etat": "en_attente", "perte": False},
+            {"date": "2026-12-22", "montant": 250.0, "colonne": "traite", "etat": "en_attente", "perte": False}]}
+        l = R.situer(f, "2026-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["cheque"], l["traite"], l["dette"], l["attente"]), (400.0, 0.0, 600.0, 600.0))
+        self.assertEqual(l["attente_modes"], {"cheque": 350.0, "traite": 250.0})
+        t = R.cumuler([l, l], R.COLONNES_VENTE)
+        self.assertEqual((t["attente"], t["attente_modes"]), (1200.0, {"cheque": 700.0, "traite": 500.0}))
+
     def test_un_avoir_de_vente_est_compte_dans_les_especes(self):
         f = {"ttc": 100.0, "reglements": [
             {"date": "2026-03-01", "montant": 80.0, "colonne": "virement", "etat": "encaisse", "perte": False},

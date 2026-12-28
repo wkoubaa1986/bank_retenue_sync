@@ -177,7 +177,7 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
     """
     l = {c: 0.0 for c in colonnes}
     l.update({"ttc": float(facture["ttc"]), "perte": 0.0, "suppose": 0.0, "avoirs": 0.0, "depuis": 0.0, "attente": 0.0})
-    depuis, paye = {}, 0.0
+    depuis, attente, paye = {}, {}, 0.0
     for r in facture["reglements"]:
         m = float(r["montant"])
         if r["etat"] == "encaisse" and str(r["date"])[:10] <= fin:
@@ -199,10 +199,12 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
             r["quand"] = "du"
             if r["etat"] == "en_attente":
                 l["attente"] += m
+                attente[r["colonne"]] = attente.get(r["colonne"], 0.0) + m
     l["dette"] = l["ttc"] - paye
     l["du"] = l["dette"] - l["depuis"]
     l = {k: round(v, 3) for k, v in l.items()}
     l["depuis_modes"] = {k: round(v, 3) for k, v in depuis.items()}
+    l["attente_modes"] = {k: round(v, 3) for k, v in attente.items()}     # pas encore encaissé, par type : {"cheque": …}
     return l
 
 
@@ -211,7 +213,7 @@ def cumuler(lignes: list, colonnes) -> dict:
     t = {c: 0.0 for c in colonnes}
     t.update({"factures": 0, "ttc": 0.0, "perte": 0.0, "suppose": 0.0, "avoirs": 0.0, "depuis": 0.0, "attente": 0.0, "dette": 0.0,
               "du": 0.0})
-    depuis = {}
+    depuis, attente = {}, {}
     for l in lignes:
         t["factures"] += 1
         for k in t:
@@ -219,8 +221,11 @@ def cumuler(lignes: list, colonnes) -> dict:
                 t[k] += l[k]
         for k, v in (l.get("depuis_modes") or {}).items():
             depuis[k] = depuis.get(k, 0.0) + v
+        for k, v in (l.get("attente_modes") or {}).items():
+            attente[k] = attente.get(k, 0.0) + v
     t = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in t.items()}
     t["depuis_modes"] = {k: round(v, 3) for k, v in depuis.items()}
+    t["attente_modes"] = {k: round(v, 3) for k, v in attente.items()}
     return t
 
 
