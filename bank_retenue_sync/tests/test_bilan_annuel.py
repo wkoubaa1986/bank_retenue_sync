@@ -236,6 +236,18 @@ class TestDepenses(unittest.TestCase):
         self.assertEqual(R.solder_a_payer([{"piece": "X", "date": "2026-06-01", "montant": 50.0}],
                                           [{"piece": "R", "date": "2026-05-01", "montant": 50.0, "mode": "especes"}]), {})
 
+    def test_ce_que_le_proprietaire_paie_lui_meme_n_est_pas_une_depense(self):
+        self.assertTrue(R.est_personnel("Compte Wassim Euros - A&S"))
+        self.assertTrue(R.est_personnel("Revolut - A&S"))
+        self.assertFalse(R.est_personnel("Espèces euros - A&S"))
+        self.assertFalse(R.est_personnel("STE430127B - Zitouna - A&S"))
+        # payée en entier de son compte en euros : il ne reste rien
+        self.assertEqual(R.retirer_personnel(503.017, 0.0, {"perso": 503.017}), (0.0, 0.0, {}, 503.017))
+        # payée à moitié : hors taxe et TVA baissent dans la même proportion
+        self.assertEqual(R.retirer_personnel(100.0, 19.0, {"perso": 59.5, "virement": 59.5}), (50.0, 9.5, {"virement": 59.5}, 59.5))
+        # rien de personnel : rien ne bouge
+        self.assertEqual(R.retirer_personnel(100.0, 19.0, {"cheque": 119.0}), (100.0, 19.0, {"cheque": 119.0}, 0.0))
+
     def test_la_tva_d_une_depense_suit_le_hors_taxe(self):
         self.assertEqual(R.tva_de_la_charge({"Fournitures": 300.0, "Entretien": 100.0}, 76.0), {"Fournitures": 57.0, "Entretien": 19.0})
         self.assertEqual(R.tva_de_la_charge({"Loyer": 900.0}, 0), {"Loyer": 0.0})

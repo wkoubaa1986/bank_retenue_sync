@@ -49,6 +49,31 @@ def nom_compte(compte) -> str:
     return re.sub(r"\s+", " ", sans_accent(nom))
 
 
+# Règle du propriétaire (28/12/2026) : ce qu'il paie lui-même, de son compte en euros ou de Revolut, n'est pas de
+# l'argent sorti de la société — retiré de la valeur d'une facture d'import, et des dépenses.
+COMPTES_PERSONNELS = ("compte wassim euros", "revolut")
+
+
+def est_personnel(compte) -> bool:
+    """Un compte du propriétaire lui-même : « Compte Wassim Euros - A&S », « Revolut - A&S »."""
+    return nom_compte(compte) in COMPTES_PERSONNELS
+
+
+def retirer_personnel(ht: float, tva: float, parts: dict) -> tuple:
+    """Retire d'une dépense la part payée par le propriétaire lui-même : (ht, tva, parts sans « perso », retiré).
+
+    `parts` : {source: montant} du TTC de la dépense. Le hors taxe et la TVA baissent dans la même proportion.
+    """
+    ht, tva = float(ht or 0), float(tva or 0)
+    reste = {s: m for s, m in parts.items() if s != "perso"}
+    retire, ttc = float(parts.get("perso") or 0), ht + tva
+    if retire <= CENTIME or ttc <= CENTIME:
+        return ht, tva, reste, 0.0
+    retire = min(retire, ttc)
+    garde = (ttc - retire) / ttc
+    return round(ht * garde, 3), round(tva * garde, 3), reste, round(retire, 3)
+
+
 def est_caisse(compte) -> bool:
     """Un compte de caisse : « Espèces - A&S », « Espèces euros - A&S », « Sabah Espèces - A&S » (type « Cash »)."""
     return "especes" in nom_compte(compte)
@@ -213,7 +238,7 @@ def cumuler(lignes: list, colonnes) -> dict:
     """Additionne des factures déjà situées (`situer`) : un client, un fournisseur ou toute l'année."""
     t = {c: 0.0 for c in colonnes}
     t.update({"factures": 0, "ht": 0.0, "tva": 0.0, "ttc": 0.0, "perte": 0.0, "suppose": 0.0, "avoirs": 0.0, "depuis": 0.0,
-              "attente": 0.0, "dette": 0.0, "du": 0.0})
+              "attente": 0.0, "dette": 0.0, "du": 0.0, "perso": 0.0})
     depuis, attente = {}, {}
     for l in lignes:
         t["factures"] += 1

@@ -157,9 +157,11 @@ class BilanAnnuel {
     const source = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]);
     const vues = source.slice(0, this.lim[zone]);
     const tete = par_facture ? `<th>${__("Facture")}</th><th>${__("Date")}</th><th style="text-align:left">${m.tiers}</th>` : `<th>${m.tiers}</th><th>${__("Factures")}</th>`;
+    // Import : ce que le propriétaire a payé lui-même (compte en euros, Revolut), déjà retiré de la valeur.
+    const retire = (l) => (ba_nul(l.perso) ? "" : ` <span class="ba-pastille gris">${__("{0} payés par vous-même, retirés", [ba_dt(l.perso)])}</span>`);
     const debut = (l) => par_facture
-      ? `<td style="white-space:nowrap"><b>${ba_esc(l.numero || l.name)}</b></td><td>${ba_jour(l.date)}</td><td style="text-align:left;white-space:normal">${ba_esc(l.nom)}</td>`
-      : `<td>${ba_esc(l.nom)}</td><td>${l.factures}</td>`;
+      ? `<td style="white-space:nowrap"><b>${ba_esc(l.numero || l.name)}</b></td><td>${ba_jour(l.date)}</td><td style="text-align:left;white-space:normal">${ba_esc(l.nom)}${retire(l)}</td>`
+      : `<td>${ba_esc(l.nom)}${retire(l)}</td><td>${l.factures}</td>`;
     // Ventes : ce qui est reçu en chèque, traite ou carte mais pas encore encaissé en banque (compris dans la dette).
     const attente = (l) => (vente ? `<td class="${ba_nul(l.attente) ? "zero" : "attente"}" title="${ba_esc(this.attente_texte(l))}">${ba_nul(l.attente) ? "–" : ba_dt(l.attente)}${
       ba_nul(l.attente) ? "" : ` <span class="text-muted" style="font-weight:400">${ba_esc(Object.keys(l.attente_modes || {}).map((k) => BA_MODES[k] || k).join(" · "))}</span>`}</td>` : "");
@@ -208,7 +210,8 @@ class BilanAnnuel {
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="${zone}">⬇ ${__("Exporter (Excel)")}</button>
       </div>
       <div class="ba-note">${vente ? __("« Espèces » = ce qui est entré dans la caisse (compte Espèces) et les espèces encaissées par Economiq, comme dans la page Caisse Espèces ; des espèces versées sur une banque sont avec les virements. La part d’une facture sans paiement rattaché compte aussi comme des espèces, comme une perte de non-paiement et comme un avoir. Une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année ; « dont pas encore encaissé » = les chèques, traites et cartes reçus qui ne sont pas encore passés en banque. Touchez une ligne pour voir chaque paiement. TTC = HT + TVA + timbre fiscal.")
-        : __("TTC = HT + TVA + timbre fiscal, avant retenue à la source. « Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}</div>
+        : __("TTC = HT + TVA + timbre fiscal, avant retenue à la source. « Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}
+        ${vente || ba_nul(t.perso) ? "" : `<br><b>${__("Imports : {0} payés par vous-même (Compte Wassim Euros, Revolut) sont retirés de la valeur HT et TTC des factures.", [ba_dt(t.perso)])}</b>`}</div>
       <div class="ba-zone" data-zone="${zone}">${this.tables_factures(zone)}</div>`;
   }
 
@@ -249,6 +252,7 @@ class BilanAnnuel {
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="depenses">⬇ ${__("Exporter (Excel)")}</button>
       </div>
       <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; les colonnes de paiement, les mêmes que pour les factures d’achat, répartissent le TTC, c’est-à-dire l’argent sorti. Une sortie de banque est un chèque ou une traite quand le libellé de l’écriture le dit (« Chq N° », « Traite ») ; sinon c’est un virement ou un prélèvement. « Reste à payer » = la part d’une dépense pas encore réglée à la fin de l’année ; réglée dans l’année, elle prend le mode de son règlement. « Écriture » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
+      ${ba_nul(td.perso) ? "" : `<div class="ba-note"><b>${__("{0} payés par vous-même (Compte Wassim Euros, Revolut) ne sont pas comptés : {1} lignes retirées.", [ba_dt(td.perso), td.perso_lignes])}</b></div>`}
       <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>`);
   }
 
@@ -333,7 +337,7 @@ class BilanAnnuel {
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
 
       <div class="ba-titre">${__("Factures d’import")}</div>
-      <div class="ba-note">${__("Cochez ce que vous retenez, ou tapez le montant : les prix de toutes les lignes de la facture prennent le même coefficient. Vide = valeur HT de la facture.")}</div>
+      <div class="ba-note">${__("Cochez ce que vous retenez, ou tapez le montant : les prix de toutes les lignes de la facture prennent le même coefficient. Vide = valeur HT de la facture, moins ce que vous avez payé vous-même (Compte Wassim Euros, Revolut).")}</div>
       <div class="ba-imports">${d.imports.map((i) => this.bloc_import(i)).join("") || `<div class="ba-note">${__("Aucune facture d’import cette année.")}</div>`}</div>
 
       <div class="ba-titre">${__("Articles")}</div>
@@ -392,14 +396,15 @@ class BilanAnnuel {
       <div class="ba-note" style="margin:4px 0 6px">${__("HT {0} · TVA {1} · TTC {2}", [ba_dt(i.ht), ba_dt(i.tva), ba_dt(i.ttc)])}</div>
       ${i.lignes.map((l) => `<label class="lg"><input type="checkbox" data-id="${ba_esc(l.id)}" data-montant="${l.montant}" ${l.retenue ? "checked" : ""}>
         <span>${ba_esc(l.libelle)}${l.tva ? ` <span class="ba-pastille gris">${__("TVA")}</span>` : ""}
-        <span class="text-muted">· ${ba_esc(String(l.compte || "").replace(/ - [^-]+$/, ""))}</span></span><span class="m">${ba_dt(l.montant)}</span></label>`).join("")
+        <span class="text-muted">· ${ba_esc(String(l.compte || "").replace(/ - [^-]+$/, ""))}</span>${l.perso ? ` <span class="ba-pastille gris">${__("payé par vous-même")}</span>` : ""}</span><span class="m">${ba_dt(l.montant)}</span></label>`).join("")
         || `<div class="ba-note">${__("Aucun règlement rattaché à cette facture.")}</div>`}
       <div class="pied"><span>${__("Montant retenu")}</span>
-        <input type="text" inputmode="decimal" class="form-control input-sm ba-retenu" value="${ajuste ? ba_dt(i.retenu) : ""}" placeholder="${ba_dt(i.ht)}">
+        <input type="text" inputmode="decimal" class="form-control input-sm ba-retenu" value="${ajuste ? ba_dt(i.retenu) : ""}" placeholder="${ba_dt(i.defaut != null ? i.defaut : i.ht)}">
         <button type="button" class="btn btn-primary btn-sm" data-action="retenir">${__("Enregistrer")}</button>
         ${ajuste ? `<button type="button" class="btn btn-default btn-sm" data-action="defaire">↩ ${__("Revenir à la valeur de la facture")}</button>` : ""}
         <span class="ba-resultat">${ajuste ? `<span class="ba-pastille en_attente">${__("valeur des articles : {0} (prix × {1})", [ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`
-          : `<span class="ba-pastille gris">${__("valeur de la facture, non ajustée")}</span>`}</span></div></div>`;
+          : ba_nul(i.perso) ? `<span class="ba-pastille gris">${__("valeur de la facture, non ajustée")}</span>`
+          : `<span class="ba-pastille en_attente">${__("{0} payés par vous-même retirés · valeur des articles : {1} (prix × {2})", [ba_dt(i.perso), ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`}</span></div></div>`;
   }
 
   cocher_import($bloc) {
