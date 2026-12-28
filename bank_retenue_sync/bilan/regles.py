@@ -25,6 +25,9 @@ ETATS = ("encaisse", "en_attente", "impaye", "dette")
 # Comptes reconnus par leur nom, sans le suffixe de la société (« Chèques - A&S » → « cheques »).
 COMPTES_DETTE = ("dettes", "livraison aramex")
 COMPTES_ATTENTE = ("cheques", "traite bancaire", "cartes a encaisser", "economiq aqua solution")
+# Règle du propriétaire (28/12/2026) : des espèces encaissées par le partenaire sont des espèces, ici comme dans la
+# page Caisse Espèces.
+COMPTE_PARTENAIRE = "economiq aqua solution"
 COMPTES_IMPAYE = ("cheques sans provision", "traite bancaire sans provision")
 COMPTES_PERTE = ("perte de non paiement",)
 COMPTES_CARTE = ("carte technologique", "carte total")
@@ -102,9 +105,9 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
 
     Règle du propriétaire (28/12/2026) : l'entrée d'espèces d'une VENTE suit la page CAISSE ESPÈCES (Server Script
     « get caisse situation api » : paid_to dans Espèces / Sabah Espèces / Perte de non paiement) — est « espèces » ce qui entre
-    dans un compte de caisse (`est_caisse`), quel que soit le mode saisi ; des espèces saisies sur un autre compte
-    n'en sont pas : sur une banque (`type_compte` « Bank ») c'est un versement, rangé avec les virements ; chez le
-    partenaire ou ailleurs, « autre ».
+    dans un compte de caisse (`est_caisse`), quel que soit le mode saisi, et les espèces encaissées par le partenaire
+    (`COMPTE_PARTENAIRE`) ; des espèces saisies sur un autre compte n'en sont pas : sur une banque (`type_compte`
+    « Bank ») c'est un versement, rangé avec les virements ; ailleurs, « autre ».
     """
     suspens = suspens or set()
     autre = "ecriture" if achat else "autre"
@@ -142,7 +145,7 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
     if not achat:
         if est_caisse(compte):
             colonne = "especes"
-        elif colonne == "especes":
+        elif colonne == "especes" and compte != COMPTE_PARTENAIRE:
             colonne = "virement" if r.get("type_compte") == "Bank" and compte not in COMPTES_ATTENTE else "autre"
     if colonne == "autre":
         colonne = autre

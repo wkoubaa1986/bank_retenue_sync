@@ -75,9 +75,12 @@ class TestClassement(unittest.TestCase):
         self.assertEqual(col("Espèces", "Sabah Espèces - A&S", "Cash"), "especes")
         self.assertEqual(col("Chèque", "Espèces - A&S", "Cash"), "especes")                       # entré en caisse
         self.assertEqual(col("Espèces", "STE430127B - Zitouna - A&S", "Bank"), "virement")        # versé sur la banque
-        self.assertEqual(col("Espèces", "Economiq Aqua Solution - A&S", "Bank"), "autre")         # encaissé par le partenaire
+        # espèces encaissées par le partenaire : des espèces (sa règle), en attente tant qu'il ne les a pas rendues
+        self.assertEqual(col("Espèces", "Economiq Aqua Solution - A&S", "Bank"), "especes")
         c = R.classer_reglement(dict(pe("Espèces", "Economiq Aqua Solution - A&S", "E"), type_compte="Bank"), {"E"})
-        self.assertEqual((c["colonne"], c["etat"]), ("autre", "en_attente"))
+        self.assertEqual((c["colonne"], c["etat"]), ("especes", "en_attente"))
+        self.assertEqual(col("Chèque", "Economiq Aqua Solution - A&S", "Bank"), "cheque")         # son chèque reste un chèque
+        self.assertEqual(col("Espèces", "Cartes à encaisser - A&S", "Bank"), "autre")
         self.assertEqual(col("Dette non payée", "Espèces - A&S", "Cash"), "dette")                # la dette reste une dette
         c = R.classer_reglement(pe("Dette non payée", "Perte de non paiement - A&S"))             # passée en perte : espèces
         self.assertEqual((c["colonne"], c["etat"], c["perte"]), ("especes", "encaisse", True))
