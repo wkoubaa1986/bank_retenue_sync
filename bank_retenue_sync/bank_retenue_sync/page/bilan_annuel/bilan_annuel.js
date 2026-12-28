@@ -248,7 +248,7 @@ class BilanAnnuel {
         <input type="search" class="form-control ba-cherche" data-zone="depenses" placeholder="${__("Chercher un compte ou un libellé")}" value="${ba_esc(this.q.depenses)}">
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="depenses">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; les colonnes de paiement, les mêmes que pour les factures d’achat, répartissent le TTC, c’est-à-dire l’argent sorti. Une sortie de banque est un chèque ou une traite quand le libellé de l’écriture le dit (« Chq N° », « Traite ») ; sinon c’est un virement ou un prélèvement. « Écriture » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
+      <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; les colonnes de paiement, les mêmes que pour les factures d’achat, répartissent le TTC, c’est-à-dire l’argent sorti. Une sortie de banque est un chèque ou une traite quand le libellé de l’écriture le dit (« Chq N° », « Traite ») ; sinon c’est un virement ou un prélèvement. « Reste à payer » = la part d’une dépense pas encore réglée à la fin de l’année ; réglée dans l’année, elle prend le mode de son règlement. « Écriture » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
       <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>`);
   }
 

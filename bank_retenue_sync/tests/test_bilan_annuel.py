@@ -220,6 +220,22 @@ class TestDepenses(unittest.TestCase):
         self.assertEqual(R.part_especes(500.0, 0.0, 500.0), 0.0)                     # rien ne sort de la caisse
         self.assertEqual(R.part_especes(500.0, 120.0, 0.0), 120.0)                   # facture réglée sans référence de ligne
 
+    def test_une_part_a_payer_reglee_depuis_prend_le_mode_du_reglement(self):
+        poses = [{"piece": "A", "date": "2026-02-24", "montant": 1905.113}, {"piece": "B", "date": "2026-02-24", "montant": 1721.84},
+                 {"piece": "C", "date": "2025-12-04", "montant": 1401.43}, {"piece": "D", "date": "2026-12-11", "montant": 58.136}]
+        payes = [{"piece": "R1", "date": "2026-03-19", "montant": 1905.113, "mode": "virement"},       # le même montant
+                 {"piece": "R2", "date": "2026-04-30", "montant": 1728.84, "mode": "virement"},        # 7 DT de frais en plus
+                 {"piece": "R3", "date": "2026-01-02", "montant": 700.0, "mode": "cheque"},            # payé en deux tranches
+                 {"piece": "R4", "date": "2026-02-03", "montant": 700.0, "mode": "cheque"}]
+        r = R.solder_a_payer(poses, payes)
+        self.assertEqual(r["A"], [{"date": "2026-03-19", "montant": 1905.113, "mode": "virement", "piece": "R1"}])
+        self.assertEqual((r["B"][0]["montant"], r["B"][0]["piece"]), (1721.84, "R2"))
+        self.assertEqual([(x["montant"], x["piece"]) for x in r["C"]], [(700.0, "R3"), (700.0, "R4")])
+        self.assertNotIn("D", r)                                                                       # toujours à payer
+        # un règlement ne solde jamais une pose plus récente que lui
+        self.assertEqual(R.solder_a_payer([{"piece": "X", "date": "2026-06-01", "montant": 50.0}],
+                                          [{"piece": "R", "date": "2026-05-01", "montant": 50.0, "mode": "especes"}]), {})
+
     def test_la_tva_d_une_depense_suit_le_hors_taxe(self):
         self.assertEqual(R.tva_de_la_charge({"Fournitures": 300.0, "Entretien": 100.0}, 76.0), {"Fournitures": 57.0, "Entretien": 19.0})
         self.assertEqual(R.tva_de_la_charge({"Loyer": 900.0}, 0), {"Loyer": 0.0})

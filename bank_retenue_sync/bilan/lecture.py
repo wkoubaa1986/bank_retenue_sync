@@ -303,6 +303,38 @@ def par_tiers(annee, vente: bool = True) -> dict:
 
 # ───────────────────────────── Dépenses ─────────────────────────────
 
+def _a_payer_regle(fin) -> dict:
+    """Ce qui a été posé « à payer » sur le compte de découvert et réglé depuis, jusqu'à `fin` (`regles.solder_a_payer`).
+
+    La part « pas payé » d'une dépense crédite ce compte ; l'écriture de règlement le débite et crédite la banque ou
+    la caisse : c'est elle qui dit comment la dépense a fini par être payée.
+    """
+    comptes = [c for c in frappe.get_all("Account", filters={"is_group": 0}, pluck="name") if R.nom_compte(c).startswith(R.COMPTE_A_PAYER)]
+    if not comptes:
+        return {}
+    nets = {}
+    for r in frappe.db.sql("""select je.name, je.posting_date, sum(a.credit - a.debit) as net
+            from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
+            where je.docstatus = 1 and a.account in %s and je.posting_date <= %s group by je.name""", (tuple(comptes), fin), as_dict=True):
+        nets[r.name] = r
+    regles = [n for n, r in nets.items() if flt(r.net) < -R.CENTIME]
+    modes = {}
+    for paquet in _par_paquets(regles):
+        for a in frappe.db.sql("""select a.parent, a.account, a.credit, a.user_remark as note, je.cheque_no, je.user_remark,
+                acc.account_type, acc.root_type
+            from `tabJournal Entry Account` a join `tabJournal Entry` je on je.name = a.parent
+            join `tabAccount` acc on acc.name = a.account
+            where a.parent in %s and a.credit > 0 and a.account not in %s order by a.credit desc""",
+                (tuple(paquet), tuple(comptes)), as_dict=True):
+            if a.parent not in modes:          # la plus grosse ligne de crédit : ce qui a payé
+                nom = R.nom_compte(a.account)
+                modes[a.parent] = "retenue" if "retenue" in nom else R.source_du_compte(
+                    a.account, a.account_type, a.root_type, textes=(a.note, "%s %s" % (a.cheque_no or "", a.user_remark or "")))
+    poses = [{"piece": n, "date": str(r.posting_date), "montant": flt(r.net)} for n, r in nets.items() if flt(r.net) > R.CENTIME]
+    payes = [{"piece": n, "date": str(nets[n].posting_date), "montant": -flt(nets[n].net), "mode": modes.get(n, "ecriture")} for n in regles]
+    return R.solder_a_payer(poses, payes)
+
+
 def _ecritures_de_charge(annee) -> list:
     """Les écritures de l'année qui touchent un compte de charge : [{"name", "date", "libelle", "charges", "sources", "tva"}].
 
@@ -334,6 +366,15 @@ def _ecritures_de_charge(annee) -> list:
             s = R.source_du_compte(r.account, r.account_type, r.root_type,
                                    textes=(r.note, "%s %s" % (r.cheque_no or "", r.user_remark or "")))
             e["sources"][s] = e["sources"].get(s, 0.0) + flt(r.credit) - flt(r.debit)
+    # Une part posée « à payer » puis réglée avant la fin de l'année n'est plus à payer : elle prend le mode de son
+    # règlement. Réglée l'année suivante, elle reste « à payer » au 31 décembre.
+    regle = _a_payer_regle(fin)
+    for e in par_je.values():
+        for r in regle.get(e["name"], []):
+            m = min(r["montant"], e["sources"].get("a_payer", 0.0))
+            if m > R.CENTIME and r["mode"] != "a_payer":
+                e["sources"]["a_payer"] -= m
+                e["sources"][r["mode"]] = e["sources"].get(r["mode"], 0.0) + m
     return [e for e in par_je.values() if any(abs(m) > R.CENTIME for m in e["charges"].values())]
 
 

@@ -274,7 +274,7 @@ def source_du_compte(compte, type_compte: str | None, racine: str | None = None,
         return "retenue"
     if type_compte == "Payable" or "crediteur" in nom:
         return "a_payer"
-    if nom.startswith("compte de decouvert"):
+    if nom.startswith(COMPTE_A_PAYER):
         # La part « pas payé » d'une dépense y attend ; une traite émise y passe aussi (« Traite N° … »).
         return "traite" if mode_bancaire(*textes) == "traite" else "a_payer"
     if type_compte == "Bank" and nom not in COMPTES_DETTE + COMPTES_ATTENTE + COMPTES_IMPAYE + COMPTES_PERTE:
@@ -288,6 +288,43 @@ def tva_de_la_charge(charges: dict, tva: float) -> dict:
     if abs(total) <= CENTIME:
         return {c: 0.0 for c in charges}
     return {c: round(float(tva or 0) * m / total, 3) for c, m in charges.items()}
+
+
+# La part « pas payé » d'une dépense attend sur ce compte, puis une écriture de règlement l'en sort.
+COMPTE_A_PAYER = "compte de decouvert bancaire"
+
+
+def solder_a_payer(poses: list, reglements: list) -> dict:
+    """Rapproche ce qui a été posé « à payer » de ce qui l'a réglé ensuite : {pièce posée: [{"date", "montant", "mode", "piece"}]}.
+
+    `poses` : [{"piece", "date", "montant"}] (crédits du compte d'attente). `reglements` : [{"piece", "date", "montant",
+    "mode"}] (ses débits). Un règlement solde d'abord la pose du même montant, sinon une pose entière très proche
+    (1 DT ou 1 % : frais, arrondi), sinon les plus anciennes encore ouvertes (paiement en plusieurs tranches).
+    """
+    ouvertes = [dict(p, reste=float(p["montant"])) for p in sorted(poses, key=lambda x: (str(x["date"]), str(x["piece"])))]
+    resultat = {}
+
+    def affecter(pose, r, montant):
+        pose["reste"] = round(pose["reste"] - montant, 3)
+        resultat.setdefault(pose["piece"], []).append(
+            {"date": str(r["date"]), "montant": round(montant, 3), "mode": r["mode"], "piece": r["piece"]})
+
+    for r in sorted(reglements, key=lambda x: (str(x["date"]), str(x["piece"]))):
+        m = float(r["montant"])
+        candidates = [p for p in ouvertes if p["reste"] > CENTIME and str(p["date"]) <= str(r["date"])]
+        pose = next((p for p in candidates if abs(p["reste"] - m) <= 0.0015), None) \
+            or next((p for p in candidates if abs(p["reste"] - float(p["montant"])) <= CENTIME      # pas encore entamée
+                     and abs(p["reste"] - m) <= max(1.0, 0.01 * p["reste"])), None)
+        if pose:
+            affecter(pose, r, pose["reste"])
+            continue
+        for p in candidates:
+            part = min(m, p["reste"])
+            affecter(p, r, part)
+            m = round(m - part, 3)
+            if m <= CENTIME:
+                break
+    return resultat
 
 
 def part_especes(montant: float, caisse: float, regle: float) -> float:
