@@ -238,6 +238,26 @@ class BilanAnnuel {
       ${source.length > vues.length ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="suite" data-zone="depenses">${__("Afficher la suite ({0} sur {1})", [vues.length, source.length])}</button></div>` : ""}`;
   }
 
+  // Les factures d'achat et les dépenses par écriture, additionnées colonne par colonne.
+  total_achats_depenses() {
+    const a = this.cache.achats.factures.totaux, d = this.cache.achats.depenses.totaux;
+    const cols = ["ht", "tva", "ttc", "virement", "cheque", "especes", "traite", "retenue", "ecriture", "carte", "avoir", "reste"];
+    const titres = { ht: __("HT"), tva: __("TVA"), ttc: __("TTC"), ...BA_MODES, reste: __("Reste à payer") };
+    const achats = { ...a, reste: a.dette }, depenses = { ...d, avoir: 0, reste: d.a_payer };
+    const garde = cols.filter((k) => !ba_nul(achats[k]) || !ba_nul(depenses[k]) || ["ht", "tva", "ttc"].includes(k));
+    const ligne = (nom, l, classe) => `<tr class="${classe || ""}"><td style="text-align:left">${nom}</td>${garde.map((k) => ba_td(l[k], k === "reste" ? "alerte" : "")).join("")}</tr>`;
+    const somme = Object.fromEntries(garde.map((k) => [k, (achats[k] || 0) + (depenses[k] || 0)]));
+    return `<div class="ba-titre">${__("Total des achats et des dépenses en {0}", [this.annee])}</div>
+      <div class="ba-cartes">
+        ${this.carte(__("Total TTC"), ba_dt(somme.ttc), __("HT {0} · TVA {1}", [ba_dt(somme.ht), ba_dt(somme.tva)]), "bleu")}
+        ${this.carte(__("Déjà payé"), ba_dt(somme.ttc - somme.reste), "", "vert")}
+        ${this.carte(__("Reste à payer"), ba_dt(somme.reste), "", ba_nul(somme.reste) ? "" : "rouge")}
+      </div>
+      <div class="ba-defile"><table class="ba-table"><thead><tr><th style="text-align:left"></th>${garde.map((k) => `<th>${titres[k]}</th>`).join("")}</tr></thead>
+        <tbody>${ligne(__("Factures d’achat"), achats)}${ligne(__("Dépenses passées par écriture"), depenses)}${ligne(__("Total"), somme, "total")}</tbody></table></div>
+      <div class="ba-note">${__("Chaque colonne = factures d’achat + dépenses. TTC = toutes les colonnes de paiement + le reste à payer. Dans « Écriture », les frais d’abord saisis en dépense puis reportés sur une facture d’import s’annulent : ils ne sont comptés qu’une fois. Les paiements de {0} sur des factures des années d’avant ne sont pas dans ce total.", [this.annee])}</div>`;
+  }
+
   peindre_achats() {
     const td = this.cache.achats.depenses.totaux;
     this.$corps.html(`
@@ -258,7 +278,8 @@ class BilanAnnuel {
       </div>
       <div class="ba-note">${__("Les écritures qui vont dans un compte de charge, sauf « Dépenses non déclarées ». HT = la charge, TVA = celle de l’écriture ; les colonnes de paiement, les mêmes que pour les factures d’achat, répartissent le TTC, c’est-à-dire l’argent sorti. Une sortie de banque est un chèque ou une traite quand le libellé de l’écriture le dit (« Chq N° », « Traite ») ; sinon c’est un virement ou un prélèvement. « Reste à payer » = la part d’une dépense pas encore réglée à la fin de l’année ; réglée dans l’année, elle prend le mode de son règlement. « Écriture » = ni caisse ni banque (compte d’attente, reclassement ; un montant négatif est un reclassement vers une facture d’import).")}</div>
       ${ba_nul(td.perso) ? "" : `<div class="ba-note"><b>${__("{0} payés par vous-même (Compte Wassim Euros, Revolut) ne sont pas comptés : {1} lignes retirées.", [ba_dt(td.perso), td.perso_lignes])}</b></div>`}
-      <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>`);
+      <div class="ba-zone" data-zone="depenses">${this.table_depenses()}</div>
+      ${this.total_achats_depenses()}`);
   }
 
   repeindre(zone) {
