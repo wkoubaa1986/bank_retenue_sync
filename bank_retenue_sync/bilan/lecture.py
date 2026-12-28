@@ -111,9 +111,12 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
                 where je.name in %s order by a.idx""", (tuple(paquet),), as_dict=True):
             texte = (a.cheque_no or a.user_remark or "").strip()
             x = je.setdefault(a.name, {"libelle": texte.splitlines()[0][:80] if texte else "", "comptes": [], "nature": a.voucher_type,
-                                       "texte": "%s %s" % (a.cheque_no or "", a.user_remark or ""), "caisse": 0.0, "regle": 0.0})
+                                       "texte": "%s %s" % (a.cheque_no or "", a.user_remark or ""), "caisse": 0.0, "traite": 0.0,
+                                       "regle": 0.0})
             if R.est_caisse(a.account):
                 x["caisse"] += flt(a.credit) - flt(a.debit)          # ce que l'écriture sort de la caisse
+            elif R.source_du_compte(a.account, None, textes=(x["texte"],)) == "traite":
+                x["traite"] += flt(a.credit) - flt(a.debit)          # traite émise (« Traite N° … » sur le compte de découvert)
             if a.reference_type == "Purchase Invoice":
                 x["regle"] += flt(a.debit) - flt(a.credit)           # ce qu'elle règle de factures d'achat
             if a.party_type != partie and a.account not in x["comptes"]:
@@ -136,14 +139,16 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
         ligne = {"facture": l["facture"], "date": str(l["date"]), "piece": l["voucher_no"], "type": l["voucher_type"], "libelle": libelle}
         if not vente and l["voucher_type"] == "Journal Entry" and c["colonne"] == "ecriture":
             # Une facture d'achat réglée par une écriture qui sort de la caisse : la part en espèces, comme la page
-            # Caisse Espèces (au prorata quand l'écriture règle plusieurs factures).
+            # Caisse Espèces (au prorata quand l'écriture règle plusieurs factures). Pareil pour une traite émise.
             x = je.get(l["voucher_no"]) or {}
-            especes = R.part_especes(montant, x.get("caisse"), x.get("regle"))
-            if especes > R.CENTIME:
-                resultat.append({**ligne, "montant": especes, **c, "colonne": "especes"})
-                montant = round(montant - especes, 3)
-                if montant <= R.CENTIME:
-                    continue
+            total = montant
+            for colonne, sorti in (("especes", x.get("caisse")), ("traite", x.get("traite"))):
+                part = min(montant, R.part_especes(total, sorti, x.get("regle")))
+                if part > R.CENTIME:
+                    resultat.append({**ligne, "montant": part, **c, "colonne": colonne})
+                    montant = round(montant - part, 3)
+            if montant <= R.CENTIME:
+                continue
         resultat.append({**ligne, "montant": montant, **c})
     return resultat
 
