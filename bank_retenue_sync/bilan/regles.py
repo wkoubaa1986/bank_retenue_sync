@@ -98,8 +98,12 @@ def retirer_personnel(ht: float, tva: float, parts: dict) -> tuple:
 
 
 def est_caisse(compte) -> bool:
-    """Un compte de caisse : « Espèces - A&S », « Espèces euros - A&S », « Sabah Espèces - A&S » (type « Cash »)."""
-    return "especes" in nom_compte(compte)
+    """La caisse en dinars, celle de la page Caisse Espèces : « Espèces - A&S », « Sabah Espèces - A&S ».
+
+    « Espèces euros - A&S » (les euros d'une allocation de voyage) n'en est pas : la page Caisse Espèces l'ignore.
+    """
+    nom = nom_compte(compte)
+    return "especes" in nom and "euro" not in nom
 
 
 def colonne_du_mode(mode) -> str:
@@ -317,7 +321,7 @@ def source_du_compte(compte, type_compte: str | None, racine: str | None = None,
     if nom in COMPTES_CARTE or nom.startswith("carte"):
         return "carte"
     if type_compte == "Cash":
-        return "especes"
+        return "especes" if est_caisse(compte) else "ecriture"      # des espèces en devises : hors de la caisse
     if "retenue" in nom:
         return "retenue"
     if type_compte == "Payable" or "crediteur" in nom:

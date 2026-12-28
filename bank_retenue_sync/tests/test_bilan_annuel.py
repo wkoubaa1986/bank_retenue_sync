@@ -240,6 +240,11 @@ class TestDepenses(unittest.TestCase):
         self.assertTrue(R.est_personnel("Compte Wassim Euros - A&S"))
         self.assertTrue(R.est_personnel("Revolut - A&S"))
         self.assertFalse(R.est_personnel("Espèces euros - A&S"))
+        # … et les euros en espèces ne sont pas la caisse en dinars : la dépense reste, hors de la colonne Espèces
+        self.assertTrue(R.est_caisse("Sabah Espèces - A&S"))
+        self.assertFalse(R.est_caisse("Espèces euros - A&S"))
+        self.assertEqual(R.source_du_compte("Espèces euros - A&S", "Cash"), "ecriture")
+        self.assertEqual(R.source_du_compte("Espèces - A&S", "Cash"), "especes")
         self.assertFalse(R.est_personnel("STE430127B - Zitouna - A&S"))
         # payée en entier de son compte en euros : il ne reste rien
         self.assertEqual(R.retirer_personnel(503.017, 0.0, {"perso": 503.017}), (0.0, 0.0, {}, 503.017))
