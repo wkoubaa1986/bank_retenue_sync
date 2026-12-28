@@ -48,11 +48,33 @@ class TestClassement(unittest.TestCase):
     def test_ecritures(self):
         je = lambda *comptes: {"type": "Journal Entry", "name": "JV", "comptes": list(comptes)}
         self.assertEqual(R.classer_reglement(je("Perte de non paiement - A&S"))["perte"], True)
-        self.assertEqual(R.classer_reglement(je("TVA 19% - A&S", "Débiteurs - A&S"))["colonne"], "avoir")
+        # Règle du propriétaire (28/12/2026) : l'avoir d'une vente compte comme des espèces.
+        c = R.classer_reglement(je("TVA 19% - A&S", "Débiteurs - A&S"))
+        self.assertEqual((c["colonne"], c["etat"], c.get("avoir")), ("especes", "encaisse", True))
+        c = R.classer_reglement({"type": "Journal Entry", "name": "JV", "comptes": [], "nature": "Credit Note"})
+        self.assertEqual((c["colonne"], c.get("avoir")), ("especes", True))            # crédit du client reporté sur la facture
+        # La TVA retenue par un organisme public : seuls des comptes de TVA, c'est le libellé qui dit « retenue ».
+        tva = {"type": "Journal Entry", "name": "JV", "comptes": ["TVA 7% - A&S", "TVA 19% - A&S"],
+               "texte": "TVA 544b TVA retenue à la source — entreprise publique"}
+        self.assertEqual(R.classer_reglement(tva)["colonne"], "retenue")
+        self.assertNotIn("avoir", R.classer_reglement(tva))
         self.assertEqual(R.classer_reglement(je("Compte Wassim Euros - A&S"))["colonne"], "autre")
         self.assertEqual(R.classer_reglement(je("Prêts garantis - A&S"), achat=True)["colonne"], "ecriture")
         self.assertEqual(R.classer_reglement(je("Retenue a la source achat - A&S"), achat=True)["colonne"], "retenue")
-        self.assertEqual(R.classer_reglement({"type": "Sales Invoice", "name": "AV"})["colonne"], "avoir")
+        c = R.classer_reglement({"type": "Sales Invoice", "name": "AV"})
+        self.assertEqual((c["colonne"], c.get("avoir")), ("especes", True))
+        self.assertEqual(R.classer_reglement({"type": "Purchase Invoice", "name": "AV"}, achat=True)["colonne"], "avoir")
+        self.assertNotIn("avoir", R.COLONNES_VENTE)
+        self.assertIn("avoir", R.COLONNES_ACHAT)
+
+    def test_un_avoir_de_vente_est_compte_dans_les_especes(self):
+        f = {"ttc": 100.0, "reglements": [
+            {"date": "2026-03-01", "montant": 80.0, "colonne": "virement", "etat": "encaisse", "perte": False},
+            {"date": "2026-03-05", "montant": 20.0, **R.classer_reglement({"type": "Sales Invoice", "name": "AV"})}]}
+        l = R.situer(f, "2026-12-31", R.COLONNES_VENTE)
+        self.assertEqual((l["virement"], l["especes"], l["avoirs"], l["dette"]), (80.0, 20.0, 20.0, 0.0))
+        t = R.cumuler([l, l], R.COLONNES_VENTE)
+        self.assertEqual((t["especes"], t["avoirs"]), (40.0, 40.0))
 
     def test_solde_d_attente_attribue_aux_plus_recents(self):
         pieces = [{"name": "A", "date": "2026-01-05", "montant": 100}, {"name": "B", "date": "2026-03-01", "montant": 200},

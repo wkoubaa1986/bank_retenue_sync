@@ -16,7 +16,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
-COLONNES_VENTE = ("especes", "cheque", "traite", "virement", "carte", "retenue", "avoir", "autre")
+# Règle du propriétaire (28/12/2026) : dans une VENTE un avoir compte comme des espèces — pas de colonne « avoir ».
+COLONNES_VENTE = ("especes", "cheque", "traite", "virement", "carte", "retenue", "autre")
 COLONNES_ACHAT = ("especes", "cheque", "traite", "virement", "carte", "retenue", "avoir", "ecriture")
 SOURCES_DEPENSE = ("especes", "banque", "carte", "a_payer", "autre")
 ETATS = ("encaisse", "en_attente", "impaye", "dette")
@@ -88,20 +89,28 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
     """Range un règlement : {"colonne", "etat", "perte"}.
 
     `r` : {"type": "Payment Entry" | "Journal Entry" | facture d'avoir, "name", "mode", "compte" (paid_to /
-    paid_from), "comptes" (contreparties d'une écriture)}. `suspens` : pièces encore sur un compte d'attente.
+    paid_from), "comptes" (contreparties d'une écriture), "nature" (voucher_type d'une écriture), "texte" (son
+    libellé et sa remarque)}. `suspens` : pièces encore sur un compte d'attente.
+
+    Règle du propriétaire (28/12/2026) : dans une VENTE, un avoir compte comme des espèces reçues (`avoir` : True le
+    signale, comme `perte`). Dans un achat il garde sa colonne.
     """
     suspens = suspens or set()
     autre = "ecriture" if achat else "autre"
+    avoir = ({"colonne": "avoir", "etat": "encaisse", "perte": False} if achat
+             else {"colonne": "especes", "etat": "encaisse", "perte": False, "avoir": True})
     if r.get("type") in ("Sales Invoice", "Purchase Invoice"):
-        return {"colonne": "avoir", "etat": "encaisse", "perte": False}
+        return avoir
     if r.get("type") == "Journal Entry":
         noms = [nom_compte(c) for c in (r.get("comptes") or [])]
         if any(n in COMPTES_PERTE for n in noms) and not achat:
             return {"colonne": "especes", "etat": "encaisse", "perte": True}
-        if any("retenue" in n for n in noms):
+        # La TVA retenue par un organisme public passe par les seuls comptes de TVA : c'est son libellé qui la nomme.
+        if any("retenue" in n for n in noms) or "retenue a la source" in sans_accent(r.get("texte")):
             return {"colonne": "retenue", "etat": "encaisse", "perte": False}
-        if not achat and noms and all(n.startswith("tva") or "debiteur" in n or "vente" in n for n in noms):
-            return {"colonne": "avoir", "etat": "encaisse", "perte": False}
+        if not achat and (r.get("nature") == "Credit Note"
+                          or (noms and all(n.startswith("tva") or "debiteur" in n or "vente" in n for n in noms))):
+            return avoir
         return {"colonne": autre, "etat": "encaisse", "perte": False}
 
     colonne = colonne_du_mode(r.get("mode"))
@@ -111,6 +120,8 @@ def classer_reglement(r: dict, suspens: set | None = None, achat: bool = False) 
     if colonne == "perte" or compte in COMPTES_PERTE:
         # Règle du propriétaire : une perte de non-paiement compte comme des espèces reçues.
         return {"colonne": autre if achat else "especes", "etat": "encaisse", "perte": True}
+    if colonne == "avoir" and not achat:
+        return avoir
     if colonne == "autre":
         colonne = autre
     if compte in COMPTES_IMPAYE:
@@ -140,7 +151,7 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
     Chaque règlement reçoit `quand` : « annee » (encaissé dans l'année ou avant), « depuis » (encaissé après), « du ».
     """
     l = {c: 0.0 for c in colonnes}
-    l.update({"ttc": float(facture["ttc"]), "perte": 0.0, "suppose": 0.0, "depuis": 0.0, "attente": 0.0})
+    l.update({"ttc": float(facture["ttc"]), "perte": 0.0, "suppose": 0.0, "avoirs": 0.0, "depuis": 0.0, "attente": 0.0})
     depuis, paye = {}, 0.0
     for r in facture["reglements"]:
         m = float(r["montant"])
@@ -152,6 +163,8 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
                 l["perte"] += m
             if r.get("suppose"):
                 l["suppose"] += m
+            if r.get("avoir"):
+                l["avoirs"] += m
         elif r["etat"] == "encaisse":
             r["quand"] = "depuis"
             l["depuis"] += m
@@ -171,7 +184,8 @@ def situer(facture: dict, fin: str, colonnes) -> dict:
 def cumuler(lignes: list, colonnes) -> dict:
     """Additionne des factures déjà situées (`situer`) : un client, un fournisseur ou toute l'année."""
     t = {c: 0.0 for c in colonnes}
-    t.update({"factures": 0, "ttc": 0.0, "perte": 0.0, "suppose": 0.0, "depuis": 0.0, "attente": 0.0, "dette": 0.0, "du": 0.0})
+    t.update({"factures": 0, "ttc": 0.0, "perte": 0.0, "suppose": 0.0, "avoirs": 0.0, "depuis": 0.0, "attente": 0.0, "dette": 0.0,
+              "du": 0.0})
     depuis = {}
     for l in lignes:
         t["factures"] += 1

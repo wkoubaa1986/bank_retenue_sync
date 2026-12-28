@@ -89,7 +89,8 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
     """Les lignes du grand livre des paiements (hors la facture elle-même) → règlements classés.
 
     `lignes` : [{"facture", "voucher_type", "voucher_no", "date", "montant"}]. Rend la même liste, dans l'ordre, sous la
-    forme {"facture", "date", "piece", "type", "libelle", "montant", "colonne", "etat", "perte"}.
+    forme {"facture", "date", "piece", "type", "libelle", "montant", "colonne", "etat", "perte"} (+ "avoir" : True pour
+    l'avoir d'une vente, compté en espèces).
 
     La date d'un chèque ou d'une traite encaissé est sa date BANCAIRE : à l'encaissement, le paiement est annulé puis
     recopié à la date du relevé (server script « Traitement des encaissement »). C'est ce qui permet de dire
@@ -103,11 +104,12 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
             pe[p.name] = p
     partie = "Customer" if vente else "Supplier"
     for paquet in _par_paquets(l["voucher_no"] for l in lignes if l["voucher_type"] == "Journal Entry"):
-        for a in frappe.db.sql("""select je.name, je.cheque_no, je.user_remark, a.account, a.party_type
+        for a in frappe.db.sql("""select je.name, je.voucher_type, je.cheque_no, je.user_remark, a.account, a.party_type
                 from `tabJournal Entry` je join `tabJournal Entry Account` a on a.parent = je.name
                 where je.name in %s order by a.idx""", (tuple(paquet),), as_dict=True):
             texte = (a.cheque_no or a.user_remark or "").strip()
-            x = je.setdefault(a.name, {"libelle": texte.splitlines()[0][:80] if texte else "", "comptes": []})
+            x = je.setdefault(a.name, {"libelle": texte.splitlines()[0][:80] if texte else "", "comptes": [], "nature": a.voucher_type,
+                                       "texte": "%s %s" % (a.cheque_no or "", a.user_remark or "")})
             if a.party_type != partie and a.account not in x["comptes"]:
                 x["comptes"].append(a.account)
     resultat = []
@@ -119,7 +121,7 @@ def _reglements(lignes: list, vente: bool, suspens: set) -> list:
             libelle = " ".join(x for x in (p.get("mode_of_payment"), p.get("reference_no")) if x)[:80]
         elif l["voucher_type"] == "Journal Entry":
             x = je.get(l["voucher_no"]) or {}
-            r["comptes"] = x.get("comptes") or []
+            r.update({"comptes": x.get("comptes") or [], "nature": x.get("nature"), "texte": x.get("texte")})
             libelle = x.get("libelle") or "Écriture"
         else:
             libelle = "Avoir"

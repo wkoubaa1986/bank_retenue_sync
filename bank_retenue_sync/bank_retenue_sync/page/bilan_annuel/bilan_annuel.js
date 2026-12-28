@@ -103,8 +103,9 @@ class BilanAnnuel {
 
   modes(t, colonnes) {
     return `<div class="ba-modes">${colonnes.filter((c) => !ba_nul(t[c])).map((c) => `<span class="ba-mode">${BA_MODES[c]} :
-      <b>${ba_dt(t[c])}</b>${c === "especes" && (!ba_nul(t.perte) || !ba_nul(t.suppose)) ? ` <span class="text-muted">(${[
+      <b>${ba_dt(t[c])}</b>${c === "especes" && (!ba_nul(t.perte) || !ba_nul(t.suppose) || !ba_nul(t.avoirs)) ? ` <span class="text-muted">(${[
         ba_nul(t.suppose) ? "" : __("dont sans paiement rattaché {0}", [ba_dt(t.suppose)]),
+        ba_nul(t.avoirs) ? "" : __("dont avoirs {0}", [ba_dt(t.avoirs)]),
         ba_nul(t.perte) ? "" : __("dont pertes de non-paiement {0}", [ba_dt(t.perte)])].filter(Boolean).join(" · ")})</span>` : ""}</span>`).join("")}</div>`;
   }
 
@@ -122,7 +123,7 @@ class BilanAnnuel {
 
   colonnes(vente) {
     return vente
-      ? { modes: ["especes", "cheque", "traite", "virement", "carte", "retenue"], divers: ["avoir", "autre"], titre: __("Avoir / autre") }
+      ? { modes: ["especes", "cheque", "traite", "virement", "carte", "retenue"], divers: ["autre"], titre: __("Autre") }
       : { modes: ["virement", "cheque", "especes", "traite", "retenue", "ecriture"], divers: ["carte", "avoir"], titre: __("Carte / avoir") };
   }
 
@@ -196,7 +197,7 @@ class BilanAnnuel {
         <input type="search" class="form-control ba-cherche" data-zone="${zone}" placeholder="${m.cherche}" value="${ba_esc(this.q[zone])}">
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="${zone}">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      <div class="ba-note">${vente ? __("La part d’une facture sans paiement rattaché compte comme des espèces, comme une perte de non-paiement. Une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année. Touchez une ligne pour voir chaque paiement.")
+      <div class="ba-note">${vente ? __("La part d’une facture sans paiement rattaché compte comme des espèces, comme une perte de non-paiement et comme un avoir. Une « dette », un chèque pas encore encaissé ou encaissé une année suivante : c’est une dette de l’année. Touchez une ligne pour voir chaque paiement.")
         : __("« Écriture » = facture soldée par une écriture comptable (affectation d’un import, financement). Touchez une ligne pour le détail.")}</div>
       <div class="ba-zone" data-zone="${zone}">${this.tables_factures(zone)}</div>`;
   }
@@ -281,7 +282,7 @@ class BilanAnnuel {
         ${f.numero && f.numero !== f.name ? `<span class="text-muted">${ba_esc(f.name)}</span>` : ""}
         <span>${ba_jour(f.date)}</span><span><b>${ba_dt(f.ttc)}</b> ${__("TTC")}</span>
         ${ba_nul(f.dette) ? "" : `<span class="ba-pastille reste">${vente ? __("dette {0} : {1}", [fin, ba_dt(f.dette)]) : __("reste à payer {0} : {1}", [fin, ba_dt(f.dette)])}</span>`}</div>
-      ${f.reglements.map((r) => `<div class="regl"><span>${ba_jour(r.date)}</span><span>${BA_MODES[r.colonne] || ba_esc(r.colonne)}${r.perte ? ` (${vente ? __("perte de non-paiement") : __("écart d’arrondi")})` : ""}${r.suppose ? ` (${__("sans paiement rattaché")})` : ""}</span>
+      ${f.reglements.map((r) => `<div class="regl"><span>${ba_jour(r.date)}</span><span>${BA_MODES[r.colonne] || ba_esc(r.colonne)}${r.perte ? ` (${vente ? __("perte de non-paiement") : __("écart d’arrondi")})` : ""}${r.suppose ? ` (${__("sans paiement rattaché")})` : ""}${r.avoir ? ` (${__("avoir")})` : ""}</span>
         <b>${ba_dt(r.montant)}</b>${pastille(r)}<span class="text-muted">${ba_esc(r.libelle)}${r.piece ? ` · ${ba_esc(r.piece)}` : ""}</span></div>`).join("")
         || `<div class="regl"><span class="ba-pastille dette">${vente ? __("aucun paiement : dette") : __("aucun paiement")}</span></div>`}</div>`).join("")
       || `<span class="text-muted">${__("Aucune facture.")}</span>`);
@@ -461,8 +462,8 @@ class BilanAnnuel {
         titres = [...debut_t, ...d.colonnes.map((c) => BA_MODES[c]), "Total"];
         lignes = (par_facture ? d.avant.factures : d.avant.lignes).map((l) => [...debut(l), ...d.colonnes.map((c) => n(l[c])), n(l.total)]);
       } else {
-        titres = [...debut_t, "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", "Dont sans paiement rattaché", m.dette, m.depuis, m.du, "Détail depuis"];
-        lignes = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]).map((l) => [...debut(l), n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.suppose), n(l.dette), n(l.depuis), n(l.du), this.depuis_texte(l)]);
+        titres = [...debut_t, "TTC", ...d.colonnes.map((c) => BA_MODES[c]), "Dont pertes", "Dont sans paiement rattaché", ...(vente ? ["Dont avoirs"] : []), m.dette, m.depuis, m.du, "Détail depuis"];
+        lignes = this.filtrer(par_facture ? d.factures : d.lignes, this.q[zone]).map((l) => [...debut(l), n(l.ttc), ...d.colonnes.map((c) => n(l[c])), n(l.perte), n(l.suppose), ...(vente ? [n(l.avoirs)] : []), n(l.dette), n(l.depuis), n(l.du), this.depuis_texte(l)]);
       }
     } else if (quoi === "depenses") {
       const d = this.cache.achats.depenses, par_ecriture = this.vue.depenses === "ecritures";
