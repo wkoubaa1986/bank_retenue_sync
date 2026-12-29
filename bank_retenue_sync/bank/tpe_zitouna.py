@@ -412,7 +412,7 @@ def _motif_biat(reclames):
         f"le paiement {p} (autorisation {a})" for p, a in sorted(reclames.items())) + "."
 
 
-def defaire(nom, ecriture, *, statut_attendu=None, reclames=()):
+def defaire(nom, ecriture, *, statut_attendu=None, reclames=(), ecartees_attendues=None):
     """Annuler la pièce entière. Aucun sous-total ne représente le crédit bancaire."""
     doc = frappe.get_doc(M.DOCTYPE, nom, for_update=True)
     if (doc.banque != BANQUE or not ecriture or doc.ecriture != ecriture
@@ -432,6 +432,9 @@ def defaire(nom, ecriture, *, statut_attendu=None, reclames=()):
         if reclames and je.get("clearance_date"):
             frappe.throw("L’écriture est déjà pointée en banque.")
         _verifier_ecriture(doc, je)
+    ecartees = decisions_ecartees(nom, verrouiller=True)[nom] if not reclames else 0
+    if ecartees_attendues is not None and ecartees != ecartees_attendues:
+        frappe.throw("Le nombre de réclamations BIAT écartées a changé. Actualisez les cartes.")
     raison = _motif_biat(reclames) if reclames else "Rapprochement défait à la main."
     if reclames and _choix_manuel(doc):
         raison += " Vous aviez choisi ce paiement à la main."
@@ -450,6 +453,10 @@ def defaire(nom, ecriture, *, statut_attendu=None, reclames=()):
         frappe.delete_doc("Journal Entry", ecriture)
     if reclames and je.docstatus != 0:
         je.add_comment("Info", frappe.utils.escape_html(f"{nom} — {raison}"))
+    if ecartees:
+        suite = ("1 réclamation BIAT écartée sera de nouveau examinée." if ecartees == 1 else
+                 f"{ecartees} réclamations BIAT écartées seront de nouveau examinées.")
+        doc.add_comment("Info", frappe.utils.escape_html(f"{raison} {suite}"))
     return doc
 
 
@@ -482,31 +489,55 @@ def _motif_ecarte(paiement, remise):
     return f"Réclamation écartée. Le paiement {paiement} reste chez Zitouna ({remise}). Vérifiez le ticket BIAT"
 
 
-def reclamations(remise, *, verrouiller=False):
-    """Les seules demandes encore ouvertes sur les paiements de cette remise."""
+def _retenues(remise=None, *, verrouiller=False):
+    """Relire les tickets en attente avec l'affectation Zitouna et la référence actuelle de la caisse."""
     if not frappe.db.has_column(M.DOCTYPE_TRANSACTION, "paiement_retenu"):
         return []
     decision = ("t.reclamation_ecartee" if frappe.db.has_column(M.DOCTYPE_TRANSACTION, "reclamation_ecartee")
                 else "null")
-    lignes = frappe.db.sql(
+    essais = "r.essais_automatiques" if frappe.db.has_column(M.DOCTYPE, "essais_automatiques") else "0"
+    return frappe.db.sql(
         f"""select t.name, t.parent, t.autorisation, t.date_achat, t.montant, t.paiement_retenu,
-                   {decision} as decision, r.ecriture, z.montant as montant_remise,
+                   {decision} as decision, r.name as remise, r.ecriture, {essais} as essais, z.montant as montant_remise,
                    p.reference_no, p.posting_date, p.paid_amount
             from `tabBRS Remise TPE Transaction` t
             join `tabBRS Remise TPE` b on b.name = t.parent and b.banque = 'BIAT'
             join `tabBRS Remise TPE Transaction` z on z.paiement = t.paiement_retenu
             join `tabBRS Remise TPE` r on r.name = z.parent and r.banque = 'Zitouna'
-            join `tabPayment Entry` p on p.name = z.paiement and p.docstatus < 2
-            where r.name = %s and b.controle != %s and ifnull(t.paiement, '') = ''
-            order by t.parent, t.idx {"for update" if verrouiller else ""}""", (remise, M.BON), as_dict=True)
+            left join `tabPayment Entry` p on p.name = z.paiement and p.docstatus < 2
+            where b.controle != %s and ifnull(t.paiement, '') = '' and ifnull(t.paiement_retenu, '') != ''
+              {"and r.name = %s" if remise is not None else ""}
+            order by t.parent, t.idx {"for update" if verrouiller else ""}""",
+        (M.BON, remise) if remise is not None else (M.BON,), as_dict=True)
+
+
+def _ecartee(t):
+    return t.decision and t.decision == _identite(t, t.paiement_retenu, t.ecriture)
+
+
+def _preuve_valide(t):
+    return (M.autorisation_de(t.autorisation) in M.autorisations_de(t.reference_no)
+            and not _preuve_incomplete(t, dict(date=t.posting_date, montant=t.paid_amount), t.montant_remise))
+
+
+def decisions_ecartees(remise=None, *, verrouiller=False):
+    return Counter(t.remise for t in _retenues(remise, verrouiller=verrouiller) if _ecartee(t))
+
+
+def lignes_bloquees():
+    """Une référence corrigée relance la recherche BIAT dès ce passage, même après 45 jours."""
+    return [t.name for t in _retenues()
+            if _ecartee(t) or (not 0 < (t.essais or 0) < MAX_ESSAIS and _preuve_valide(t))]
+
+
+def reclamations(remise, *, verrouiller=False):
+    """Les seules demandes encore ouvertes sur les paiements de cette remise."""
     demandes = []
-    for t in lignes:
+    for t in _retenues(remise, verrouiller=verrouiller):
+        if _ecartee(t) or not _preuve_valide(t):
+            continue
         paiement = t.paiement_retenu
         identite = _identite(t, paiement, t.ecriture)
-        if t.decision == identite or M.autorisation_de(t.autorisation) not in M.autorisations_de(t.reference_no):
-            continue
-        if _preuve_incomplete(t, dict(date=t.posting_date, montant=t.paid_amount), t.montant_remise):
-            continue
         demandes.append(dict(ligne=t.name, biat=t.parent, paiement=paiement, autorisation=t.autorisation,
                              identite=identite))
     return demandes
@@ -518,11 +549,8 @@ def _actualiser_alerte(doc, demandes, *, decision=False):
         motif = _motif_biat({d["paiement"]: d["autorisation"] for d in demandes})
         if doc.a_signaler.startswith(motif):
             return False
-        essais = doc.get("essais_automatiques") or 0
-        suite = (f"Annulation différée (essai {essais}/{MAX_ESSAIS}), nouvel essai au prochain passage."
-                 if 0 < essais < MAX_ESSAIS else "Annulation à faire à la main.")
-        if _choix_manuel(doc):
-            suite = "Vous aviez choisi ce paiement à la main. " + suite
+        # Seule la liste des paiements change. Garder la cause et la suite du refus initial.
+        suite = doc.a_signaler.partition("). ")[2] or "Annulation à faire à la main."
         doc.a_signaler = f"{motif} {suite}"
         trace = "Réclamations BIAT encore ouvertes. " + motif
     else:
@@ -534,7 +562,7 @@ def _actualiser_alerte(doc, demandes, *, decision=False):
     return True
 
 
-def actualiser_reclamations():
+def actualiser_reclamations(*, refus=(), alertes=None):
     """Ne fermer que les refus d'annulation. Une écriture refusée ou annulée reste à reprendre."""
     if not frappe.db.has_column(M.DOCTYPE_TRANSACTION, "paiement_retenu"):
         return
@@ -548,6 +576,10 @@ def actualiser_reclamations():
             continue
         if _actualiser_alerte(doc, reclamations(nom, verrouiller=True)):
             modifies.add(doc.mouvement)
+        if nom in refus and doc.a_signaler:
+            notifier_incident(doc)
+            if alertes is not None:
+                alertes.append(f"{nom} — {doc.a_signaler}")
     if modifies:
         _reclasser([m for m in _mouvements() if m["cle"] in modifies])
 
@@ -645,11 +677,29 @@ def rendre_a_biat(transactions, paiements, pris, alertes, *, tentees=None):
 def traiter(cle=None, paiements=None):
     """Passage planifié ou choix explicite. Seul un incident après rollback complet est validé à part."""
     attente = M.compte_attente()
-    out = {"ecritures": [], "a_verifier": 0}
     if not attente or not M.pret():
         if cle is not None:
             frappe.throw("Le compte d’attente des cartes doit être configuré.")
-        return out
+        return {"ecritures": [], "a_verifier": 0}
+    mouvements, propositions = _preparer(attente, cle)
+    restantes = {r["cle"] for r in propositions}
+    incidents = []
+    while True:
+        out = _traiter_lot(mouvements, propositions, attente, cle, paiements)
+        if "interrompue" not in out:
+            if incidents:
+                out["a_verifier"] += len(incidents)
+                out["alertes_cartes"] = incidents + out.get("alertes_cartes", [])
+            return out
+        # Le lot entier a disparu, sauf l'incident validé à part. Chaque
+        # reprise retire une clé et recalcule les sommes avec TOUTES les remises.
+        restantes.remove(out["interrompue"])
+        incidents.extend(out["alertes_cartes"])
+        mouvements, propositions = _preparer(attente, cle)
+        propositions = [r for r in propositions if r["cle"] in restantes]
+
+
+def _preparer(attente, cle):
     mouvements, connues = _mouvements(), fiches()
     if cle is None:
         # Un débit peut arriver après le crédit. Il ne fait jamais repasser l'écriture.
@@ -661,7 +711,11 @@ def traiter(cle=None, paiements=None):
             commission = M._m(frais[ref][0]["debit"]) if len(lignes) == len(frais[ref]) == 1 else 0
             if commission != M._m(fiche.frais_preleves):
                 frappe.db.set_value(M.DOCTYPE, fiche.name, _frais(commission, fiche.brut))
-    propositions = a_rapprocher(mouvements, connues, paiements_libres(attente))
+    return mouvements, a_rapprocher(mouvements, connues, paiements_libres(attente))
+
+
+def _traiter_lot(mouvements, propositions, attente, cle, paiements):
+    out = {"ecritures": [], "a_verifier": 0}
     modifies = set()
     for r in propositions:
         if cle is not None and r["cle"] != cle:
@@ -681,11 +735,6 @@ def traiter(cle=None, paiements=None):
             if cle is not None:
                 raise
             frappe.log_error(title=f"Cartes Zitouna · écriture de {r['reference']}", message=frappe.get_traceback())
-            if perdu:
-                # Les autres écritures du lot ont aussi disparu. Ne pas les
-                # annoncer ni poursuivre avec une liste de paiements périmée.
-                out = {"ecritures": [], "a_verifier": len(propositions)}
-                mouvements = _mouvements()
             essais, raison = suite_echec(exc, r.get("essais"), "Écriture")
             doc = _fiche(r)
             doc.update(dict(controle=M.A_SIGNALER, nombre=0, a_signaler=raison, comptabilisation=raison,
@@ -695,12 +744,12 @@ def traiter(cle=None, paiements=None):
             else:
                 doc.insert(ignore_permissions=True)
             notifier_incident(doc)
-            out.setdefault("alertes_cartes", []).append(f"{doc.name} — {raison}")
+            message = f"{doc.name} — {raison}"
             if perdu:
-                _reclasser([m for m in mouvements if m["cle"] == r["cle"]])
+                _reclasser([m for m in _mouvements() if m["cle"] == r["cle"]])
                 frappe.db.commit()
-                out["alertes_cartes"].append("Passage Zitouna annulé. Les autres remises seront revues au prochain passage.")
-                return out
+                return {"interrompue": r["cle"], "alertes_cartes": [message]}
+            out.setdefault("alertes_cartes", []).append(message)
             out["a_verifier"] += 1
         else:
             out["ecritures"].append(resultat)

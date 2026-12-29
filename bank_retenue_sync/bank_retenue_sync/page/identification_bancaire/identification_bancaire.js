@@ -1204,10 +1204,12 @@ class IdentificationBancaire {
         ${p.jours > 7 ? `<div class="small" style="color:${ROUGE}">⚠ ${__("saisi il y a {0} jours et toujours absent des relevés de la banque : à vérifier", [p.jours])}</div>` : ""}
       </div>`).join("")}</details>`;
     }).join("");
+    const alertesCollecte = (m.collecte && m.collecte.alertes_cartes) || [];
     const lu = m.collecte
-      ? `<div class="small" style="margin-bottom:8px;color:${m.collecte.erreur ? ROUGE : VERT}">${m.collecte.erreur
+      ? `<div class="small" style="margin-bottom:8px;color:${m.collecte.erreur ? ROUGE : alertesCollecte.length ? ORANGE : VERT}">${m.collecte.erreur
           ? "✖ " + __("Courriels non lus : {0}", [esc(m.collecte.erreur)])
-          : "✔ " + __("{0} courriel(s) lus, {1} remise(s) nouvelle(s)", [m.collecte.messages || 0, (m.collecte.nouvelles || []).length])}</div>`
+          : __("{0} courriel(s) lus, {1} remise(s) nouvelle(s)", [m.collecte.messages || 0, (m.collecte.nouvelles || []).length])}
+          ${alertesCollecte.map((texte) => `<div>⚠ ${esc(texte)}</div>`).join("")}</div>`
       : "";
     const propositions = m.propositions || [];
     const choisir = frappe.user.has_role("System Manager") || frappe.user.has_role("Accounts Manager");
@@ -1271,7 +1273,7 @@ class IdentificationBancaire {
       this.load();
       this._load_solde();
       this._load_solde_biat();
-      this._cartes_biat(false, cle, limite, $filtre.val());
+      return this._cartes_biat(false, cle, limite, $filtre.val());
     };
     d.$body.find("[data-ecarter-biat]").on("click", (e) => {
       const { ecarterBiat, index } = e.currentTarget.dataset;
@@ -1282,22 +1284,32 @@ class IdentificationBancaire {
       const remise = e.currentTarget.dataset.reprendreBiat;
       frappe.confirm(`Relancer le contrôle de ${esc(remise)} ? En cas de preuve complète, l’écriture Zitouna
         peut être annulée et ses paiements libérés.`, async () => {
+        let resultat;
         try {
-          await frappe.call({ method: this._m("reprendre_controle_biat"), type: "POST", freeze: true, args: { remise } });
+          const appel = await frappe.call({ method: this._m("reprendre_controle_biat"), type: "POST", freeze: true, args: { remise } });
+          resultat = appel.message;
         } catch { /* Frappe affiche le refus du serveur. */ }
-        actualiserCartes();
+        await actualiserCartes();
+        if (resultat && resultat.echec) {
+          frappe.msgprint({ title: __("Échec de la reprise BIAT"), indicator: "red",
+            message: resultat.alertes_cartes.map((texte) => esc(texte)).join("<br>") });
+        }
       });
     });
     d.$body.find("[data-defaire-tpe]").on("click", (e) => {
       const r = m.remises.find((x) => x.name === e.currentTarget.dataset.defaireTpe);
       const effet = r.statut_ecriture === 2 ? __("L’écriture est déjà annulée.")
         : r.soumise ? __("L’écriture entière sera annulée.") : __("Le brouillon sera supprimé.");
+      const ecartees = r.reclamations_ecartees || 0;
+      const avertissement = ecartees === 1 ? __("1 réclamation BIAT écartée sera de nouveau examinée.")
+        : ecartees ? __("{0} réclamations BIAT écartées seront de nouveau examinées.", [ecartees]) : "";
       frappe.confirm(`${esc(r.name)} · ${nb(r.brut)} DT · ${esc(r.ecriture)}<br>${effet}
+        ${avertissement ? `<br><b>${avertissement}</b><br>` : ""}
         Libérer les ${r.nombre} paiement(s) et reprendre cette remise manuellement ?`, async () => {
         let cle;
         try {
           const appel = await frappe.call({ method: this._m("defaire_remise_zitouna"), type: "POST", freeze: true,
-            args: { remise: r.name, ecriture: r.ecriture, statut: r.statut_ecriture } });
+            args: { remise: r.name, ecriture: r.ecriture, statut: r.statut_ecriture, ecartees } });
           cle = appel.message.cle;
         } catch { /* Frappe affiche le refus du serveur. */ }
         actualiserCartes(cle);

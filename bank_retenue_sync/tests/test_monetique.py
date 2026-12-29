@@ -534,11 +534,101 @@ class TestEcritureDeLaRemise(unittest.TestCase):
 
 
 class TestPassage(unittest.TestCase):
+    def test_relecture_apres_echec_de_la_piece_jointe_conserve_le_ticket_arbitre(self):
+        from bank_retenue_sync.bank import tpe_zitouna as Z
+
+        piece = M.lire_releve(RELEVE)
+        piece["bordereaux"] = piece["bordereaux"][:1]
+        a, b = piece["bordereaux"][0]["transactions"]
+        ligne = frappe._dict(a, name="L", paiement_retenu="P", etat=M.INTROUVABLE)
+        ligne.reclamation_ecartee = Z._identite(ligne, "P", "JE")
+        doc = frappe._dict(name="B", transactions=[ligne], flags=frappe._dict(), save=Mock())
+        doc.set = doc.__setitem__
+        doc.append = lambda champ, valeur: doc[champ].append(valeur if isinstance(valeur, frappe._dict) else frappe._dict(valeur))
+        with patch.object(M, "_fiche", return_value=(doc, False)), patch.object(M, "_joindre") as joindre:
+            piece["bordereaux"][0]["transactions"] = [b, a]
+            M._ranger_releve(piece, "releve.pdf", b"")
+            joindre.assert_called_once()
+            self.assertIs(doc.transactions[1], ligne)
+            self.assertEqual(ligne.idx, 2)
+            self.assertEqual(ligne.reclamation_ecartee, Z._identite(ligne, "P", "JE"))
+            self.assertNotIn("reclamation_ecartee", doc.transactions[0])
+            piece["bordereaux"][0]["transactions"] = [b, dict(a, montant=a["montant"] + 1)]
+            M._ranger_releve(piece, "releve.pdf", b"")
+            self.assertNotIn("reclamation_ecartee", doc.transactions[1])
+
+    def test_collecte_interrompue_ne_compte_que_les_imports_valides(self):
+        from bank_retenue_sync.mail import config
+
+        pieces = [{"attachments": [("releve.pdf", b"")]}]
+        with patch.object(frappe, "db", Mock()) as db, patch.object(frappe.utils, "nowdate", return_value="2026-12-29"), \
+                patch.object(config, "get_source", return_value={}), patch.object(config, "fetch", return_value=pieces), \
+                patch.object(M, "lire_pdf", return_value={"type": "releve"}), \
+                patch.object(M, "_ranger_releve", return_value={"nouvelles": ["B"], "completees": ["C"]}), \
+                patch.object(M, "rapprocher", return_value={"interrompu": True, "alertes_cartes": ["à réimporter"]}):
+            db.sql.return_value = []
+            db.sql_list.return_value = ["B"]
+            for planifie in (False, True):
+                bilan = M.collecter(valider_import=planifie)
+                self.assertEqual(bilan["nouvelles"], ["B"] if planifie else [])
+                self.assertEqual(bilan["completees"], ["C"] if planifie else [])
+                self.assertEqual(bilan["rapprochees"], 0)
+                self.assertIn("à réimporter", bilan["alertes_cartes"])
+                self.assertEqual(db.commit.call_count, int(planifie))
+
+    def test_ligne_libre_inchangee_sans_sauvegarde_et_echec_non_compte(self):
+        from bank_retenue_sync.bank import tpe_zitouna as Z
+
+        t = frappe._dict(date_achat=datetime.date(2026, 12, 28), autorisation="115599", montant=32)
+        t.as_dict = lambda: dict(t)
+        doc = frappe._dict(name="B", banque=M.BANQUE, transactions=[t], flags=frappe._dict(), save=Mock())
+        with patch.object(frappe, "db", Mock()) as db, patch.object(frappe, "get_doc", return_value=doc), \
+                patch.object(frappe.utils, "nowdate", return_value="2026-12-29"), patch.object(frappe, "log_error"), \
+                patch.object(M, "_paiements", return_value=[]), patch.object(M, "_pris_ailleurs", return_value=set()), \
+                patch.object(Z, "alerter"), patch.object(M, "verrouiller_paiements", return_value=[]) as lire:
+            db.sql.return_value = db.get_all.return_value = []
+            db.sql_list.return_value = ["B"]
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            doc.save.assert_called_once()
+            lire.side_effect = frappe.QueryTimeoutError(1205)
+            self.assertEqual(M.rapprocher_en_attente(), 0)
+            self.assertEqual(doc.essais_automatiques, 1)
+            lire.side_effect = None
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            self.assertEqual(doc.essais_automatiques, 0)
+            self.assertEqual(doc.save.call_count, 3)
+
+    def test_reprise_manuelle_echouee_commentee_apres_rollback_complet(self):
+        import inspect
+        from bank_retenue_sync.bank import tpe_zitouna as Z
+        from bank_retenue_sync.api import mouvements as api
+
+        avant = frappe._dict(name="B", banque=M.BANQUE, essais_automatiques=3, db_set=Mock(), add_comment=Mock())
+        apres = frappe._dict(avant, controle=M.A_SIGNALER, save=Mock(), add_comment=Mock())
+        with patch.object(api, "_guard"), patch.object(api, "_", str), patch.object(frappe, "only_for"), \
+                patch.object(frappe, "log_error"), \
+                patch.object(frappe, "db", Mock()) as db, patch.object(Z, "alerter"), \
+                patch.object(frappe, "get_doc", side_effect=[avant, apres, apres]), \
+                patch.object(M, "_rapprocher", side_effect=frappe.QueryDeadlockError(1213, "Deadlock")):
+            db.rollback.side_effect = [RuntimeError(1305), None]
+            res = inspect.unwrap(api.reprendre_controle_biat)("B")
+            self.assertTrue(res["echec"])
+            self.assertTrue(res["interrompu"])
+            self.assertIn("Reprise manuelle", res["alertes_cartes"][0])
+            avant.add_comment.assert_not_called()
+            apres.add_comment.assert_called_once()
+            trace = apres.add_comment.call_args.args[1]
+            self.assertIn("Reprise manuelle du rapprochement BIAT", trace)
+            self.assertIn("interrompu", trace)
+            self.assertNotIn("Deadlock", trace)
+
     def test_isoler_une_fiche_en_erreur_sans_bloquer_zitouna(self):
         from bank_retenue_sync.tasks import daily
 
         db = Mock()
         db.sql_list.return_value = ["A", "B", "C"]
+        db.sql.return_value = []
         db.get_all.return_value = []
         alertes = []
         with patch.object(frappe, "db", db), patch.object(frappe.utils, "nowdate", return_value="2026-12-29"), \
@@ -555,25 +645,45 @@ class TestPassage(unittest.TestCase):
             daily._passage_tpe_zitouna(bilan)
             traiter.assert_called_once()
 
-    def test_attendre_la_liberation_effective_du_paiement(self):
+    def _base_retenue(self):
         import sqlite3
 
         base = sqlite3.connect(":memory:")
         self.addCleanup(base.close)
+        base.row_factory = sqlite3.Row
         base.executescript("""
-            create table `tabBRS Remise TPE` (name, banque, controle, date_traitement, essais_automatiques);
-            create table `tabBRS Remise TPE Transaction` (parent, paiement, paiement_retenu);
+            create table `tabBRS Remise TPE` (name, banque, controle, date_traitement, essais_automatiques,
+                                              ecriture, a_signaler);
+            create table `tabBRS Remise TPE Transaction` (parent, paiement, paiement_retenu, name, idx,
+                autorisation, montant, date_achat, reclamation_ecartee);
+            create table `tabPayment Entry` (name, docstatus, reference_no, posting_date, paid_amount);
+            insert into `tabPayment Entry` values ('P',1,'123456-','2026-09-27',100);
             insert into `tabBRS Remise TPE` values
-                ('Z','Zitouna','Tout est bon','2026-09-28',0), ('B','BIAT','À signaler','2026-09-28',0);
-            insert into `tabBRS Remise TPE Transaction` values ('Z','P',null), ('B',null,'P');
+                ('Z','Zitouna','Tout est bon','2026-09-28',0,'JE',''), ('B','BIAT','À signaler','2026-09-28',0,null,'');
+            insert into `tabBRS Remise TPE Transaction` values
+                ('Z','P',null,'LZ',1,null,100,'2026-09-27',null), ('B',null,'P','LB',1,'123456',100,'2026-09-27',null);
         """)
-        with patch.object(frappe, "db", Mock()) as db, patch.object(frappe.utils, "nowdate", return_value="2026-12-29"), \
-                patch.object(M, "rapprocher", return_value={}) as controler:
-            db.get_all.return_value = []
-            db.sql_list.side_effect = lambda q, v: [r[0] for r in base.execute(q.replace("%s", "?"), v)]
+
+        def liste(q, valeurs):
+            if "not in %s" in q:
+                q = q.replace("not in %s", "not in (" + ",".join("?" * len(valeurs[-1])) + ")")
+                valeurs = valeurs[:-1] + valeurs[-1]
+            return [r[0] for r in base.execute(q.replace("%s", "?"), valeurs)]
+
+        db = self.enterContext(patch.object(frappe, "db", Mock()))
+        self.enterContext(patch.object(frappe.utils, "nowdate", return_value="2026-12-29"))
+        db.get_all.return_value = []
+        db.sql_list.side_effect = liste
+        db.sql.side_effect = lambda q, v, **kw: [frappe._dict(r) for r in base.execute(
+            q.replace("%s", "?").replace("for update", ""), v)]
+        return base
+
+    def test_attendre_la_liberation_effective_du_paiement(self):
+        base = self._base_retenue()
+        with patch.object(M, "rapprocher", return_value={}) as controler:
             self.assertEqual(M.rapprocher_en_attente(), 0)
             controler.assert_not_called()
-            base.execute("insert into `tabBRS Remise TPE Transaction` values ('B',null,null)")
+            base.execute("insert into `tabBRS Remise TPE Transaction` (parent, name) values ('B','L2')")
             self.assertEqual(M.rapprocher_en_attente(), 1)
             base.execute("update `tabBRS Remise TPE Transaction` set paiement='P2' where paiement_retenu is null and parent='B'")
             self.assertEqual(M.rapprocher_en_attente(), 0)
@@ -587,6 +697,70 @@ class TestPassage(unittest.TestCase):
             base.execute("delete from `tabBRS Remise TPE Transaction` where parent='Z'")
             self.assertEqual(M.rapprocher_en_attente(), 1)
             controler.assert_called_once_with("B", tentees=set())
+
+    def test_decision_ecartee_preservee_jusqua_la_liberation_de_la_remise(self):
+        from bank_retenue_sync.bank import tpe_zitouna as Z
+
+        base = self._base_retenue()
+        demande, = Z.reclamations("Z")
+        base.execute("update `tabBRS Remise TPE Transaction` set reclamation_ecartee=? where name='LB'",
+                     (demande["identite"],))
+        base.execute("update `tabPayment Entry` set reference_no='999999-'")
+        with patch.object(M, "rapprocher", return_value={}) as controler:
+            self.assertEqual(M.rapprocher_en_attente(), 0)
+            self.assertEqual(Z.decisions_ecartees()["Z"], 1)
+            controler.assert_not_called()
+            base.execute("delete from `tabBRS Remise TPE Transaction` where parent='Z'")
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            self.assertFalse(Z.decisions_ecartees())
+
+    def test_refus_durable_puis_reference_corrigee_et_vrai_paiement_biat(self):
+        from bank_retenue_sync.bank import tpe_zitouna as Z
+
+        base = self._base_retenue()
+        base.execute("update `tabBRS Remise TPE Transaction` set paiement_retenu=null")
+        base.execute("update `tabBRS Remise TPE` set date_traitement='2026-12-29' where name='B'")
+        jour = datetime.date(2026, 9, 27)
+        t = frappe._dict(name="LB", date_achat=jour, montant=100, autorisation="123456")
+        t.as_dict = lambda: dict(t)
+        b = frappe._dict(name="B", banque=M.BANQUE, transactions=[t], flags=frappe._dict(), save=Mock())
+        z = frappe._dict(name="Z", banque=Z.BANQUE, transactions=[], controle=M.BON, ecriture="JE",
+                         mouvement="C", save=Mock(), add_comment=Mock())
+        b.save.side_effect = lambda: base.execute(
+            "update `tabBRS Remise TPE Transaction` set paiement=?, paiement_retenu=? where parent='B'",
+            (t.paiement, t.paiement_retenu))
+        z.save.side_effect = lambda **kw: base.execute(
+            "update `tabBRS Remise TPE` set a_signaler=? where name='Z'", (z.a_signaler,))
+        frappe.db.get_all.side_effect = lambda *a, **kw: ["Z"] if z.a_signaler else []
+        frappe.db.exists.return_value = True
+        caisse = [frappe._dict(name="P", date=jour, montant=100, carte=True, reference="123456-", docstatus=1)]
+
+        def verrouiller(paiements):
+            return [frappe._dict(name=p.name, posting_date=jour, paid_amount=100, payment_type="Receive",
+                                 reference_no=p.reference, docstatus=1) for p in paiements.values()]
+
+        with patch.object(frappe, "get_doc", side_effect=lambda dt, nom, **kw: b if nom == "B" else z), \
+                patch.object(frappe, "log_error"), patch.object(Z, "alerter") as avis, \
+                patch.object(Z, "_mouvements", return_value=[]), patch.object(Z, "_reclasser"), \
+                patch.object(M, "_paiements", return_value=caisse), patch.object(M, "_pris_ailleurs", return_value={"P"}), \
+                patch.object(M, "verrouiller_paiements", side_effect=verrouiller), \
+                patch.object(Z, "defaire", side_effect=ValueError("Période gelée")) as annuler:
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            self.assertEqual((t.paiement_retenu, t.paiement, z.essais_automatiques), ("P", None, 0))
+            self.assertIn("retenu par la remise Zitouna", b.a_signaler)
+            self.assertIn("gelée", z.a_signaler)
+            avis.assert_called_once_with(z)
+            base.execute("update `tabBRS Remise TPE` set date_traitement='2026-09-28' where name='B'")
+            self.assertEqual(M.rapprocher_en_attente(), 0)
+            base.execute("update `tabPayment Entry` set reference_no='999999-'")
+            caisse.append(frappe._dict(caisse[0], name="VRAI"))
+            caisse[0].reference = "999999-"
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            self.assertEqual((t.paiement_retenu, t.paiement, b.controle, b.a_signaler), (None, "VRAI", M.BON, ""))
+            self.assertEqual((z.ecriture, z.a_signaler), ("JE", ""))
+            self.assertEqual(M.rapprocher_en_attente(), 0)
+            annuler.assert_called_once()
+            self.assertEqual(b.save.call_count, 2)
 
     def test_avant_synchronisation_des_colonnes(self):
         with patch.object(frappe, "db", Mock()) as db, patch.object(frappe.utils, "nowdate", return_value="2026-12-29"):
@@ -623,7 +797,7 @@ class TestPassage(unittest.TestCase):
             self.assertIn("manuelle", doc.a_signaler)
             lire.side_effect = None
             lire.return_value = []
-            with patch.object(api, "_guard") as garde, patch.object(frappe, "only_for") as roles:
+            with patch.object(api, "_guard") as garde, patch.object(frappe, "only_for") as roles, patch.object(api, "_", str):
                 inspect.unwrap(api.reprendre_controle_biat)("B")
             garde.assert_called_once_with(write=True)
             roles.assert_called_once_with(("System Manager", "Accounts Manager"))
@@ -640,6 +814,7 @@ class TestPassage(unittest.TestCase):
                 patch.object(M, "_rapprocher", side_effect=[{"alertes_cartes": ["annulée"]},
                              frappe.QueryDeadlockError(1213, "Deadlock")]) as controler:
             db.rollback.side_effect = [RuntimeError(1305, "SAVEPOINT"), None]
+            db.sql.return_value = []
             db.sql_list.return_value = ["A", "B", "C"]
             alertes = []
             self.assertEqual(M.rapprocher_en_attente(alertes=alertes), 0)

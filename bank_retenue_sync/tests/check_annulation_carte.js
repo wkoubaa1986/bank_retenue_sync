@@ -33,7 +33,7 @@ const frappe = {
   },
 };
 const Page = vm.runInNewContext(source + "\nIdentificationBancaire", {
-  frappe, __: (t) => t, flt: Number, format_number: String,
+  frappe, __: (t, args = []) => t.replace(/\{(\d+)\}/g, (_, i) => args[i]), flt: Number, format_number: String,
 });
 const page = Object.create(Page.prototype);
 page.load = () => { recharge++; };
@@ -113,6 +113,55 @@ async function verifier(banque) {
   responsable = false;
 }
 
+async function verifierRemises() {
+  const clic = {};
+  let html, confirmation, confirmer, message, envoi;
+  const z = { banque: "Zitouna", name: "Z", ecriture: "<JE>", statut_ecriture: 1, soumise: true, nombre: 2 };
+  const modele = { remises: [z, { banque: "BIAT", name: "B", reprise_biat: true }],
+    collecte: { messages: 2, nouvelles: [], alertes_cartes: ["Fiche <B> à réimporter"] } };
+  responsable = true;
+  frappe.ui.Dialog = class {
+    constructor() {
+      this.$body = {
+        html: (s) => { html = s; },
+        find: (selecteur) => ({
+          val(v) { return v === undefined ? "" : this; }, trigger() {}, each() {},
+          on(event, fn) { clic[selecteur] = fn; return this; },
+        }),
+      };
+    }
+    set_primary_action() {}
+    show() {}
+    hide() {}
+  };
+  frappe.confirm = (s, fn) => { confirmation = s; confirmer = fn; };
+  frappe.msgprint = (m) => { message = m; };
+  frappe.call = async (appel) => {
+    if (appel.type !== "POST") return { message: modele };
+    envoi = appel;
+    return { message: { echec: true, alertes_cartes: ["Contrôle de <B> interrompu."] } };
+  };
+  for (const n of [0, 1, 2]) {
+    z.reclamations_ecartees = n;
+    await page._cartes_biat();
+    assert.match(html, /0 remise\(s\) nouvelle\(s\)/);
+    assert.match(html, /Fiche &lt;B&gt; à réimporter/);
+    clic["[data-defaire-tpe]"]({ currentTarget: { dataset: { defaireTpe: "Z" } } });
+    assert.match(confirmation, /&lt;JE&gt;/);
+    if (!n) assert.doesNotMatch(confirmation, /écartée/);
+    if (n === 1) assert.match(confirmation, /1 réclamation BIAT écartée sera de nouveau examinée/);
+    if (n === 2) assert.match(confirmation, /2 réclamations BIAT écartées seront de nouveau examinées/);
+    await confirmer();
+    assert.match(envoi.method, /\.defaire_remise_zitouna$/);
+    assert.equal(envoi.args.ecartees, n);
+  }
+  clic["[data-reprendre-biat]"]({ currentTarget: { dataset: { reprendreBiat: "B" } } });
+  await confirmer();
+  assert.match(envoi.method, /\.reprendre_controle_biat$/);
+  assert.equal(message.indicator, "red");
+  assert.match(message.message, /Contrôle de &lt;B&gt; interrompu/);
+}
+
 (async () => {
   for (const banque of ["BIAT", "Zitouna"]) await verifier(banque);
   let cible;
@@ -152,5 +201,6 @@ async function verifier(banque) {
   await page._decomposer_ecart();
   assert.match(dialogue.fields[0].options, /Dernière capture du jour/);
   assert.match(dialogue.fields[0].options, /du jour importé/);
-  console.log("Annulation, séparation et motif de l’écart à la date d’arrêté OK");
+  await verifierRemises();
+  console.log("Annulation, séparation, écart à la date d’arrêté et reprise des remises OK");
 })();

@@ -460,7 +460,7 @@ def choisir_remise_zitouna(cle, paiements) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-def defaire_remise_zitouna(remise: str, ecriture: str, statut: int) -> dict:
+def defaire_remise_zitouna(remise: str, ecriture: str, statut: int, ecartees: int = 0) -> dict:
     """Rendre tous les paiements disponibles. Aucune reprise automatique de cette remise."""
     _guard(write=True)
     frappe.only_for(("System Manager", "Accounts Manager"))
@@ -468,7 +468,7 @@ def defaire_remise_zitouna(remise: str, ecriture: str, statut: int) -> dict:
 
     if not remise or not ecriture or str(statut) not in ("0", "1", "2"):
         frappe.throw(_("Désignez la remise et son écriture."))
-    doc = tpe_zitouna.defaire(remise, ecriture, statut_attendu=int(statut))
+    doc = tpe_zitouna.defaire(remise, ecriture, statut_attendu=int(statut), ecartees_attendues=int(ecartees))
     return {"cle": doc.mouvement}
 
 
@@ -493,8 +493,17 @@ def reprendre_controle_biat(remise: str) -> dict:
     if doc.banque != M.BANQUE or (doc.get("essais_automatiques") or 0) < tpe_zitouna.MAX_ESSAIS:
         frappe.throw(_("Le contrôle de cette remise n’est plus suspendu. Actualisez les cartes."))
     doc.db_set("essais_automatiques", 0)
-    doc.add_comment("Info", _("Reprise manuelle du rapprochement BIAT après trois échecs."))
-    return M.rapprocher(remise)
+    resultat = M.rapprocher(remise)
+    # Un interblocage a pu annuler toute la transaction, y compris la remise à zéro.
+    if resultat.get("interrompu"):
+        if not frappe.db.exists(M.DOCTYPE, remise):
+            return resultat
+        doc = frappe.get_doc(M.DOCTYPE, remise, for_update=True)
+    trace = _("Reprise manuelle du rapprochement BIAT après trois échecs.")
+    if resultat.get("echec"):
+        trace += " " + " ".join(resultat["alertes_cartes"])
+    doc.add_comment("Info", frappe.utils.escape_html(trace))
+    return resultat
 
 
 @frappe.whitelist()

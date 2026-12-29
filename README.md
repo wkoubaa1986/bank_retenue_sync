@@ -87,14 +87,20 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   L’écriture annulée et la fiche portent un commentaire daté et signé. La remise reste à reprendre.
   Si la pièce est déjà pointée ou si l’annulation est refusée, le rapprochement et son écriture restent
   en place. La transaction BIAT attend la libération du paiement. Le contrôle continue pour les
-  autres transactions de la fiche. Si la demande disparaît ou trouve un autre paiement, le passage
-  ferme l’alerte Zitouna avec un commentaire et remet le compteur à zéro.
+  autres transactions de la fiche, sans réenregistrer une fiche inchangée. Si la caisse corrige la
+  référence, la date ou le montant du paiement retenu et que la preuve ne correspond plus, le robot
+  recherche à nouveau le paiement BIAT dès ce passage, même après 45 jours. La dernière demande
+  disparue ferme l’alerte Zitouna avec un commentaire et remet le compteur à zéro. En cas de refus
+  d’annulation, la notification regroupe les paiements réclamés dans le passage et précise la cause.
   Dans **Cartes (TPE)**, les responsables peuvent **Écarter la réclamation** en indiquant un motif.
   Ce choix maintient l’écriture Zitouna. Il ne vaut que pour la ligne BIAT affichée, son autorisation,
   sa date, son montant, le paiement et l’écriture désignés. Les deux fiches gardent la trace de la décision.
   Le ticket BIAT reste à vérifier tant qu’il manque un paiement. **Défaire le rapprochement** permet de
   libérer la remise à la main. Après annulation dans le journal, utiliser **Rechoisir les paiements**.
-  Dans les deux cas, reconstituer le total exact et valider sur la fiche existante.
+  Dans les deux cas, le dialogue annonce combien de réclamations écartées seront réexaminées
+  à la libération des paiements. La remise en garde un commentaire. Si le nombre a changé, actualiser
+  les cartes avant de confirmer. Reconstituer le total exact et valider sur la fiche existante.
+  Si la pièce jointe a échoué, relire le même ticket BIAT conserve sa ligne et sa décision.
 
   Un refus d’écriture automatique laisse passer les autres remises. Un gel ou un refus de validation
   exige une reprise manuelle. Pour un verrou ou une coupure, le robot fait au maximum trois tentatives
@@ -105,12 +111,16 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   sur une fiche BIAT laisse les autres fiches se poursuivre si le retour au point de sauvegarde
   réussit. Après trois échecs de lecture verrouillante, **Reprendre le contrôle BIAT** relance
   le rapprochement de cette fiche. Une preuve complète peut alors entraîner une annulation.
+  Si la panne persiste, l’écran et le commentaire de reprise indiquent le nouvel échec.
 
   Le passage planifié valide les nouvelles fiches importées avant de chercher les paiements.
-  Si la transaction entière disparaît, le traitement abandonne les résultats annulés et reporte
-  les autres contrôles. Après un rollback complet ou une reconnexion, il consigne l’échec dans
-  **Error Log** et valide l’incident dans une transaction séparée. Le compteur appartient à la remise
-  Zitouna pour une création d’écriture ou un refus d’annulation isolé. Il appartient à la fiche BIAT
+  Si la transaction entière disparaît, le traitement abandonne les résultats annulés. Les contrôles
+  BIAT restants sont reportés. Une relecture manuelle ne compte plus les imports annulés. Après un
+  rollback complet ou une reconnexion, le robot consigne l’échec dans **Error Log** et valide
+  l’incident dans une transaction séparée. Pour la création d’écritures Zitouna, il isole chaque
+  remise en cause et recalcule les possibilités des autres remises du lot dès le même passage.
+  Le compteur appartient à la remise Zitouna pour une création d’écriture ou un refus
+  d’annulation isolé. Il appartient à la fiche BIAT
   pour un verrou à la lecture ou la perte de toute la transaction de rapprochement. Si la base reste
   inaccessible, seul le journal local peut recevoir la trace. Ni le compteur ni les avis en base
   ne peuvent alors être enregistrés.
