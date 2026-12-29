@@ -122,6 +122,21 @@ class TestContexteEtCorps(unittest.TestCase):
                                                 "convention": False, "montant_ht": 1491.5, "taux_tva": 19}])
 
 
+class TestNumeroDeNote(unittest.TestCase):
+    def test_les_deux_formats(self):
+        base = "Note d'honoraire comptable 2026-11 | Facture n° %s"
+        for numero in ("54/26", "NIBEFE-I13-2026-000066", "AB 012/26"):
+            self.assertEqual(J.numero_de_note(base % numero), numero)
+            self.assertEqual(J.numero_de_note(base % numero + " | Réf de paiement : FT26363TTMRZ"), numero)
+
+    def test_sans_numero(self):
+        self.assertEqual(J.numero_de_note("Note d'honoraire comptable 2026-11 | Réf de paiement : FT1"), "")
+        self.assertEqual(J.numero_de_note(None), "")
+
+    def test_une_depense_de_caisse_se_lit_comme_avant(self):
+        self.assertEqual(J.lire_piece("Fournisseur : X\nFacture n° 123 du 12/12")["numero_facture"], "123")
+
+
 class TestIdentifiant(unittest.TestCase):
     def test_un_matricule_reste_un_matricule(self):
         self.assertEqual(emis.identifiant_tej("1144181A"), "1144181A")

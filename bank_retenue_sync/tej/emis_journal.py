@@ -74,6 +74,21 @@ def lire_piece(remarque) -> dict:
     }
 
 
+_NUMERO_NOTE = re.compile(r"Facture n°\s*([^|\n]+)")
+
+
+def numero_de_note(remarque) -> str:
+    """Le numéro d'une note d'honoraires, tel que la comptabilité l'écrit dans la remarque :
+    « … | Facture n° NIBEFE-I13-2026-000066 | Réf de paiement : FT… ». Fonction pure.
+
+    Lu jusqu'au séparateur « | » ou la fin de la ligne, espaces internes compris (« AB 012/26 ») —
+    `lire_piece` s'arrête au premier espace, ce qui convient aux dépenses de caisse (« Facture n°
+    123 du … ») mais coupait un numéro de note en deux.
+    """
+    m = _NUMERO_NOTE.search(remarque or "")
+    return " ".join(m.group(1).split()) if m else ""
+
+
 def exclue(cheque_no) -> bool:
     """Une écriture des flux automatiques n'a rien à déclarer."""
     libelle = cheque_no or ""
@@ -347,7 +362,7 @@ def _remplir_recurrente(c) -> str | None:
     doc.fournisseur_lu = regle.get("beneficiaire_nom") or ""
     doc.supplier = None
     doc.matricule = REC.identifiant_compact(regle.get("identifiant"))
-    doc.numero_facture = doc.numero_facture or lire_piece(c.get("user_remark"))["numero_facture"]
+    doc.numero_facture = doc.numero_facture or numero_de_note(c.get("user_remark"))
     manques = _manques(doc)
     doc.note = " · ".join(manques)
     if doc.statut != "Ignoré":
