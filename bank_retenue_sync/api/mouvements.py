@@ -240,12 +240,25 @@ def reactiver(cles) -> dict:
 
 
 @frappe.whitelist()
-def biat_cartes() -> dict:
-    """Cartes (terminal de paiement BIAT) : les remises annoncees par la banque, leurs transactions et le
-    paiement d'ERPNext de chacune, les paiements par carte pas encore au releve. Lecture seule."""
+def biat_cartes(limite=40) -> dict:
+    """Tableau commun des cartes BIAT et Zitouna. Lecture seule."""
     _guard()
     from bank_retenue_sync.bank import monetique
-    return monetique.tableau()
+    return monetique.tableau(max(40, frappe.utils.cint(limite)))
+
+
+@frappe.whitelist(methods=["POST"])
+def choisir_remise_zitouna(cle, paiements) -> dict:
+    """Une remise expressément désignée. Le serveur recalcule ses candidats et son total."""
+    _guard(write=True)
+    frappe.only_for(("System Manager", "Accounts Manager"))
+    from bank_retenue_sync.bank import tpe_zitouna
+
+    if isinstance(paiements, str):
+        paiements = frappe.parse_json(paiements)
+    if not isinstance(cle, str) or not cle or not isinstance(paiements, list) or not paiements:
+        frappe.throw(_("Sélectionnez une remise et ses paiements."))
+    return tpe_zitouna.traiter(cle, paiements)["ecritures"][0]
 
 
 @frappe.whitelist()

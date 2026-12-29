@@ -62,10 +62,26 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   (ou celui de la journée, ou le brut), dans une fenêtre de jours autour de la date de traitement —
   jamais par l'égalité des dates : la date de traitement n'est pas la date de valeur. La ligne passe
   « Identifié non comptabilisé » et désigne la fiche. Lu à chaque vérification planifiée ; bouton
-  « Cartes (TPE) » du bandeau BIAT pour le détail et « Relire les courriels de la banque ».
+  « Cartes (TPE) » sur les deux bandeaux et « Relire les courriels BIAT » pour les PDF.
   Libellés réels (17/11/2026) : « Reglement Affilie BIAT TPE : … Remise : <date>-<affiliation>-<bordereau> »
   crédite le BRUT (le bordereau du libellé désigne la remise), « COM TVA REF REMISE AFF … » prélève la
   commission à part ;
+- **Terminal Zitouna** — `bank/tpe_zitouna.py` traite les crédits nationaux « REM COMMERCANT NAT ».
+  Une commission « COMMISSION SUR REMISE AC-… » de même référence rejoint les frais mensuels.
+  Le taux affiché est le montant prélevé divisé par le brut. « COMM TRANSACTION TPE » reste un frais distinct.
+  La vérification planifiée traite les cartes Zitouna après les autorisations BIAT. Elle diffère le rapprochement
+  si les courriels BIAT sont illisibles. Le reclassement seul de Zitouna ne crée aucune pièce.
+  Une seule somme exacte au millime des paiements validés sur le compte d’attente, strictement antérieurs
+  au crédit et libres dans les deux banques, permet de créer la fiche et son écriture. La référence du crédit
+  tient lieu de numéro de remise. Le débit de Zitouna égale le brut, avec un crédit du compte d’attente par
+  paiement. La soumission suit le réglage habituel. Le retour des commissions ne recrée aucune écriture.
+  Une somme concurrente, un doute avec une transaction BIAT, une recherche trop coûteuse ou l’absence de
+  solution laissent la remise à vérifier. Dans **Cartes (TPE)**, les responsables peuvent désigner les paiements.
+  Le serveur vérifie de nouveau le total et la disponibilité avant de créer l’écriture. Une fois les deux
+  terminaux en service, le seul montant ne suffit plus à attribuer un paiement à la BIAT.
+  Sans relevé détaillé, le rapprochement Zitouna reste une déduction. L’écran présente la commission pour
+  la remise entière et conserve « Banque inconnue » pour les paiements encore sans remise. Il compare le
+  total non crédité au solde du grand livre et signale les différences, notamment les brouillons.
 - **Cartes : comptabilité (« option A », 17/11/2026)** — un paiement REÇU par carte va au compte d'attente
   « Cartes à encaisser - A&S » (réglage « Compte d'attente des cartes », créé par le patch
   `cartes_compte_attente`) : `monetique.diriger_paiement_carte`, branché sur `Payment Entry.before_validate`,
@@ -144,10 +160,9 @@ bench --site <site> execute bank_retenue_sync.patches.politique_achat_local.exec
 
 ```bash
 # Fonctions pures, sans site :
-python -m unittest bank_retenue_sync.tests.test_achat bank_retenue_sync.tests.test_emis \
-  bank_retenue_sync.tests.test_facturation bank_retenue_sync.tests.test_especes \
-  bank_retenue_sync.tests.test_biat bank_retenue_sync.tests.test_monetique \
-  bank_retenue_sync.tests.test_rapport
+for module in achat emis facturation especes biat monetique tpe_zitouna rapport; do
+  python -m unittest "bank_retenue_sync.tests.test_${module}" || exit 1
+done
 ```
 
 ⚠️ Dette connue : 11 des 16 modules historiques (`test_cartes`, `test_ecarts`, `test_virements`…)

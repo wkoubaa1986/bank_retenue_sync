@@ -776,7 +776,8 @@ def resume_remises(remises: list, sans_releve: list = (), aujourd_hui=None) -> d
                         else "toutes les remises reçues sont créditées")
         if signaler:
             morceaux.append(f"⚠ {len(signaler)} à signaler")
-    bloquees = [r for r in remises if r.get("etat") == ETAT_CREDITEE and not r.get("ecriture") and r.get("comptabilisation")]
+    bloquees = [r for r in remises if r.get("etat") == ETAT_CREDITEE and
+                (r.get("soumise") is False or (not r.get("ecriture") and r.get("comptabilisation")))]
     if bloquees:
         morceaux.append(f"⚠ {len(bloquees)} créditée(s) pas comptabilisée(s)")
     if sans_releve:
@@ -1409,17 +1410,21 @@ def annuler_ecart(remise: str, ligne: str) -> dict:
     return {"remise": remise, "controle": doc.controle}
 
 
-def paiements_sans_releve() -> list:
-    """Les paiements saisis « par carte » que la banque n'a (pas encore) releves. Le releve arrive quelques
-    jours apres l'achat : jeune, un tel paiement attend ; vieux, il est a signaler (saisi en carte, jamais
-    passe au terminal ?). On ne remonte pas avant la premiere transaction connue du terminal."""
+def paiements_sans_releve(attente=None) -> list:
+    """Cartes libres dans les deux banques. Sans compte configuré, garder le suivi historique BIAT."""
     import frappe
 
+    attente = attente or compte_attente()
+    aujourd_hui = frappe.utils.getdate()
+    if attente:
+        from bank_retenue_sync.bank import tpe_zitouna
+
+        return [dict(p, compte=attente, date=str(p.date), jours=(aujourd_hui - _en_date(p.date)).days)
+                for p in tpe_zitouna.paiements_libres(attente)]
     debut = frappe.db.sql(f"select min(date_achat) from `tab{DOCTYPE_TRANSACTION}`")[0][0]
     if not debut:
         return []
     debut = max(debut, frappe.utils.getdate(_debut_suivi()))
-    aujourd_hui = frappe.utils.getdate()
     lignes = frappe.db.sql(
         f"""select p.name, p.reference_no as reference, p.paid_amount as montant, p.posting_date as date,
                    ifnull(p.party_name, p.party) as client, p.mode_of_payment as mode, p.paid_to as compte
@@ -1432,19 +1437,44 @@ def paiements_sans_releve() -> list:
              "compte": p.compte, "jours": (aujourd_hui - p.date).days} for p in lignes if _est_carte(p.mode)]
 
 
+def ventiler_attente(libres, affectes, solde):
+    """Un paiement déjà associé à une remise attend encore son crédit. Séparer le réel du grand livre."""
+    montants = {"BIAT": 0.0, "Zitouna": 0.0, "inconnue": 0.0}
+    for p in libres:
+        montants["inconnue"] += _m(p["montant"])
+    for p in affectes:
+        montants[p["banque"]] += _m(p["montant"])
+    total = _m(sum(montants.values()))
+    return {"par_banque": {k: _m(v) for k, v in montants.items()}, "total": total,
+            "ecart": _m(solde - total) if solde is not None else None}
+
+
 def tableau(limite: int = 40) -> dict:
     """Ce que la page d'identification montre des cartes : les remises (les plus recentes d'abord) avec leurs
     transactions, les paiements pas encore au releve, et le resume. Lecture seule."""
     import frappe
 
+    from bank_retenue_sync.bank import tpe_zitouna
+
     if not pret():
         return {"pret": False, "remises": [], "sans_releve": [], "resume": resume_remises([])}
-    remises = frappe.db.get_all(
-        DOCTYPE, filters={"banque": BANQUE}, order_by="date_traitement desc, remise desc", limit_page_length=limite,
-        fields=["name", "remise", "terminal", "bordereau", "date_traitement", "date_telecollecte", "brut", "commission",
-                "tva", "net", "nombre", "etat", "date_credit", "montant_credite", "mouvement", "controle", "a_signaler",
-                "releve", "avis"] + (["ecriture", "comptabilisation", "frais_preleves", "taux_frais"]
-                                     if frappe.db.has_column(DOCTYPE, "ecriture") else []))
+    champs = ["name", "banque", "remise", "terminal", "bordereau", "date_traitement", "date_telecollecte",
+              "brut", "commission", "tva", "net", "nombre", "etat", "date_credit", "montant_credite",
+              "mouvement", "controle", "a_signaler", "releve", "avis"]
+    if frappe.db.has_column(DOCTYPE, "ecriture"):
+        champs += ["ecriture", "comptabilisation", "frais_preleves", "taux_frais"]
+    # Garder toutes les remises ouvertes, même au-delà de la page d'historique.
+    toutes = frappe.db.get_all(DOCTYPE, fields=champs, order_by="date_traitement desc, remise desc", limit_page_length=0)
+    ecritures = [r.ecriture for r in toutes if r.get("ecriture")]
+    etats = {j.name: j.docstatus for j in frappe.db.get_all(
+        "Journal Entry", filters={"name": ["in", ecritures]}, fields=["name", "docstatus"])} if ecritures else {}
+    for r in toutes:
+        r["soumise"] = etats.get(r.get("ecriture")) == 1
+        if r.etat == ETAT_CREDITEE and r.get("ecriture") and not r.soumise:
+            r.comptabilisation = ("Écriture en brouillon" if etats.get(r.ecriture) == 0
+                                  else "Écriture annulée ou absente")
+    remises = [r for i, r in enumerate(toutes) if i < limite or r.etat != ETAT_CREDITEE
+               or r.controle != BON or not r.soumise]
     lignes = frappe.db.get_all(
         DOCTYPE_TRANSACTION, filters={"parent": ["in", [r.name for r in remises] or [""]]}, order_by="parent, idx",
         fields=["name", "parent", "date_achat", "montant", "commission", "carte", "autorisation", "etat", "paiement", "client",
@@ -1452,7 +1482,14 @@ def tableau(limite: int = 40) -> dict:
         + (["ecart_accepte", "ecart_montant", "ecart_motif", "ecart_par", "ecart_le"]
            if frappe.db.has_column(DOCTYPE_TRANSACTION, "ecart_accepte") else []), limit_page_length=0)
     par_remise = {}
+    noms = [l.paiement for l in lignes if l.paiement]
+    caisse = {p.name: p for p in frappe.db.get_all(
+        "Payment Entry", filters={"name": ["in", noms]},
+        fields=["name", "posting_date", "docstatus", "reference_no"])} if noms else {}
     for l in lignes:
+        p = caisse.get(l.paiement)
+        if p:
+            l.update(date_caisse=p.posting_date, statut_caisse=p.docstatus, reference_caisse=p.reference_no)
         par_remise.setdefault(l.parent, []).append(l)
     for r in remises:
         r["transactions"] = par_remise.get(r.name, [])
@@ -1463,11 +1500,25 @@ def tableau(limite: int = 40) -> dict:
         r["taux_annonce"] = taux(_m(r.commission) + _m(r.tva), r.brut)
         r["taux_commission"] = taux(r.commission, r.brut)
     attente = compte_attente()
+    libres = paiements_sans_releve(attente)
+    propositions = []
+    affectes = []
     solde = None
     if attente:
+        connues = {r.mouvement for r in toutes if r.banque == tpe_zitouna.BANQUE}
+        propositions = tpe_zitouna.a_rapprocher(tpe_zitouna._mouvements(), connues, libres)
+        affectes = frappe.db.sql(
+            """select distinct p.name, p.received_amount as montant, r.banque
+               from `tabPayment Entry` p join `tabBRS Remise TPE Transaction` t on t.paiement = p.name
+               join `tabBRS Remise TPE` r on r.name = t.parent
+               where p.docstatus = 1 and p.paid_to = %s and r.etat != %s""",
+            (attente, ETAT_CREDITEE), as_dict=True)
         solde = _m(frappe.db.sql("select ifnull(sum(debit - credit), 0) from `tabGL Entry` where account = %s and is_cancelled = 0",
                                  (attente,))[0][0])
-    return {"pret": True, "remises": remises, "sans_releve": paiements_sans_releve(), "resume": resume(),
+    return {"pret": True, "remises": remises, "sans_releve": libres,
+            "suite": limite + 40 if len(remises) < len(toutes) else None,
+            "resume": resume_remises(toutes, libres, frappe.utils.getdate()), "propositions": propositions,
+            "attente": ventiler_attente(libres, affectes, solde),
             "compte_attente": attente, "solde_attente": solde,
             "comptes_ecart": comptes_ecart() if frappe.db.has_column(DOCTYPE_TRANSACTION, "ecart_accepte") else None}
 
@@ -1482,4 +1533,5 @@ def resume() -> dict:
                                 fields=["name", "etat", "controle", "net", "brut"]
                                 + (["ecriture", "comptabilisation"] if frappe.db.has_column(DOCTYPE, "ecriture") else []),
                                 limit_page_length=0)
-    return resume_remises(remises, paiements_sans_releve(), frappe.utils.getdate())
+    # Un paiement sans remise n'a pas encore de banque connue. Il figure au tableau commun.
+    return resume_remises(remises)

@@ -230,3 +230,58 @@ class DeuxTerminaux(TestCase):
         self.assertEqual(je.cheque_no, fiche.name)
         self.assertEqual([(a["account"], a["debit_in_account_currency"], a["credit_in_account_currency"])
                           for a in je.accounts], [(Z.BANK_ACCOUNT, 310, 0), ("Attente", 0, 169), ("Attente", 0, 141)])
+
+
+class Suivi(TestCase):
+    def test_solde_des_deux_banques_et_banque_inconnue(self):
+        affectes = [{"banque": "BIAT", "montant": 32.99}, {"banque": "Zitouna", "montant": 1.01}]
+        v = M.ventiler_attente(LIBRES, affectes, 578)
+        self.assertEqual(v["par_banque"], {"BIAT": 32.99, "Zitouna": 1.01, "inconnue": 544})
+        self.assertEqual((v["total"], v["ecart"]), (578, 0))
+
+    def test_credit_en_brouillon_ne_masque_pas_le_solde_comptable(self):
+        self.assertEqual(M.ventiler_attente([], [], 310)["ecart"], 310)
+        r = {"etat": M.ETAT_CREDITEE, "ecriture": "JE", "soumise": False}
+        self.assertEqual(M.resume_remises([r])["non_comptabilisees"], 1)
+
+    def test_bandeau_biat_sans_attribution_des_cartes_non_rapprochees(self):
+        db = Mock()
+        db.get_all.return_value = []
+        with patch.object(frappe, "db", db), patch.object(M, "_debut_suivi", return_value="2026-10-01"), \
+                patch.object(M, "paiements_sans_releve", return_value=LIBRES) as libres:
+            self.assertEqual(M.resume()["sans_releve"]["nb"], 0)
+            libres.assert_not_called()
+            self.assertEqual(db.get_all.call_args.kwargs["filters"]["banque"], "BIAT")
+
+    def test_choix_explicite_autorise_seulement(self):
+        import inspect
+        from bank_retenue_sync.api import mouvements as api
+
+        choisir = inspect.unwrap(api.choisir_remise_zitouna)
+        with patch.object(api, "_guard") as garde, patch.object(frappe, "only_for") as roles, \
+                patch.object(frappe, "throw", side_effect=ValueError), patch.object(Z, "traiter") as traiter:
+            for cle, paiements in ((None, ["A"]), ("", ["A"]), ("C", []), ("C", '{}')):
+                with self.assertRaises(ValueError):
+                    choisir(cle, paiements)
+            traiter.assert_not_called()
+            traiter.return_value = {"ecritures": [{"remise": "F"}]}
+            self.assertEqual(choisir("C", '["A","B"]'), {"remise": "F"})
+            garde.assert_called_with(write=True)
+            roles.assert_called_with(("System Manager", "Accounts Manager"))
+            traiter.assert_called_once_with("C", ["A", "B"])
+            roles.side_effect = frappe.PermissionError
+            with self.assertRaises(frappe.PermissionError):
+                choisir("C", ["A", "B"])
+            traiter.assert_called_once()
+
+    def test_rejeu_et_commission_tardive_sans_nouvelle_ecriture(self):
+        db = Mock()
+        fiche = frappe._dict(name="F", brut=310, frais_preleves=0)
+        with patch.object(frappe, "db", db), patch.object(M, "compte_attente", return_value="Attente"), \
+                patch.object(Z, "_mouvements", return_value=[credit(), frais()]), \
+                patch.object(Z, "fiches", return_value={"C": fiche}), \
+                patch.object(Z, "paiements_libres", return_value=[]), patch.object(Z, "_enregistrer") as creer:
+            self.assertEqual(Z.traiter()["ecritures"], [])
+            creer.assert_not_called()
+            db.set_value.assert_called_once_with(M.DOCTYPE, "F", {"commission": 4.651, "frais_preleves": 4.651,
+                                                                  "net": 305.349, "taux_frais": 1.5})

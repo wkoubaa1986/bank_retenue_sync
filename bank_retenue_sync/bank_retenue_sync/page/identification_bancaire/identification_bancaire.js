@@ -1059,11 +1059,8 @@ class IdentificationBancaire {
     d.show();
   }
 
-  /* Cartes (terminal de paiement BIAT). La banque envoie deux courriels par journée traitée : le relevé (chaque
-     transaction, avec son n° d'autorisation) et l'avis de crédit (brut − commission − TVA = net versé). Une
-     carte par remise, pensée pour la largeur d'un téléphone : ce que la banque verse, si c'est crédité, et pour
-     chaque transaction le paiement saisi à la caisse. Rien ne se saisit ici, et rien n'est comptabilisé. */
-  async _cartes_biat(relire = false, cibler = null) {
+  /* BIAT par relevé, Zitouna par somme, paiements non attribués en commun. */
+  async _cartes_biat(relire = false, cibler = null, limite = 40, filtre = "") {
     const esc = frappe.utils.escape_html;
     const nb = (v) => format_number(v || 0, null, 3);
     const jour = (d) => (d ? frappe.datetime.str_to_user(String(d).substring(0, 10)) : "—");
@@ -1071,6 +1068,7 @@ class IdentificationBancaire {
     try {
       const r = await frappe.call({
         method: this._m(relire ? "biat_cartes_relire" : "biat_cartes"),
+        args: relire ? {} : { limite },
         freeze: true,
         freeze_message: relire ? __("Lecture des courriels de la banque…") : __("Chargement…"),
       });
@@ -1079,7 +1077,7 @@ class IdentificationBancaire {
       return;
     }
     if (this._dlg_cartes) this._dlg_cartes.hide();
-    const d = (this._dlg_cartes = new frappe.ui.Dialog({ title: __("BIAT — cartes (terminal de paiement)"), size: "large" }));
+    const d = (this._dlg_cartes = new frappe.ui.Dialog({ title: __("Cartes (TPE)"), size: "large" }));
     const pastille = (texte, couleur) => `<span style="display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;
       background:${couleur}22;color:${couleur};white-space:nowrap">${texte}</span>`;
     const VERT = "#1e8449", ORANGE = "#b9770e", ROUGE = "#c0392b", GRIS = "#6c757d";
@@ -1107,9 +1105,19 @@ class IdentificationBancaire {
       const quoi = t.paiement
         ? `<a href="/app/payment-entry/${encodeURIComponent(t.paiement)}" target="_blank">${esc(t.client || t.paiement)}</a>`
         : `<b style="color:${ROUGE}">${__("aucun paiement dans ERPNext")}</b>`;
+      const caisse = t.statut_caisse === 1 ? __("Encaissé en caisse") : t.statut_caisse === 0 ? __("Brouillon") : __("Paiement absent ou annulé");
+      if (r.banque === "Zitouna") {
+        return `<div style="padding:8px 0;border-top:1px solid var(--border-color)">
+          <div><b>${nb(t.montant)} DT</b> · ${quoi}</div>
+          <div class="small">${caisse} · ${jour(t.date_caisse)} · ${esc(t.paiement || "")}</div>
+          <div class="small text-muted">Référence caisse ${esc(t.reference_caisse || "—")}</div>
+        </div>`;
+      }
       return `<div style="padding:6px 0;border-top:1px solid var(--border-color)">
-        <div><b>${nb(t.montant)}</b> · ${jour(t.date_achat)} · ${__("autorisation")} ${esc(t.autorisation || "")}
-          <span class="text-muted small">· ${__("commission")} ${nb(t.commission)} (${pct(t.taux)})</span></div>
+        <div><b>${nb(t.montant)} DT</b> · ${jour(t.date_achat)}
+          ${t.autorisation ? " · " + __("autorisation") + " " + esc(t.autorisation) : ""}
+          <div class="text-muted small">Commission ${nb(t.commission)} (${pct(t.taux)})</div></div>
+        ${t.paiement ? `<div class="small">${caisse} · ${jour(t.date_caisse)} · ${esc(t.paiement)} · ${esc(t.reference_caisse || "")}</div>` : ""}
         <div class="small">${ok ? "✔" : "⚠"} ${quoi}${t.etat && t.etat !== "Trouvé" ? ` — ${esc(t.etat)}` : ""}
           ${t.remarque ? `<span class="text-muted"> (${esc(t.remarque)})</span>` : ""}</div>
         ${bloc_ecart(t, r)}
@@ -1118,6 +1126,11 @@ class IdentificationBancaire {
     // Les frais : ce que la banque a RÉELLEMENT prélevé au relevé, et le taux que cela fait par rapport au
     // montant des transactions de la remise — à côté de ce que son avis annonçait.
     const frais = (r) => {
+      if (r.banque === "Zitouna") {
+        return r.commission ? `<div class="small">Commission prélevée à part <b>${nb(r.commission)} DT · ${pct(r.taux_frais)}</b>
+          ${r.nombre > 1 ? "· total de la remise, détail par paiement indisponible" : ""}</div>`
+          : '<div class="small text-muted">Commission non identifiée</div>';
+      }
       const annonce = flt(r.commission, 3) + flt(r.tva, 3);
       if (!annonce && !flt(r.frais_preleves, 3)) return "";
       const preleve = flt(r.frais_preleves, 3)
@@ -1129,40 +1142,47 @@ class IdentificationBancaire {
           flt(r.frais_preleves, 3) && reste > 0.0005 ? ` ; ${__("reste")} ${nb(reste)} ${__("pas encore prélevé")}` : ""}</span></div>`;
     };
     const compta = (r) => r.ecriture
-      ? `<div class="small" style="margin:4px 0">✔ ${__("Comptabilisée")} : <a href="/app/journal-entry/${encodeURIComponent(r.ecriture)}" target="_blank">${esc(r.ecriture)}</a></div>`
+      ? `<div class="small" style="margin:4px 0">${r.soumise ? "✔ " + __("Comptabilisée") : "⚠ " + esc(r.comptabilisation || "")} · <a href="/app/journal-entry/${encodeURIComponent(r.ecriture)}" target="_blank">${esc(r.ecriture)}</a></div>`
       : r.comptabilisation
       ? `<div class="small" style="margin:4px 0;color:${ROUGE}">⚠ ${__("Pas comptabilisée")} : ${esc(r.comptabilisation)}</div>`
       : "";
     const remise = (r) => {
       const creditee = r.etat === "Créditée";
-      const verdict = r.controle === "Tout est bon" ? pastille("✔ " + __("Tout est bon"), VERT)
-        : r.controle === "À signaler" ? pastille("⚠ " + __("À signaler"), ROUGE)
-        : pastille(__("En attente du relevé"), GRIS);
+      const verdict = r.controle === "À signaler" ? pastille(__("À vérifier"), ROUGE)
+        : r.controle !== "Tout est bon" ? pastille(__("En attente du relevé"), GRIS)
+        : !creditee ? pastille(__("En attente du crédit"), ORANGE)
+        : !r.soumise ? pastille(__("Créditée · écriture à vérifier"), ORANGE)
+        : pastille(__("Créditée le {0}", [jour(r.date_credit)]), VERT);
       const pieces = [
         r.releve ? `<a href="${esc(r.releve)}" target="_blank">${__("Voir le relevé")}</a>` : "",
         r.avis ? `<a href="${esc(r.avis)}" target="_blank">${__("Voir l’avis de crédit")}</a>` : "",
         `<a href="/app/brs-remise-tpe/${encodeURIComponent(r.name)}" target="_blank">${__("Ouvrir la fiche")}</a>`,
       ].filter(Boolean).join(" · ");
-      const montants = flt(r.net, 3)
+      const montants = r.banque === "Zitouna"
+        ? `<span class="small">${(r.transactions || []).some((t) => (t.remarque || "").startsWith("Choix manuel"))
+            ? "Choix manuel" : "Somme unique"} · sans relevé monétique</span>`
+        : flt(r.net, 3)
         ? `${__("Brut")} ${nb(r.brut)} − ${__("commission")} ${nb(r.commission)} − ${__("TVA")} ${nb(r.tva)} = <b>${__("net")} ${nb(r.net)}</b>`
         : `${__("Brut")} ${nb(r.brut)} <span class="text-muted">(${__("avis de crédit pas encore reçu : net inconnu")})</span>`;
-      return `<div data-remise-carte="${esc(r.name)}" style="border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;margin-bottom:10px">
-        <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between">
-          <b>${__("Remise n° {0}", [esc(r.remise || "")])}</b>
-          <span>${creditee ? pastille("✔ " + __("Créditée le {0}", [jour(r.date_credit)]), VERT) : pastille("⏳ " + __("En attente du crédit"), ORANGE)} ${verdict}</span>
-        </div>
-        <div class="small text-muted">${__("traitée par la banque le {0}", [jour(r.date_traitement)])}</div>
+      return `<details data-banque-tpe="${esc(r.banque)}" data-remise-carte="${esc(r.name)}" data-mouvement-tpe="${esc(r.mouvement || "")}"
+        style="border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;margin-bottom:10px">
+        <summary style="cursor:pointer">
+          <b>${esc(r.banque)} · ${nb(r.brut)} DT</b> · ${r.nombre || 0} paiement${r.nombre > 1 ? "s" : ""}
+          <div>${verdict}</div>
+          <div class="small text-muted">Remise ${esc(r.remise || "")}${r.banque === "BIAT" ? " · " + jour(r.date_traitement) : ""}</div>
+        </summary>
+        ${creditee && (r.banque === "BIAT" || !r.soumise) ? `<div>Créditée le ${jour(r.date_credit)} · ${nb(r.montant_credite)} DT</div>` : ""}
         <div style="margin:6px 0">${montants}</div>
         ${frais(r)}
         ${compta(r)}
         ${r.a_signaler ? `<div class="small" style="color:${ROUGE};white-space:pre-line">${esc(r.a_signaler)}</div>` : ""}
         ${(r.transactions || []).map((t) => transaction(t, r)).join("")}
         <div class="small" style="margin-top:6px">${pieces}</div>
-      </div>`;
+      </details>`;
     };
     const sans = (m.sans_releve || []).map((p) => `<div style="padding:6px 0;border-top:1px solid var(--border-color)">
         <b>${nb(p.montant)}</b> · ${jour(p.date)} · <a href="/app/payment-entry/${encodeURIComponent(p.name)}" target="_blank">${esc(p.client || p.name)}</a>
-        <span class="text-muted small">(${__("réf.")} ${esc(p.reference || "—")})</span>
+        <div class="text-muted small">Encaissé en caisse · ${esc(p.name)} · ${esc(p.reference || "—")}</div>
         ${p.jours > 7 ? `<div class="small" style="color:${ROUGE}">⚠ ${__("saisi il y a {0} jours et toujours absent des relevés de la banque : à vérifier", [p.jours])}</div>` : ""}
       </div>`).join("");
     const lu = m.collecte
@@ -1170,15 +1190,88 @@ class IdentificationBancaire {
           ? "✖ " + __("Courriels non lus : {0}", [esc(m.collecte.erreur)])
           : "✔ " + __("{0} courriel(s) lus, {1} remise(s) nouvelle(s)", [m.collecte.messages || 0, (m.collecte.nouvelles || []).length])}</div>`
       : "";
-    d.$body.html(`<div style="padding:12px 16px;font-size:13px">
+    const propositions = m.propositions || [];
+    const choisir = frappe.user.has_role("System Manager") || frappe.user.has_role("Accounts Manager");
+    const proposition = (r, i) => {
+      const editable = choisir && !r.bloquee && r.candidats.length;
+      const candidats = r.candidats.map((p, index) => `<label style="display:block;padding:9px 0;border-top:1px solid var(--border-color)">
+        ${editable ? `<input type="checkbox" value="${index}" ${r.choix.includes(p.name) ? "checked" : ""}>` : ""}
+        <b>${nb(p.montant)} DT</b> · ${jour(p.date)} · ${esc(p.client || p.name)}
+        <div class="small text-muted">${esc(p.name)} · ${esc(p.reference || "—")}</div></label>`).join("");
+      return `<details data-banque-tpe="Zitouna" data-proposition="${i}" data-remise-carte="${esc(r.cle)}"
+        style="border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;margin-bottom:10px">
+        <summary style="cursor:pointer"><b>Zitouna · ${nb(r.brut)} DT</b> · ${jour(r.date)}
+          <div>${pastille(r.choix.length ? "Somme unique" : "À vérifier", ORANGE)} ${esc(r.reference)}</div>
+          <div class="small">${esc(r.raison || "Rapprochement prévu à la prochaine vérification.")}</div>
+        </summary>
+        <p class="small">${r.commission == null ? "Commission non identifiée" : "Commission de la remise " + nb(r.commission) + " DT · " + pct(r.taux)}</p>
+        ${candidats || "Aucun paiement disponible avant ce crédit. Vérifiez la saisie en caisse."}
+        ${editable ? `<div data-total role="status"></div>
+          <button type="button" class="btn btn-primary btn-sm" data-choisir disabled>Valider ces paiements</button>` : ""}
+      </details>`;
+    };
+    const attente = m.attente || {}, parBanque = attente.par_banque || {};
+    const resume = m.resume || {};
+    const alertes = propositions.filter((r) => !r.choix.length).length + (resume.a_signaler || 0)
+      + (resume.non_comptabilisees || 0) + ((resume.sans_releve || {}).en_retard || 0);
+    const verdict = !m.compte_attente ? "Compte d’attente à configurer"
+      : alertes || attente.ecart ? "À vérifier"
+      : propositions.length ? "Rapprochement prévu"
+      : attente.total || (resume.en_attente || {}).nb ? "En attente de crédit"
+      : resume.nb ? "Toutes les remises sont créditées" : "Aucune remise";
+    d.$body.html(`<div style="padding:12px;font-size:13px;overflow-wrap:anywhere">
       ${lu}
-      <p>${esc((m.resume || {}).phrase || "")}.</p>
-      ${m.compte_attente ? `<p class="small">${__("Compte d’attente « {0} » : {1} — ce que la banque n’a pas encore versé.", [esc(m.compte_attente), "<b>" + nb(m.solde_attente) + "</b>"])}</p>` : ""}
-      <p class="text-muted small">${__("La banque annonce chaque remise du terminal par courriel. Le crédit au compte est reconnu par le numéro de la remise et son montant, quel que soit le jour où il arrive : la date de traitement n’est pas la date de valeur.")}</p>
-      ${(m.remises || []).map(remise).join("") || `<p class="text-muted">${__("Aucune remise reçue pour l’instant.")}</p>`}
-      ${sans ? `<h6 style="margin-top:14px">${__("Paiements par carte saisis, pas encore au relevé de la banque")}</h6>${sans}` : ""}
+      <b style="font-size:16px">${verdict}</b>
+      ${m.compte_attente ? `<div>En attente de crédit · <b>${nb(attente.total)} DT</b></div>
+        <div class="small">BIAT ${nb(parBanque.BIAT)} · Zitouna ${nb(parBanque.Zitouna)} · Banque inconnue ${nb(parBanque.inconnue)}</div>
+        <div class="small">Grand livre · ${esc(m.compte_attente)} · ${nb(m.solde_attente)} DT</div>
+        ${attente.ecart ? `<div style="color:${ROUGE}">Écart de ${nb(attente.ecart)} DT. Vérifiez les écritures des remises et le compte d’attente.</div>` : ""}` : ""}
+      <label style="display:block;margin:12px 0">Afficher
+        <select class="form-control" data-filtre-tpe>
+          <option value="">Toutes les cartes</option><option>BIAT</option><option>Zitouna</option>
+          <option value="inconnue">Banque inconnue</option>
+        </select>
+      </label>
+      ${propositions.map(proposition).join("")}
+      ${sans ? `<details data-banque-tpe="inconnue" style="padding:10px 0;margin-bottom:10px">
+        <summary style="cursor:pointer"><b>${m.sans_releve.length} paiement(s) en attente de remise</b> · banque inconnue</summary>${sans}</details>` : ""}
+      ${(m.remises || []).map(remise).join("")}
+      <p class="text-muted" data-vide>Aucune remise ni paiement dans cette sélection.</p>
+      ${m.suite ? '<button class="btn btn-default btn-sm" data-suite-tpe>Voir les remises précédentes</button>' : ""}
     </div>`);
-    d.set_primary_action(__("Relire les courriels de la banque"), () => this._cartes_biat(true));
+    const $filtre = d.$body.find("[data-filtre-tpe]");
+    $filtre.val(filtre).on("change", () => {
+      const $lignes = d.$body.find("[data-banque-tpe]");
+      const $visibles = $lignes.filter((_, el) => !$filtre.val() || el.dataset.banqueTpe === $filtre.val());
+      $lignes.hide();
+      $visibles.show();
+      d.$body.find("[data-vide]").toggle(!$visibles.length);
+    }).trigger("change");
+    d.$body.find("[data-suite-tpe]").on("click", () => this._cartes_biat(false, null, m.suite, $filtre.val()));
+    d.$body.find("[data-proposition]").each((_, el) => {
+      const r = propositions[el.dataset.proposition], $bloc = $(el);
+      const selection = () => $bloc.find("input:checked").toArray().map((c) => r.candidats[c.value]);
+      const actualiser = () => {
+        const somme = selection().reduce((s, p) => s + Math.round(p.montant * 1000), 0);
+        $bloc.find("[data-total]").text(nb(somme / 1000) + " / " + nb(r.brut) + " DT");
+        $bloc.find("[data-choisir]").prop("disabled", somme !== Math.round(r.brut * 1000));
+      };
+      $bloc.on("change", "input", actualiser);
+      actualiser();
+      $bloc.find("[data-choisir]").on("click", () => {
+        const noms = selection().map((p) => p.name);
+        frappe.confirm(__("Rapprocher {0} paiement(s) de la remise Zitouna {1} et créer l’écriture de {2} DT ? Elle sera soumise si la soumission automatique est activée.",
+          [noms.length, esc(r.reference), nb(r.brut)]), async () => {
+          const appel = await frappe.call({ method: this._m("choisir_remise_zitouna"), type: "POST", freeze: true,
+            args: { cle: r.cle, paiements: JSON.stringify(noms) } });
+          frappe.show_alert({ message: appel.message.soumise ? __("Écriture soumise") : __("Écriture créée en brouillon"), indicator: "green" });
+          this.load();
+          this._load_solde();
+          this._cartes_biat(false, null, limite, $filtre.val());
+        });
+      });
+    });
+    d.set_primary_action(__("Relire les courriels BIAT"), () => this._cartes_biat(true));
     d.$body.find("[data-accepter-ecart]").on("click", (e) => {
       const b = $(e.currentTarget);
       const r = (m.remises || []).find((x) => x.name === b.attr("data-remise"));
@@ -1198,11 +1291,14 @@ class IdentificationBancaire {
     if (cibler) {
       // Venu de la ligne du relevé : la fenêtre se place sur CETTE remise, encadrée ; s'il n'y a qu'un écart à
       // accepter dessus, son dialogue s'ouvre directement.
-      const $carte = d.$body.find("[data-remise-carte]").filter((_, el) => el.getAttribute("data-remise-carte") === cibler);
+      const $carte = d.$body.find("[data-remise-carte]").filter((_, el) =>
+        el.dataset.remiseCarte === cibler || el.dataset.mouvementTpe === cibler);
       if ($carte.length) {
+        $carte.prop("open", true);
         $carte.css({ outline: "2px solid #0ea5e9", "outline-offset": "2px" });
         setTimeout(() => {
           $carte[0].scrollIntoView({ block: "center" });
+          if ($carte.attr("data-banque-tpe") === "Zitouna") return;
           const $ecarts = $carte.find("[data-accepter-ecart]");
           if ($ecarts.length === 1) $ecarts.trigger("click");
           else if (!$ecarts.length && !$carte.find("[data-annuler-ecart]").length) {
@@ -1385,6 +1481,7 @@ class IdentificationBancaire {
       ${projete}
       <div class="ib-solde-actions">
         <button class="principal" data-action="decomposer">D'où vient l'écart ?</button>
+        <button data-action="cartes-biat">Cartes (TPE)</button>
         <button data-action="rapprochement">Écarts des deux côtés</button>
         <button data-action="capturer">Capturer le solde</button>
         <button data-action="historique-solde">Historique des soldes</button>
@@ -2043,6 +2140,9 @@ class IdentificationBancaire {
       b.push(`<button data-rattacher="${esc(r.cle)}">🔗 Modifier</button>`);
       b.push(`<button data-detacher="${esc(r.cle)}">Détacher</button>`);
     } else {
+      if (r.regle === "remise_tpe" && r.statut === "A verifier") {
+        b.push(`<button data-ecart-carte="${esc(r.cle)}">${__("Vérifier la remise")}</button>`);
+      }
       // Bordereau crédité plus que l'encaissement ne porte : un chèque déposé jamais inscrit
       // (30/10/2026). Le bouton l'inscrit dans un encaissement soumis sur ce bordereau.
       if (r.statut === "A verifier" && r.sens === "Credit" && (r.raison || "").includes("bordereau ")
