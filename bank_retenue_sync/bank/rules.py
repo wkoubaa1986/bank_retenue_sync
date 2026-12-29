@@ -38,6 +38,10 @@ CATEGORIE_LC = "frais_lc"
 CATEGORIE_CHEQUE_EMIS = "cheque_emis"
 REGLE_ANNULATION_CHEQUE = "annulation_reglement_cheque"
 
+REGLE_DEBIT_CB = "reglement_cb"
+REGLE_CREDIT_CB = "credit_reglement_cb"
+GROUPE_ANNULATION_CB = "annulation-cb-"
+
 
 @dataclass(frozen=True)
 class BankRule:
@@ -73,6 +77,15 @@ class BankRule:
 # --------------------------------------------------------------------------------------------
 
 RULES = (
+    # La carte de la société. Le nom du commerçant peut contenir COMM ou VIR.
+    # Un crédit n'est une annulation qu'une fois le débit retrouvé.
+    BankRule(
+        key=REGLE_DEBIT_CB, label="Reglement par carte bancaire", sens="debit",
+        categorie="carte_bancaire", matcher="rules.is_reglement_cb", priorite=5),
+    BankRule(
+        key=REGLE_CREDIT_CB, label="Crédit sur carte bancaire", sens="credit",
+        categorie="carte_bancaire", matcher="rules.is_reglement_cb", priorite=5),
+
     # ============================== CREDITS ==============================
     # Priorite 10 : le cheque preavise DOIT passer avant `enc_cheque`, dont les motifs
     # ('ENC','CHEQ') matchent aussi 'ENCAISSCHEQUEPREAVISE'.
@@ -308,11 +321,6 @@ RULES = (
 
     # -- divers, categorises mais non automatises (hors perimetre assume) --
     BankRule(
-        key="reglement_cb", label="Reglement par carte bancaire", sens="debit",
-        categorie="carte_bancaire",
-        patterns=("REGLEMENT", "CB"),
-        action=ACTION_INFORMATIF, priorite=50),
-    BankRule(
         key="paiement_internet", label="Paiement en ligne (facturier)", sens="debit",
         categorie="abonnement",
         patterns=("PAIEMENT", "INTERNET"),
@@ -325,6 +333,10 @@ RULES = (
 )
 
 RULES_BY_KEY = {r.key: r for r in RULES}
+
+
+def is_reglement_cb(m: dict) -> bool:
+    return _norm_op(m.get("operation")).replace("È", "E").replace("É", "E").startswith("REGLEMENTCB")
 
 
 def is_chargement_carte(m: dict) -> bool:

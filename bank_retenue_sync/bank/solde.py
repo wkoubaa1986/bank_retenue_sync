@@ -24,6 +24,7 @@ import json
 import frappe
 from frappe.utils import flt, getdate
 
+from bank_retenue_sync.bank.rules import GROUPE_ANNULATION_CB
 from bank_retenue_sync.encaissement.pending import BANK_ACCOUNT, COMPANY
 
 DOCTYPE_MOUVEMENT = "BRS Bank Movement"
@@ -266,6 +267,7 @@ def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
     lignes = frappe.db.get_all(
         DOCTYPE_MOUVEMENT,
         filters={"ignore_manuel": 0, "document_type": ["is", "not set"], "banque": BANQUE,
+                 "groupe": ["not like", GROUPE_ANNULATION_CB + "%"],
                  "date": ["between", [debut, fin]]},
         fields=["name as cle", "date", "reference", "operation", "sens", "montant",
                 "categorie", "statut", "raison"],

@@ -64,6 +64,13 @@ HUMAN_FIELDS = ("ignore_manuel", "ignore_motif", "note",
 DOCTYPES_RATTACHABLES = ("Journal Entry", "Payment Entry")
 
 
+def _montant_cle(valeur):
+    # Les lignes du registre sont déjà au millime. Ne solliciter l'arrondi du site
+    # que pour un import plus précis (hors site, flt(v, 3) peut rendre zéro).
+    montant = flt(valeur)
+    return montant if montant == round(montant, 3) else flt(montant, 3)
+
+
 def movement_key(m: dict, banque: str = None) -> str:
     """Empreinte stable d'un mouvement : sha1 tronque de (date, reference, debit, credit).
     Pour une autre banque que Zitouna, son nom entre dans l'empreinte : deux banques peuvent porter
@@ -74,8 +81,8 @@ def movement_key(m: dict, banque: str = None) -> str:
     payload = prefixe + "%s|%s|%.3f|%.3f" % (
         d.isoformat() if hasattr(d, "isoformat") else (str(d or "")),
         (m.get("reference") or "").strip().upper(),
-        flt(m.get("debit"), 3),
-        flt(m.get("credit"), 3),
+        _montant_cle(m.get("debit")),
+        _montant_cle(m.get("credit")),
     )
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:20]
 
@@ -90,7 +97,7 @@ def assign_keys(movements: list, banque: str = None) -> list:
     seen = Counter()
     out = []
     for m in movements:
-        base = movement_key(m, banque)
+        base = movement_key(m, banque or m.get("banque"))
         seen[base] += 1
         n = seen[base]
         out.append((base if n == 1 else f"{base}-{n}", m))
@@ -229,11 +236,13 @@ def registry_as_movements(date_from=None, date_to=None, categorie=None, sens=Non
         filters["sens"] = sens
     rows = frappe.db.get_all(
         DOCTYPE, filters=filters, limit_page_length=0, order_by="date asc, creation asc",
-        fields=["date", "date_valeur", "operation", "reference", "debit", "credit"])
+        fields=["name", "date", "date_valeur", "operation", "reference", "debit", "credit", "groupe"])
     origine = {"banque": banque} if banque else {}
     return [
         {
             **origine,
+            "cle": r.name,  # conserve le suffixe des lignes identiques (assign_keys)
+            "groupe": r.groupe,
             "date": r.date,
             "date_valeur": r.date_valeur,
             "operation": r.operation or "",

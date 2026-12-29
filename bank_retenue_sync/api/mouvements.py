@@ -460,6 +460,10 @@ def detacher(cle: str) -> dict:
     if doc.regle == ordres.REGLE_TRAITE or doc.banque != registry.BANQUE_DEFAUT:
         frappe.throw(_("Détachement refusé. Aucune traite confirmée ne correspond à ce débit."))
     registry.retirer_lien(cle)
+    if R.is_reglement_cb(doc):
+        # Après « Détacher », ne pas relire le document de l'ancien lien comme
+        # une preuve indépendante de ce rattachement au passage suivant.
+        frappe.db.set_value(DOCTYPE, cle, {"document_type": None, "document_name": None})
     C.run(persist=True)
     return {"statut": frappe.db.get_value(DOCTYPE, cle, "statut")}
 
@@ -473,6 +477,7 @@ def creer_ecriture(cle: str) -> dict:
     from bank_retenue_sync.expenses import engine
 
     doc = frappe.get_doc(DOCTYPE, cle)
+    _refuser_ecriture_carte_annulee(doc)
     m = {"date": doc.date, "date_valeur": doc.date_valeur, "operation": doc.operation,
          "reference": doc.reference, "debit": flt(doc.debit, 3), "credit": flt(doc.credit, 3)}
 
@@ -542,11 +547,17 @@ def _montant_sans_piece(doc) -> float:
     return flt(doc.credit, 3) if flt(doc.credit, 3) > 0 else flt(doc.debit, 3)
 
 
+def _refuser_ecriture_carte_annulee(doc) -> None:
+    if (doc.groupe or "").startswith(R.GROUPE_ANNULATION_CB):
+        frappe.throw(_("La banque a annulé ce paiement par carte. Aucune écriture à créer."))
+
+
 def _sans_piece(doc) -> None:
     """Refuse, en le disant, un mouvement qui n'est pas un mouvement Zitouna sans piece et sans
     circuit a lui."""
     if registry.filtre_banque(doc.banque)["banque"] != registry.BANQUE_DEFAUT:
         frappe.throw(_("Pour l'instant, seule la Zitouna : la BIAT a son propre classement."))
+    _refuser_ecriture_carte_annulee(doc)
     if _montant_sans_piece(doc) <= 0:
         frappe.throw(_("Ce mouvement n'a pas de montant."))
     if doc.ignore_manuel:

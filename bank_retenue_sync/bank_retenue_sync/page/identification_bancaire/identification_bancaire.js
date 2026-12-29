@@ -24,11 +24,13 @@ const IB_STATUTS = ["Identifie", "Identifie non comptabilise", "Orphelin", "A ve
 const IB_REGLES_CIRCUIT_DEDIE = ["enc_cheque", "enc_cheque_preavise", "enc_effet", "vir_aramex", "remise_tpe",
   "cheque_repris"];
 const IB_CATEGORIES_CIRCUIT_DEDIE = ["frais_bancaires", "frais_lc"];
+const ib_carte_annulee = (r) => (r.groupe || "").startsWith("annulation-cb-");
 
 /** Mouvement sans pièce et sans circuit à lui : « ✍️ Créer l'écriture » (miroir de mouvements._sans_piece). */
 function ib_sans_piece(r) {
   return ["Orphelin", "A verifier"].includes(r.statut) && !r.document_name && !r.lien_manuel && !r.ignore_manuel
-    && !IB_REGLES_CIRCUIT_DEDIE.includes(r.regle) && !IB_CATEGORIES_CIRCUIT_DEDIE.includes(r.categorie);
+    && !ib_carte_annulee(r) && !IB_REGLES_CIRCUIT_DEDIE.includes(r.regle)
+    && !IB_CATEGORIES_CIRCUIT_DEDIE.includes(r.categorie);
 }
 
 const IB_STATUT_LABEL = {
@@ -1909,7 +1911,9 @@ class IdentificationBancaire {
       : r.document_type
       ? `<span style="color:var(--text-muted)">${esc(r.document_type)}</span>${doc_badge}`
       : "";
-    const groupe = r.groupe
+    const groupe = ib_carte_annulee(r)
+      ? `<div><span class="indicator-pill ${r.statut === "Identifie" ? "green" : "orange"}">${__("Paiement annulé")}</span></div>`
+      : r.groupe
       ? `<div class="ib-groupe" data-groupe="${esc(r.groupe)}">${esc(r.groupe)}</div>`
       : "";
     return `
@@ -1995,6 +1999,7 @@ class IdentificationBancaire {
   _actions_cell(r) {
     const esc = frappe.utils.escape_html;
     const b = [];
+    if (ib_carte_annulee(r) && !r.lien_manuel && !r.ignore_manuel) return "";
     if (!r.ignore_manuel && (r.ordre_traite || r.regle === "traite_emise")) {
       return `<div class="ib-act"><button data-detacher="${esc(r.cle)}" data-traite>${__("Détacher")}</button></div>`;
     }

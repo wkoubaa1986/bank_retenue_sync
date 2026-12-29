@@ -38,7 +38,7 @@ def audit_depenses(movements: list, context=None, je_finder=None, rows=None) -> 
     out = {k: [] for k in ("debit_sans_ecriture", "debit_non_classe", "regle_ambigue",
                            "montant_errone", "doublon_ecriture", "frais_a_regrouper")}
 
-    for m in movements or []:
+    for m in C.sans_annulations_carte(movements):
         debit = flt(m.get("debit"), 3)
         if not debit:
             continue

@@ -266,6 +266,9 @@ def process_rule(row: dict, movements: list, context=None, insert: bool = True) 
 
 
 def process_all_rules(movements: list, context=None, insert: bool = True, only=None) -> list:
+    from bank_retenue_sync.bank.classify import sans_annulations_carte
+
+    movements = sans_annulations_carte(movements)
     rows = load_rules(only=only)
     out = []
     for row in rows:

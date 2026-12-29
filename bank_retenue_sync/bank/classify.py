@@ -39,6 +39,7 @@ Cf. `apparier_echeances`.
 """
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
 import frappe
@@ -168,6 +169,29 @@ class LinkContext:
     # une piece qui ne fait qu'entrer de l'argent n'explique pas une sortie (`_du_bon_sens`).
     # Vide = index non charge : rien n'est ecarte.
     je_sens_banque: dict = field(default_factory=dict)
+    # Pièces encore actives, déjà rattachées au registre avant le retour de la banque.
+    pieces_cartes: dict = field(default_factory=dict)
+
+
+def pieces_cartes(cles) -> dict:
+    """Conserver aussi une pièce trouvée au passage précédent par le montant seul.
+
+    Ne pas figer une ancienne alerte une fois la pièce annulée ou supprimée.
+    """
+    if not cles:
+        return {}
+    rows = frappe.db.get_all(
+        registry.DOCTYPE, filters={"name": ["in", list(cles)], "document_name": ["is", "set"]},
+        fields=["name", "document_type", "document_name"], limit_page_length=0)
+    out = {}
+    for dt in registry.DOCTYPES_RATTACHABLES:
+        noms = {r.document_name for r in rows if r.document_type == dt}
+        if noms:
+            actifs = set(frappe.get_all(dt, filters={"name": ["in", list(noms)], "docstatus": ["<", 2]},
+                                        pluck="name"))
+            out.update({r.name: (dt, r.document_name) for r in rows
+                        if r.document_type == dt and r.document_name in actifs})
+    return out
 
 
 def _bascules_zitouna() -> tuple:
@@ -249,6 +273,7 @@ def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
                                          pluck="name")),
         banque_par_cle=banque_par_cle,
         liens_manuels=liens_manuels_enrichis(registry.liens_manuels()),
+        pieces_cartes=pieces_cartes([m["cle"] for m in (movements or []) if m.get("cle") and R.is_reglement_cb(m)]),
     )
 
 
@@ -987,15 +1012,124 @@ def _texte_pieces(je: dict) -> str:
         len(pieces), " + ".join(pieces))
 
 
-# ------------------------------------------- cheque emis : un debit ANNULE par la banque
+# ------------------------------------------- annulations de carte et de chèque par la banque
 
 def _montant_fr(v) -> str:
     """4841.1 -> « 4 841,100 » : dans une raison, le montant se lit comme sur le releve."""
-    return "{:,.3f}".format(flt(v, 3)).replace(",", " ").replace(".", ",")
+    return "{:,.3f}".format(flt(v)).replace(",", " ").replace(".", ",")
 
 
 def _jour_fr(d) -> str:
     return getdate(d).strftime("%d/%m/%Y") if d else "?"
+
+
+def _cle(m):
+    return m.get("cle") or registry.movement_key(m, m.get("banque"))
+
+
+def _avec_cles(movements):
+    # L'export brut peut porter deux débits strictement identiques. Une seule
+    # des deux clés du registre peut être soldée par un crédit.
+    if all(m.get("cle") for m in movements):
+        return movements
+    return [m if m.get("cle") else dict(m, cle=cle) for cle, m in registry.assign_keys(movements)]
+
+
+def apparier_annulations_carte(movements: list, rules=None) -> dict:
+    """Clé de chaque ligne → autre ligne. Même banque, référence et montant au millime.
+
+    Comme pour un chèque redébité, on prend le plus ancien débit disponible.
+    Le tri place les débits avant les crédits du même jour, quel que soit l'ordre d'import.
+    """
+    cartes = []
+    for m in _avec_cles(movements or []):
+        ref = (m.get("reference") or "").strip().upper()
+        if not ref or not m.get("date") or not R.is_reglement_cb(m):
+            continue
+        rule = R.find_rule(m, rules)
+        if not rule or rule.key not in (R.REGLE_DEBIT_CB, R.REGLE_CREDIT_CB):
+            continue
+        debit, credit = round(flt(m.get("debit")), 3), round(flt(m.get("credit")), 3)
+        if not ((debit > 0 and not credit) or (credit > 0 and not debit)):
+            continue
+        identite = (m.get("banque") or registry.BANQUE_DEFAUT, ref, debit or credit)
+        cartes.append((getdate(m["date"]), bool(credit), _cle(m), identite, m))
+    debits = defaultdict(deque)
+    paires = {}
+    for _, credit, cle, identite, m in sorted(cartes, key=lambda ligne: ligne[:3]):
+        if not credit:
+            debits[identite].append(m)
+        elif debits[identite]:
+            debit = debits[identite].popleft()
+            paires[cle] = debit
+            paires[_cle(debit)] = m
+    return paires
+
+
+def sans_annulations_carte(movements):
+    """Les débits repris ne sont ni des dépenses à créer ni des oublis de saisie.
+
+    Le groupe enregistré couvre aussi un audit borné qui ne contient plus le crédit.
+    """
+    lignes = _avec_cles(movements or [])
+    paires = apparier_annulations_carte(lignes)
+    return [m for m in lignes if m["cle"] not in paires
+            and not (m.get("groupe") or "").startswith(R.GROUPE_ANNULATION_CB)]
+
+
+def _pieces_carte(m, context):
+    """Le lien saisi prime. Une ressemblance de montant ne crée jamais de nouveau lien."""
+    cle = _cle(m)
+    lien = context.liens_manuels.get(cle)
+    if lien:
+        return [(p["doctype"], p["name"]) for p in lien.get("pieces", [])]
+    if cle in context.pieces_cartes:
+        return [context.pieces_cartes[cle]]
+    if m.get("document_name"):
+        return [(m.get("document_type"), m["document_name"])]
+    ref = (m.get("reference") or "").strip().upper()
+    # La référence appartient aux deux lignes. Une pièce de sens inconnu est
+    # signalée une seule fois, sur le débit, comme avant le retour de la banque.
+    noms = context.je_par_reference.get(ref, [])
+    if not noms and ref in context.cheque_no_index:
+        noms = [context.cheque_no_index[ref]]
+    if m.get("credit"):
+        noms = [n for n in noms if n in context.je_sens_banque and context.je_sens_banque[n][0] > 0]
+    pieces = [("Journal Entry", n) for n in _du_bon_sens(noms, m, context)]
+    if m.get("debit"):
+        paiements = context.pe_par_reference.get(ref, [])
+        if not paiements:
+            paiements = [p["name"] for p in context.pe_bancaires if p.get("sens") == "debit"
+                         and (p.get("reference_no") or "").strip().upper() == ref]
+        pieces.extend(("Payment Entry", n) for n in paiements)
+    return pieces
+
+
+def _resoudre_annulation_carte(c, m, autre, context):
+    debit = m if c.debit else autre
+    c.groupe = R.GROUPE_ANNULATION_CB + _cle(debit)
+    jour = _jour_fr(autre["date"])
+    montant = _montant_fr(c.debit or c.credit)
+    retour = (f"La banque a recrédité {montant} le {jour}" if c.debit
+              else f"Ce crédit annule le débit de {montant} du {jour}")
+    c.raison = f"Paiement par carte non abouti. {retour} (même référence {c.reference}). "
+    pieces = _pieces_carte(m, context)
+    noms = list(dict.fromkeys(n for _, n in pieces + _pieces_carte(autre, context)))
+    if pieces:
+        c.document_type, c.document_name = pieces[0]
+    liens = [context.liens_manuels.get(_cle(ligne)) for ligne in (m, autre)]
+    if any("docstatus" in p and p["docstatus"] not in (0, 1)
+           for lien in liens if lien for p in lien.get("pieces", [])):
+        c.statut = STATUT_A_VERIFIER
+        c.raison += f"Pièce annulée ou supprimée. Vérifier le rattachement ({', '.join(noms)}) avant de le détacher."
+    elif noms:
+        c.statut = STATUT_A_VERIFIER
+        quoi = "la pièce" if len(noms) == 1 else "les pièces"
+        c.raison += f"Vérifier {quoi} à annuler ({', '.join(noms)}). Aucun lien modifié."
+    else:
+        c.statut = STATUT_IDENTIFIE
+        c.raison += "Rien à comptabiliser."
+    return c
 
 
 def apparier_annulations(movements: list, rules=None) -> dict:
@@ -1125,14 +1259,17 @@ def _paiement_citant(reference: str, context: LinkContext):
     return noms[0] if len(noms) == 1 else None
 
 
-def classify_one(m: dict, context: LinkContext, rules=None) -> Classification:
+def classify_one(m: dict, context: LinkContext, rules=None, autre_cb=None) -> Classification:
     debit = round(m.get("debit") or 0.0, 3)
     credit = round(m.get("credit") or 0.0, 3)
     c = Classification(
-        cle=registry.movement_key(m), date=m.get("date"), operation=m.get("operation") or "",
+        cle=_cle(m), date=m.get("date"), operation=m.get("operation") or "",
         reference=(m.get("reference") or "").strip(), debit=debit, credit=credit)
 
     rule = R.find_rule(m, rules)
+    if autre_cb is not None:
+        c.categorie, c.regle, c.action = rule.categorie, rule.key, rule.action
+        return _resoudre_annulation_carte(c, m, autre_cb, context)
     lien = (context.liens_manuels or {}).get(c.cle)
     if lien:
         # Rattachement MANUEL : la decision humaine prime sur toute resolution automatique. La
@@ -1183,6 +1320,17 @@ def classify_one(m: dict, context: LinkContext, rules=None) -> Classification:
     c.regle = rule.key
     c.action = rule.action
     c.numero = R.extract_numero(rule, m)
+
+    if rule.key == R.REGLE_CREDIT_CB:
+        c.raison = ("Crédit sur carte sans débit correspondant de même référence et de même montant. "
+                    "Vérifier s’il s’agit d’un remboursement du commerçant.")
+        # Conserver une pièce déjà créée pour un remboursement isolé. Ne jamais
+        # proposer de la recréer ni lui attribuer la dépense d'un débit partiel.
+        pieces = _pieces_carte(m, context)
+        if pieces:
+            c.document_type, c.document_name = pieces[0]
+            c.raison += f" Pièce à vérifier ({c.document_name})."
+        return c
 
     # Un debit de cheque que la banque a ANNULE, ou le credit qui l'annule : la paire se compense,
     # aucune piece ne lui revient — surtout pas celle du cheque, qui appartient au debit restant.
@@ -1373,7 +1521,7 @@ def apparier_restants(classifications: list, context: LinkContext) -> int:
                  "sens": "Debit" if c.debit else "Credit"}
                 for c in classifications
                 if c.statut in (STATUT_ORPHELIN, STATUT_A_VERIFIER)
-                and not c.document_name and not c.groupe]
+                and not c.document_name and not c.groupe and c.regle != R.REGLE_CREDIT_CB]
 
     def _rattacher(cle, piece):
         c = par_cle[cle]
@@ -1419,7 +1567,8 @@ def apparier_restants(classifications: list, context: LinkContext) -> int:
     return len(paires) + len(proches)
 
 
-def classify(movements: list, context: LinkContext = None, rules=None) -> list:
+def classify(movements: list, context: LinkContext = None, rules=None, paires_cb=None) -> list:
+    movements = _avec_cles(movements or [])
     context = context if context is not None else build_context(movements)
     # Passe de groupe AVANT la passe ligne a ligne : chaque ligne d'une echeance a besoin du
     # verdict de son groupe. Un contexte deja renseigne (tests, rejeu) n'est pas recalcule.
@@ -1428,7 +1577,9 @@ def classify(movements: list, context: LinkContext = None, rules=None) -> list:
     # Meme principe pour les debits de cheque annules par la banque : la paire d'abord.
     if not context.annulations:
         context.annulations = apparier_annulations(movements, rules)
-    classifications = [classify_one(m, context, rules) for m in (movements or [])]
+    if paires_cb is None:
+        paires_cb = apparier_annulations_carte(movements, rules)
+    classifications = [classify_one(m, context, rules, paires_cb.get(m["cle"])) for m in movements]
     # APRES la passe ligne a ligne, et seulement sur ce qu'elle n'a pas su rapprocher : l'ordre
     # importe, l'appariement par montant ne doit jamais primer sur une cle bancaire.
     apparier_restants(classifications, context)
@@ -1454,14 +1605,27 @@ def run(date_from=None, date_to=None, movements=None, persist: bool = True,
     Source par defaut : le REGISTRE (pas le service). L'app tourne donc sans tej-bank-service
     joignable — indispensable ici, ou le microservice vit dans un autre devcontainer.
     """
-    movements = movements if movements is not None else registry.registry_as_movements(
-        date_from=date_from, date_to=date_to)
-    context = build_context(movements, date_from, date_to)
-    if date_from or date_to:
+    partiel = date_from or date_to or (movements is not None and any(R.is_reglement_cb(m) for m in movements))
+    if movements is None:
+        movements = registry.registry_as_movements(date_from=date_from, date_to=date_to)
+    movements = _avec_cles(movements)
+    paires_cb = None
+    if partiel:
         # Une annulation peut tomber des semaines apres le debit qu'elle reprend (28/10 -> 18/11) :
         # sur une fenetre de dates, la paire se cherche quand meme dans TOUT le registre.
-        context.annulations = apparier_annulations(registry.registry_as_movements())
-    classifications = classify(movements, context)
+        historique = {m["cle"]: m for m in _avec_cles(registry.registry_as_movements())}
+        historique.update({m["cle"]: m for m in movements})
+        tous = list(historique.values())
+        paires_cb = apparier_annulations_carte(tous)
+        # Reclasser également l'autre moitié, même hors filtre. Conserver les paires
+        # de l'historique pour ne pas réutiliser un débit déjà annulé hors fenêtre.
+        cles = {m["cle"] for m in movements}
+        movements = list(movements) + [autre for cle, autre in paires_cb.items()
+                                       if cle in cles and autre["cle"] not in cles]
+    context = build_context(movements, date_from, date_to)
+    if partiel:
+        context.annulations = apparier_annulations(tous)
+    classifications = classify(movements, context, paires_cb=paires_cb)
     out = {"mouvements": len(movements), "kpi": summarize(classifications)}
     if persist:
         out.update(registry.apply_classifications(classifications, snapshot_run=snapshot_run))

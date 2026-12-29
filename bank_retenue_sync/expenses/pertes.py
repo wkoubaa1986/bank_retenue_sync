@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 import frappe
 from frappe.utils import flt, getdate
 
+from bank_retenue_sync.bank.rules import is_reglement_cb
 from bank_retenue_sync.encaissement.pending import BANK_ACCOUNT, COMPANY
 from bank_retenue_sync.expenses import journal
 
@@ -85,7 +86,8 @@ def ecarts_du_releve(movements: list, pe_finder=None) -> list:
     for m in movements or []:
         recu = flt(m.get("credit"), 3)
         ref = (m.get("reference") or "").strip()
-        if not recu or not ref:
+        # Un retour sur la carte de la société n'est pas un règlement client.
+        if not recu or not ref or is_reglement_cb(m):
             continue
         pe = pe_finder(ref)
         if not pe:

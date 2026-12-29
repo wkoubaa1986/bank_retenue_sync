@@ -497,6 +497,10 @@ def _groupes_de_rapprochement(movements: list, pieces: list) -> list:
     for m in movements or []:
         noeud = ("M", m["cle"])
         trouver(noeud)
+        # La contrepartie d'un paiement CB annulé est une autre ligne du relevé.
+        # Unir la paire même sans pièce, avant de borner les montants à la période.
+        if (m.get("groupe") or "").startswith(R.GROUPE_ANNULATION_CB):
+            unir(noeud, ("CB", m["groupe"]))
         # UNE REFERENCE `LD…` EST UN NUMERO DE CONTRAT : toutes les echeances du meme leasing la
         # portent. L'utiliser comme cle de graphe fusionnerait juin, juillet et aout en une seule
         # composante — un ecart unique de +3,000 au lieu de trois fois +1,000, un par mois, alors

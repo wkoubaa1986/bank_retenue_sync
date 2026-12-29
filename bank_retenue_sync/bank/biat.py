@@ -40,7 +40,7 @@ import re
 import frappe
 from frappe.utils import add_days, flt, getdate, nowdate
 
-from bank_retenue_sync.bank import registry
+from bank_retenue_sync.bank import registry, rules
 
 BANQUE = "BIAT"
 #: Fenetre de recherche d'une ecriture autour de la date d'un versement (jours).
@@ -178,6 +178,13 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
     out = {"cle": ligne.get("cle") or ligne.get("name"), "categorie": vu["categorie"], "regle": vu["regle"],
            "groupe": None, "statut": STATUT_A_VERIFIER, "raison": "", "document_type": None,
            "document_name": None, "montant_document": 0.0, "ecart": 0.0}
+    autre = (contexte.get("annulations_cb") or {}).get(out["cle"])
+    if autre or (sens == "Credit" and rules.is_reglement_cb(ligne)):
+        from bank_retenue_sync.bank import classify as C
+
+        ctx = contexte.get("contexte_cb") or C.LinkContext()
+        carte = C.classify_one(dict(ligne, banque=BANQUE, cle=out["cle"]), ctx, autre_cb=autre)
+        return {k: getattr(carte, k) for k in out}
     tpe = (contexte.get("tpe") or {}).get(out["cle"])
     if tpe:
         # REMISE DU TERMINAL DE PAIEMENT (cartes) : reconnue par le MONTANT de l'avis de credit que la banque
@@ -1047,7 +1054,7 @@ def candidats_tpe(lignes: list) -> list:
     out = []
     for ligne in lignes:
         sens = ligne.get("sens") or ("Debit" if _m(ligne.get("debit")) else "Credit")
-        if sens != "Credit" or ligne.get("lien_manuel"):
+        if sens != "Credit" or ligne.get("lien_manuel") or rules.is_reglement_cb(ligne):
             continue
         if detecter(ligne.get("operation"), sens)["regle"] and not credit_de_terminal(ligne.get("operation")):
             continue
@@ -1173,13 +1180,21 @@ def classer_registre(persist: bool = True, _frais: bool = True) -> dict:
     """Reclasse toutes les lignes BIAT du registre. Un arbitrage humain (ignore, lien manuel) n'est
     jamais ecrase : `apply_classifications` saute les lignes ignorees, et une ligne rattachee a la
     main garde son rattachement. -> {mouvements, kpi, maj?}"""
+    from bank_retenue_sync.bank import classify as C
     from bank_retenue_sync.expenses import ordres
 
     lignes = frappe.db.get_all(
         registry.DOCTYPE, filters={"banque": BANQUE}, limit_page_length=0, order_by="date asc, creation asc",
-        fields=["name as cle", "date", "operation", "reference", "debit", "credit", "montant", "sens",
+        fields=["name as cle", "banque", "date", "operation", "reference", "debit", "credit", "montant", "sens",
                 "lien_manuel", "ignore_manuel", "regle"])
     contexte = charger_contexte(lignes)
+    paires = C.apparier_annulations_carte(lignes)
+    if paires:
+        contexte["annulations_cb"] = paires
+        contexte["contexte_cb"] = C.LinkContext(
+            liens_manuels=registry.liens_manuels(BANQUE), pieces_cartes=C.pieces_cartes(paires),
+            je_par_reference={ref: [je["name"] for je in pieces]
+                              for ref, pieces in contexte["ecritures_par_reference"].items()})
     classements = []
     for ligne in lignes:
         # Une écriture de traite en brouillon peut avoir été validée depuis le rattachement.
@@ -1188,7 +1203,7 @@ def classer_registre(persist: bool = True, _frais: bool = True) -> dict:
             if ordre and ordre.type_depense == ordres.TYPE_TRAITE:
                 classements.append(dict(cle=ligne.cle, **ordres.classement_traite(ordre, ordre.journal_entry)))
                 continue
-        if not ligne.lien_manuel:
+        if not ligne.lien_manuel or ligne.cle in paires:
             classements.append(classer_ligne(ligne, contexte))
     kpi = {}
     par_cle = {c["cle"]: c for c in classements}

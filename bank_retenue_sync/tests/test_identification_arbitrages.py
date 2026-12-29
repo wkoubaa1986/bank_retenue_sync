@@ -16,6 +16,7 @@ from __future__ import annotations
 import inspect
 import os
 import unittest
+from unittest.mock import patch
 
 from bank_retenue_sync.api import mouvements as API
 from bank_retenue_sync.bank import classify as C, rules as R
@@ -376,8 +377,13 @@ class TestChequeAnnuleParLaBanque(unittest.TestCase):
         self.assertIn("default: banque_a_corrige ?", js)
 
     def test_une_fenetre_de_dates_cherche_la_paire_dans_tout_le_registre(self):
-        src = inspect.getsource(C.run)
-        self.assertIn("context.annulations = apparier_annulations(registry.registry_as_movements())", src)
+        ctx = C.LinkContext()
+        with patch.object(C.frappe, "get_system_settings", return_value=None), \
+                patch.object(C.registry, "registry_as_movements", return_value=self.lignes()), \
+                patch.object(C, "build_context", return_value=ctx):
+            bilan = C.run(date_from=self.REPRISE["date"], movements=[dict(self.REPRISE)], persist=False)
+        self.assertIn(registry_key(self.ERRONE), ctx.annulations)
+        self.assertEqual(bilan["kpi"]["credit"][C.STATUT_IDENTIFIE]["nb"], 1)
 
 
 def registry_key(m):
