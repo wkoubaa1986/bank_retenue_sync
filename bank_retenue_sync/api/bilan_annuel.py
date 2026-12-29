@@ -137,7 +137,9 @@ def exclure_postes(facture, exclus=None, defaire=0):
 
 def _ranger_choix(imp: dict, facture: str, choix: dict):
     """Garde le choix d'une facture (postes exclus, valeur pour le stock) ; plus rien dedans → la facture est oubliée."""
-    choix = {k: v for k, v in choix.items() if k in ("exclus", "stock") and (k == "exclus" or v)}
+    choix = {k: v for k, v in choix.items() if k in ("exclus", "stock", "formules") and (k == "exclus" or v)}
+    if not choix.get("stock"):
+        choix.pop("formules", None)
     if choix:
         imp[facture] = choix
     else:
@@ -149,7 +151,8 @@ def valoriser_import(facture, valeurs=None, defaire=0):
     """La valeur d'une facture d'import POUR LE STOCK, selon la règle du comptable (`regles.LIGNES_STOCK_IMPORT`).
 
     `valeurs` : {"douane", "maritime", "transitaire", "transport", "dd", "locaux"} en DT hors taxe, tapés par le
-    propriétaire ; leur somme devient la valeur des articles (prix × coefficient). `defaire` : revenir à la valeur
+    propriétaire — un montant ou une formule (« 46 765,484 + 80 000 », `regles.calculer`), gardée pour la relire ;
+    leur somme devient la valeur des articles (prix × coefficient). `defaire` : revenir à la valeur
     tirée de la facture. Les achats ne bougent pas. Rangé dans l'année de la facture.
     """
     _acces()
@@ -162,19 +165,22 @@ def valoriser_import(facture, valeurs=None, defaire=0):
     choix = imp.get(facture) or {}
     if cint(defaire):
         choix.pop("stock", None)
+        choix.pop("formules", None)
     else:
-        stock = {}
+        stock, formules = {}, {}
         for cle, nom in R.LIGNES_STOCK_IMPORT:
-            texte = valeurs.get(cle)
-            if texte in (None, ""):
+            texte = str(valeurs.get(cle) or "").strip()
+            if not texte:
                 continue
-            montant = R.nombre(texte)
+            montant = R.calculer(texte)
             if montant is None or montant < 0:
-                frappe.throw("« %s » : montant illisible ou négatif." % nom)
+                frappe.throw("« %s » : montant ou formule illisible, ou résultat négatif." % nom)
             stock[cle] = round(montant, 3)
+            if R.nombre(texte) is None:
+                formules[cle] = texte[:200]             # une vraie formule : on la garde pour la relire
         if not R.valeur_stock_import(stock):
             frappe.throw("Tapez au moins la valeur en douane.")
-        choix["stock"] = stock
+        choix["stock"], choix["formules"] = stock, formules
     _ranger_choix(imp, facture, choix)
     L.enregistrer(annee, imports=imp)
     return True

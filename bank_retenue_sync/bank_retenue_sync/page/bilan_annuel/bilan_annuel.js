@@ -547,6 +547,8 @@ class BilanAnnuel {
     const lignes = [["douane", __("Valeur en douane")], ["maritime", __("Transport maritime")], ["transitaire", __("Transitaire")],
       ["transport", __("Transport")], ["dd", __("Droits de douane (DD)")], ["locaux", __("Frais locaux")]];
     const valeur = (k) => (saisi ? i.stock[k] : i.propose[k]);
+    // Le texte du champ : la formule tapée si c'en était une, sinon le montant.
+    const texte = (k) => (saisi && (i.formules || {})[k]) || (valeur(k) != null ? ba_dt(valeur(k)) : "");
     return `<div class="ba-import" data-facture="${ba_esc(i.facture)}" data-ht="${i.ht}">
       <div class="tete"><span class="nom">${ba_esc(i.fournisseur)}</span>
         <span><a href="/app/purchase-invoice/${encodeURIComponent(i.facture)}" target="_blank">${ba_esc(i.facture)}</a> · ${ba_jour(i.date)} · ${__("{0} lignes d’articles", [i.articles])}</span></div>
@@ -557,10 +559,11 @@ class BilanAnnuel {
         : `<span class="ba-pastille en_attente">${__("{0} de postes non comptés retirés · valeur des articles : {1} (prix × {2})", [ba_dt(i.perso), ba_dt(i.valeur), ba_qte(i.coefficient)])}</span>`}</span></div>
       <details class="ba-valeur-stock" style="margin-top:8px" ${saisi ? "open" : ""}>
         <summary style="cursor:pointer;font-weight:600">${__("Valeur pour le stock, selon le comptable")}</summary>
-        <div class="ba-note" style="margin:6px 0">${__("Tapez les montants hors taxe, en dinars : leur somme devient la valeur des articles de cette facture dans le stock. La valeur en douane et les droits de douane se lisent sur la déclaration en douane. Les achats ne changent pas.")}
+        <div class="ba-note" style="margin:6px 0">${__("Tapez les montants hors taxe, en dinars — ou une formule, calculée pour vous : « 46 765,484 + 80 000 », « 8800 * 3,39 », « (1200 + 300) / 2 ». Leur somme devient la valeur des articles de cette facture dans le stock. La valeur en douane et les droits de douane se lisent sur la déclaration en douane. Les achats ne changent pas.")}
           ${saisi ? "" : Object.keys(i.propose).length ? __("Les montants déjà remplis sont proposés d’après les postes de la facture : vérifiez-les.") : ""}</div>
-        ${lignes.map(([k, nom]) => `<label class="lg"><span style="min-width:200px">${nom}</span>
-          <input type="text" inputmode="decimal" class="form-control input-sm ba-vs" data-cle="${k}" style="width:150px;text-align:right" value="${valeur(k) != null ? ba_dt(valeur(k)) : ""}"></label>`).join("")}
+        ${lignes.map(([k, nom]) => `<label class="lg" style="align-items:center"><span style="min-width:200px">${nom}</span>
+          <input type="text" class="form-control input-sm ba-vs" data-cle="${k}" style="width:300px;text-align:right" value="${ba_esc(texte(k))}">
+          <span class="ba-vs-res" style="min-width:140px;font-weight:600">${saisi && (i.formules || {})[k] ? "= " + ba_dt(valeur(k)) : ""}</span></label>`).join("")}
         <div class="pied"><span>${__("Valeur des articles")}</span> <b class="ba-vs-somme">–</b> <span class="text-muted ba-vs-coef"></span>
           <button type="button" class="btn btn-primary btn-sm" data-action="valoriser">${__("Enregistrer")}</button>
           ${saisi ? `<button type="button" class="btn btn-default btn-sm" data-action="devaloriser">↩ ${__("Revenir à la valeur de la facture")}</button>` : ""}</div>
@@ -571,15 +574,42 @@ class BilanAnnuel {
       </details></div>`;
   }
 
-  // « 1 234,500 » tapé à la française → nombre ; vide → null.
-  lire_montant(texte) {
-    const t = String(texte || "").replace(/[\s\u202f\u00a0]/g, "").replace(",", ".");
-    return t === "" || isNaN(+t) ? null : +t;
+  // Un montant ou une formule tapés à la française : « 1 234,500 », « 46 765,484 + 80 000 », « 8800 * 3,39 ».
+  // Même lecture que `regles.calculer` côté serveur, signe par signe (rien n'est exécuté). Vide → null, illisible → NaN.
+  calculer(texte) {
+    let t = String(texte || "").replace(/[\s\u202f\u00a0]/g, "").replace(/^=+/, "").replace(/[×xX]/g, "*").replace(/÷/g, "/").replace(/[−–]/g, "-");
+    if (t === "") return null;
+    const jetons = t.match(/\d[\d.,]*|[-+*\/()]/g) || [];
+    if (jetons.join("") !== t) return NaN;
+    const nombre = (j) => {
+      const v = j.includes(",") && j.includes(".") ? (j.lastIndexOf(",") > j.lastIndexOf(".") ? j.replace(/\./g, "").replace(",", ".") : j.replace(/,/g, "")) : j.replace(",", ".");
+      return /^\d+(\.\d*)?$/.test(v) ? +v : NaN;
+    };
+    let i = 0;
+    const facteur = () => {
+      const j = jetons[i++];
+      if (j === undefined) return NaN;
+      if (j === "-") return -facteur();
+      if (j === "+") return facteur();
+      if (j === "(") { const v = somme(); return jetons[i++] === ")" ? v : NaN; }
+      return nombre(j);
+    };
+    const produit = () => { let v = facteur(); while (jetons[i] === "*" || jetons[i] === "/") { const op = jetons[i++], d = facteur(); v = op === "*" ? v * d : v / d; } return v; };
+    const somme = () => { let v = produit(); while (jetons[i] === "+" || jetons[i] === "-") { const op = jetons[i++], d = produit(); v = op === "+" ? v + d : v - d; } return v; };
+    const v = somme();
+    return i === jetons.length && isFinite(v) ? Math.round(v * 1000) / 1000 : NaN;
   }
 
   somme_valeur_stock($bloc) {
-    let somme = 0, saisi = false;
-    $bloc.find(".ba-vs").each((_, e) => { const n = this.lire_montant($(e).val()); if (n != null) { somme += n; saisi = true; } });
+    let somme = 0, saisi = false, illisible = false;
+    $bloc.find(".ba-vs").each((_, e) => {
+      const brut = $(e).val(), n = this.calculer(brut), $res = $(e).closest("label").find(".ba-vs-res");
+      if (n == null) return $res.text("");
+      if (isNaN(n) || n < 0) { illisible = true; return $res.html(`<span style="color:#b91c1c">${__("illisible")}</span>`); }
+      $res.text(/[-+*\/()×xX÷]/.test(String(brut).replace(/^\s*=/, "")) ? "= " + ba_dt(n) : "");   // le résultat, seulement pour une formule
+      somme += n; saisi = true;
+    });
+    $bloc.find('[data-action="valoriser"]').prop("disabled", illisible);
     const ht = parseFloat($bloc.attr("data-ht")) || 0;
     $bloc.find(".ba-vs-somme").text(saisi ? ba_dt(somme) : "–");
     $bloc.find(".ba-vs-coef").text(saisi && ht ? __("prix × {0}", [ba_qte(somme / ht)]) : "");

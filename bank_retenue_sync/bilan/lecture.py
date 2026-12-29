@@ -145,7 +145,8 @@ def choix_postes(noms) -> dict:
             x["exclu"] = x["id"] in ids
         total, tva = R.retrait(ps, ids)
         resultat[nom] = {"postes": ps, "exclus": ids, "choisi": choix is not None, "import": est_import,
-                         "retire": total, "retire_tva": tva, "stock": (regl[f.annee].get(nom) or {}).get("stock") or {}}
+                         "retire": total, "retire_tva": tva, "stock": (regl[f.annee].get(nom) or {}).get("stock") or {},
+                         "formules": (regl[f.annee].get(nom) or {}).get("formules") or {}}
     return resultat
 
 
@@ -589,7 +590,7 @@ def imports(annee) -> list:
                          "ht": round(ht, 3), "tva": round(flt(f.base_total_taxes_and_charges), 3),
                          "ttc": round(flt(f.base_grand_total), 3), "articles": cint(f.lignes), "lignes": c["postes"],
                          "perso": c["retire"], "choisi": c["choisi"], "import": c["import"],
-                         "stock": c["stock"], "comptable": comptable, "propose": R.proposer_stock_import(c["postes"]),
+                         "stock": c["stock"], "formules": c["formules"], "comptable": comptable, "propose": R.proposer_stock_import(c["postes"]),
                          "coefficient": round(R.coefficient_import(ht, valeur) if abs(retire) > R.CENTIME else 1.0, 6),
                          "valeur": round(valeur if abs(retire) > R.CENTIME else ht, 3)})
     return resultat

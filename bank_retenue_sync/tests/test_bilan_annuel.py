@@ -319,6 +319,17 @@ class TestStock(unittest.TestCase):
                   {"libelle": "Pret Garantie", "montant": 80000.0, "tva": False}]
         self.assertEqual(R.proposer_stock_import(postes), {"maritime": 26509.15, "transitaire": 2534.34, "transport": 691.0})
 
+    def test_un_montant_tape_comme_une_formule(self):
+        self.assertEqual(R.calculer("46 765,484 + 80 000"), 126765.484)
+        self.assertEqual(R.calculer("= 8800 * 3,39"), 29832.0)
+        self.assertEqual(R.calculer("8800 x 3,39"), 29832.0)                        # « x » et « × » pour multiplier
+        self.assertEqual(R.calculer("(1200 + 300) / 2 - 50"), 700.0)
+        self.assertEqual(R.calculer("2 + 3 * 4"), 14.0)                             # la multiplication d'abord
+        self.assertEqual(R.calculer("1 234,500"), 1234.5)                           # un nombre seul marche toujours
+        self.assertEqual(R.calculer("-5 + 20"), 15.0)
+        for illisible in ("", None, "abc", "12 +", "(3 + 4", "5 / 0", "2 ** 3", "__import__('os')", "3 4)"):
+            self.assertIsNone(R.calculer(illisible), illisible)
+
     def test_coefficient_d_import(self):
         self.assertEqual(R.coefficient_import(200000, 150000), 0.75)             # l'exemple du propriétaire
         self.assertEqual(R.coefficient_import(200000, None), 1.0)                # rien de retenu = valeur de la facture

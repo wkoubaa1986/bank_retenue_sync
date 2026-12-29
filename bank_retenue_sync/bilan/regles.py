@@ -478,6 +478,69 @@ def lire_stock_initial(texte: str, connus=None) -> dict:
     return {"lignes": lignes, "refus": refus}
 
 
+def calculer(texte):
+    """Un montant tapé comme une formule : « 46 765,484 + 80 000 », « = 8800 * 3,39 », « (1200 + 300) / 2 ».
+
+    Additions, soustractions, multiplications (*, x, ×), divisions (/, ÷) et parenthèses ; un nombre seul marche
+    aussi. Rend le résultat, ou None si le texte est vide ou illisible. Rien n'est exécuté : la formule est lue
+    signe par signe.
+    """
+    t = str(texte if texte is not None else "").replace("\u202f", "").replace("\xa0", "").replace(" ", "").lstrip("=")
+    for a, b in (("×", "*"), ("x", "*"), ("X", "*"), ("÷", "/"), ("−", "-"), ("–", "-")):
+        t = t.replace(a, b)
+    jetons = re.findall(r"\d[\d.,]*|[-+*/()]", t)
+    if not jetons or "".join(jetons) != t:
+        return None
+    i = 0
+
+    def facteur():
+        nonlocal i
+        if i >= len(jetons):
+            raise ValueError
+        j = jetons[i]
+        i += 1
+        if j == "-":
+            return -facteur()
+        if j == "+":
+            return facteur()
+        if j == "(":
+            v = somme()
+            if i >= len(jetons) or jetons[i] != ")":
+                raise ValueError
+            i += 1
+            return v
+        v = nombre(j)
+        if v is None:
+            raise ValueError
+        return v
+
+    def produit():
+        nonlocal i
+        v = facteur()
+        while i < len(jetons) and jetons[i] in "*/":
+            op = jetons[i]
+            i += 1
+            d = facteur()
+            v = v * d if op == "*" else v / d
+        return v
+
+    def somme():
+        nonlocal i
+        v = produit()
+        while i < len(jetons) and jetons[i] in "+-":
+            op = jetons[i]
+            i += 1
+            d = produit()
+            v = v + d if op == "+" else v - d
+        return v
+
+    try:
+        v = somme()
+    except (ValueError, ZeroDivisionError):
+        return None
+    return round(v, 3) if i == len(jetons) else None
+
+
 # Règle du comptable (29/12/2026) : pour le STOCK, un import vaut ce que la douane a retenu, plus le transport
 # maritime, le transitaire, le transport, les droits de douane et les frais locaux — rien d'autre.
 LIGNES_STOCK_IMPORT = (("douane", "Valeur en douane"), ("maritime", "Transport maritime"), ("transitaire", "Transitaire"),
