@@ -101,11 +101,17 @@ def combler_negatifs(annee, defaire=0):
 
 
 @frappe.whitelist()
-def rapprocher_stock_initial(annee, defaire=0):
+def rapprocher_stock_initial(annee, defaire=0, vise=None, annee_visee=None):
     """Recompose le stock initial saisi pour que le bilan finisse l'année près des quantités d'ERPNext, sans changer sa
-    valeur totale (ou remet la saisie telle quelle : `defaire`). N'écrit rien dans ERPNext."""
+    valeur totale (ou remet la saisie telle quelle : `defaire`). `vise` : le stock final voulu pour `annee_visee` — seule
+    la part du rapprochement qui y mène est appliquée. N'écrit rien dans ERPNext."""
     _acces()
-    return L.rapprocher_initial(annee, defaire=bool(cint(defaire)))
+    montant = None
+    if not cint(defaire) and str(vise or "").strip():
+        montant = R.calculer(str(vise))
+        if montant is None or montant <= 0:
+            frappe.throw("Stock final visé illisible.")
+    return L.rapprocher_initial(annee, defaire=bool(cint(defaire)), vise=montant, annee_visee=annee_visee)
 
 
 @frappe.whitelist()

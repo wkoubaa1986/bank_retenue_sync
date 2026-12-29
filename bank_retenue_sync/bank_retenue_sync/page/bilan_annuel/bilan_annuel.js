@@ -56,7 +56,7 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="stock-initial"]', () => this.saisir_stock_initial());
     this.$root.on("click", '[data-action="combler"]', () => this.combler(false));
     this.$root.on("click", '[data-action="decombler"]', () => this.combler(true));
-    this.$root.on("click", '[data-action="rapprocher"]', (ev) => this.rapprocher($(ev.currentTarget).attr("data-defaire") === "1"));
+    this.$root.on("click", '[data-action="rapprocher"]', (ev) => this.rapprocher($(ev.currentTarget).attr("data-defaire") === "1", $(ev.currentTarget).attr("data-depart")));
     this.$root.on("click", '[data-action="inventaire"]', (ev) => this.decider_inventaire($(ev.currentTarget).attr("data-piece"), $(ev.currentTarget).attr("data-choix")));
     this.$root.on("click", '[data-action="compter-ecarts"]', (ev) => this.compter_ecarts($(ev.currentTarget).attr("data-compter") === "1"));
     this.$root.on("click", '[data-action="compter-trouves"]', (ev) => this.compter_trouves($(ev.currentTarget).attr("data-expliques") === "1"));
@@ -499,11 +499,12 @@ class BilanAnnuel {
         <button type="button" class="btn btn-primary btn-sm" data-action="stock-initial">📋 ${sans_initial ? __("Saisir le stock initial") : reporte ? __("Saisir un autre stock initial pour {0}", [this.annee]) : __("Modifier le stock initial")}</button>
         ${!sans_initial && (t.negatifs || t.sans_valeur) ? `<button type="button" class="btn btn-default btn-sm" data-action="combler">➕ ${__("Combler les négatifs")}</button>` : ""}
         ${aj.articles ? `<button type="button" class="btn btn-default btn-sm" data-action="decombler">↩ ${__("Retirer les ajouts")}</button>` : ""}
-        ${sans_initial ? "" : d.initial.rapproche ? `<button type="button" class="btn btn-default btn-sm" data-action="rapprocher" data-defaire="1">↩ ${__("Remettre mon stock initial saisi")}</button>`
-          : `<button type="button" class="btn btn-default btn-sm" data-action="rapprocher" data-defaire="0">🎯 ${__("Rapprocher des quantités d’ERPNext")}</button>`}
+        ${sans_initial ? "" : `<button type="button" class="btn btn-default btn-sm" data-action="rapprocher" data-defaire="0" data-depart="${d.initial.depart}">🎯 ${d.initial.rapproche ? __("Changer le rapprochement") : __("Rapprocher des quantités d’ERPNext")}</button>`}
+        ${!sans_initial && d.initial.rapproche ? `<button type="button" class="btn btn-default btn-sm" data-action="rapprocher" data-defaire="1">↩ ${__("Remettre mon stock initial saisi")}</button>` : ""}
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="stock">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      ${d.initial.rapproche ? `<div class="ba-note">🎯 ${__("Stock initial de {0} recomposé pour que le bilan finisse {1} près des quantités d’ERPNext : {2} unités en moins sur {3} articles ({4} au coût saisi). Sa valeur totale ne change pas ({5}) : le coût de chaque article qui reste monte de {6} %. Votre saisie est gardée : « Remettre mon stock initial saisi » la rend telle quelle.", [d.initial.depart, d.initial.rapproche, ba_qte(aj.retire_qty), aj.retire_articles, ba_dt(aj.retire_valeur), ba_dt(aj.saisi), String(Math.round(((aj.coefficient || 1) - 1) * 1000) / 10).replace(".", ",")])}</div>` : ""}
+      ${d.initial.rapproche ? `<div class="ba-note">🎯 ${__("Stock initial de {0} recomposé pour que le bilan finisse {1} près des quantités d’ERPNext : {2} unités en moins sur {3} articles ({4} au coût saisi). Sa valeur totale ne change pas ({5}) : le coût de chaque article qui reste monte de {6} %. Votre saisie est gardée : « Remettre mon stock initial saisi » la rend telle quelle.", [d.initial.depart, d.initial.rapproche, ba_qte(aj.retire_qty), aj.retire_articles, ba_dt(aj.retire_valeur), ba_dt(aj.saisi), String(Math.round(((aj.coefficient || 1) - 1) * 1000) / 10).replace(".", ",")])}
+        ${(d.initial.rapproche_detail || {}).vise ? `<b>${__("Vous avez visé un stock final {0} de {1} : {2} % du rapprochement sont appliqués.", [d.initial.rapproche_detail.annee_visee, ba_dt(d.initial.rapproche_detail.vise), String(Math.round(d.initial.rapproche_detail.part * 1000) / 10).replace(".", ",")])}</b>` : ""}</div>` : ""}
       ${aj.articles && !d.initial.rapproche ? `<div class="ba-note">➕ ${__("Pour qu’aucun article ne finisse en négatif, {0} articles ont été ajoutés au stock initial de {1}, pour {2}. Le total de votre inventaire ne change pas ({3}) : la valeur de chaque article saisi baisse de {4} % pour absorber ces ajouts. « Retirer les ajouts » remet tout comme avant.", [aj.articles, d.initial.depart, ba_dt(aj.valeur), ba_dt(aj.saisi), String(Math.round((aj.taux || 0) * 100000) / 1000).replace(".", ",")])}</div>` : ""}
       <div class="ba-note">${__("Stock calculé d’après les factures, pas un inventaire : entrées = factures d’achat, sorties = factures de vente.")}
         ${__("{0} lignes d’articles et {1} lignes d’ensembles sorties par leurs composants", [s.lignes_stock, s.lignes_ensemble])}${sources ? ` (${sources})` : ""}.
@@ -708,16 +709,24 @@ class BilanAnnuel {
     });
   }
 
-  rapprocher(defaire) {
-    const question = defaire ? __("Remettre le stock initial tel que vous l’avez saisi ?")
-      : __("Recomposer le stock initial pour que le bilan finisse {0} près des quantités d’ERPNext ? Pour chaque article que le bilan garde en trop, le surplus est retiré du stock initial, sans créer de négatif. La valeur totale du stock initial ne change pas : le coût des articles qui restent monte d’autant, donc le coût des ventes aussi. Votre saisie est gardée et se remet d’un clic.", [this.annee]);
-    frappe.confirm(question, async () => {
-      const r = (await frappe.call({ method: BA_API + "rapprocher_stock_initial", args: { annee: this.annee, defaire: defaire ? 1 : 0 }, freeze: true, freeze_message: __("Calcul…") })).message;
+  rapprocher(defaire, depart) {
+    const envoyer = async (args) => {
+      const r = (await frappe.call({ method: BA_API + "rapprocher_stock_initial", args: { annee: this.annee, ...args }, freeze: true, freeze_message: __("Calcul…") })).message;
+      const pour_cent = (p) => String(Math.round(p * 1000) / 10).replace(".", ",");
       frappe.show_alert({ indicator: "green", message: defaire ? __("Stock initial remis comme saisi.")
-        : __("Fin {0} : le bilan passe de {1} à {2} unités ; ERPNext en a {3}.", [r.annee, ba_qte(r.avant), ba_qte(r.apres), ba_qte(r.erpnext)]) }, 12);
+        : (r.vise ? __("Stock final {0} : {1} (visé {2}), avec {3} % du rapprochement.", [r.annee_visee, ba_dt(r.atteint), ba_dt(r.vise), pour_cent(r.part)]) + " " : "")
+          + __("Fin {0} : le bilan passe de {1} à {2} unités ; ERPNext en a {3}.", [r.annee, ba_qte(r.avant), ba_qte(r.apres), ba_qte(r.erpnext)]) }, 15);
       this.cache = {};
       this.aller(this.onglet);
-    });
+    };
+    if (defaire) return frappe.confirm(__("Remettre le stock initial tel que vous l’avez saisi ?"), () => envoyer({ defaire: 1 }));
+    const annees = [];
+    for (let a = +(depart || this.annee); a <= +this.annee; a++) annees.push(String(a));
+    frappe.prompt([
+      { fieldtype: "HTML", options: `<div class="text-muted" style="margin-bottom:10px">${__("Pour chaque article que le bilan garde en trop fin {0} face à ERPNext, le surplus est retiré du stock initial, sans créer de négatif. La valeur totale du stock initial ne change pas : le coût des articles qui restent monte d’autant, donc le coût des ventes aussi. Votre saisie est gardée et se remet d’un clic.", [this.annee])}</div>` },
+      { fieldname: "vise", fieldtype: "Data", label: __("Stock final visé (vide : tout le rapprochement)"), description: __("Par exemple 330000 : seule la part du rapprochement qui mène à ce stock final est appliquée.") },
+      { fieldname: "annee_visee", fieldtype: "Select", label: __("Stock final de l’année"), options: annees.join("\n"), default: String(this.annee) },
+    ], (v) => envoyer({ defaire: 0, vise: v.vise || "", annee_visee: v.annee_visee }), __("Rapprocher des quantités d’ERPNext"), __("Appliquer"));
   }
 
   async detail_article($ligne) {

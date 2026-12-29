@@ -13,8 +13,10 @@ Trois sujets, un par onglet de l'écran :
 """
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
+import zlib
 
 # Règle du propriétaire (28/12/2026) : dans une VENTE un avoir compte comme des espèces — pas de colonne « avoir ».
 COLONNES_VENTE = ("especes", "cheque", "traite", "virement", "carte", "retenue", "autre")
@@ -1024,6 +1026,23 @@ def rapprocher_initial(lignes: list, finales: list, cible: dict) -> dict:
             ecart = min([ecart, q] + [max(f.get(code, 0.0), 0.0) for f in finales])
         if abs(ecart) > 1e-6:
             res[code] = round(ecart, 6)
+    return res
+
+
+def doser(retraits: dict, part: float) -> dict:
+    """Une part (0 à 1) des retraits de `rapprocher_initial` : de quoi viser un stock final plutôt que tout le
+    rapprochement. Un retrait en unités entières reste en unités entières ; chaque article bascule d'une unité à son
+    propre seuil (tiré de son code, toujours le même) : le total suit la part pas à pas, sans à-coup."""
+    part = min(max(float(part), 0.0), 1.0)
+    res = {}
+    for code, q in retraits.items():
+        if abs(q - round(q)) <= 1e-9:
+            seuil = (zlib.crc32(str(code).encode()) % 997) / 997.0
+            r = math.copysign(math.floor(abs(q) * part + seuil), q)
+        else:
+            r = round(q * part, 3)
+        if abs(r) > 1e-6:
+            res[code] = r
     return res
 
 

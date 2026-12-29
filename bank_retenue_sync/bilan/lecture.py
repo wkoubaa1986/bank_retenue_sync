@@ -1095,17 +1095,25 @@ def quantites_erpnext(fin) -> dict:
         where s.is_cancelled = 0 group by s.item_code""", (fin,))}
 
 
-def initial_rapproche(depart):
-    """L'année sur laquelle le stock initial de `depart` a été rapproché d'ERPNext, ou None."""
+def initial_rapproche(depart, detail: bool = False):
+    """L'année sur laquelle le stock initial de `depart` a été rapproché d'ERPNext, ou None. `detail` : la marque
+    entière ({"annee", "part", "vise", "annee_visee"})."""
     if not depart:
         return None
-    return next((cint(c.get("annee")) for c in reglages(depart)["transformations"] if c.get("regle") == REGLE_INITIAL_RAPPROCHE), None)
+    marque = next((c for c in reglages(depart)["transformations"] if c.get("regle") == REGLE_INITIAL_RAPPROCHE), None)
+    if detail or not marque:
+        return marque
+    return cint(marque.get("annee"))
 
 
-def rapprocher_initial(annee, defaire: bool = False) -> dict:
+def rapprocher_initial(annee, defaire: bool = False, vise=None, annee_visee=None) -> dict:
     """Recompose le stock initial saisi pour que le bilan finisse `annee` près des quantités d'ERPNext, sans changer
     son total (`regles.rapprocher_initial`, `regles.absorber_ajouts`). La saisie n'est pas perdue : chaque ligne garde
-    sa quantité et porte seulement ce qu'on lui ôte (`retire`) ; `defaire` retire ces marques."""
+    sa quantité et porte seulement ce qu'on lui ôte (`retire`) ; `defaire` retire ces marques.
+
+    `vise` : le stock final voulu pour `annee_visee` (une année de la chaîne, par défaut `annee`) — on n'applique alors
+    que la part du rapprochement qui y mène (`regles.doser`), cherchée par dichotomie ; hors d'atteinte, la part est
+    0 ou 1 et le compte rendu dit ce qui est atteint."""
     annee = cint(annee)
     _lignes, origine = stock_initial(annee)
     depart = origine["depart"]
@@ -1117,25 +1125,53 @@ def rapprocher_initial(annee, defaire: bool = False) -> dict:
         enregistrer(depart, stock_initial=saisi, transformations=marques)
         return {"depart": depart, "defait": True}
     corr = correspondances()
-    lignes, finales = R.absorber_ajouts(saisi)[0], []
-    for a in range(depart, annee + 1):
-        v = _valoriser(lignes, _mouvements(a), corr)
-        finales.append({l["item_code"]: l["qty_finale"] for l in v["lignes"]})
-        lignes = R.reporter(v["lignes"])
+    mouvements = {a: _mouvements(a) for a in range(depart, annee + 1)}
+
+    def chaine(liste, jusqu):
+        lignes, res = R.absorber_ajouts(liste)[0], []
+        for a in range(depart, jusqu + 1):
+            res.append(_valoriser(lignes, mouvements[a], corr))
+            lignes = R.reporter(res[-1]["lignes"])
+        return res
+
+    finales = [{l["item_code"]: l["qty_finale"] for l in v["lignes"]} for v in chaine(saisi, annee)]
     fin = min(getdate(bornes(annee)[1]), getdate())
     cible = quantites_erpnext(fin)
-    nouveau = R.poser_retraits(saisi, R.rapprocher_initial(saisi, finales, cible))
+    plein = R.rapprocher_initial(saisi, finales, cible)
+    part, marque = 1.0, {"regle": REGLE_INITIAL_RAPPROCHE, "annee": annee}
+    if vise is not None:
+        vise, annee_visee = flt(vise), cint(annee_visee or annee)
+        if not depart <= annee_visee <= annee:
+            frappe.throw("L'année visée doit être entre %s et %s." % (depart, annee))
+
+        def final(p):
+            return chaine(R.poser_retraits(saisi, R.doser(plein, p)), annee_visee)[-1]["totaux"]["valeur_finale"]
+
+        bas, haut = 1.0, 0.0                      # plus la part est grande, plus le stock final est bas
+        if vise >= final(haut):
+            part = haut
+        elif vise <= final(bas):
+            part = bas
+        else:
+            for _tour in range(22):
+                milieu = (bas + haut) / 2
+                if final(milieu) > vise:
+                    haut = milieu
+                else:
+                    bas = milieu
+            part = min((bas, haut), key=lambda p: abs(final(p) - vise))
+        marque.update(part=round(part, 6), vise=round(vise, 3), annee_visee=annee_visee)
+    nouveau = R.poser_retraits(saisi, R.doser(plein, part))
     info = R.absorber_ajouts(nouveau)[1]
-    enregistrer(depart, stock_initial=nouveau, transformations=marques + [{"regle": REGLE_INITIAL_RAPPROCHE, "annee": annee}])
-    v = None
-    lignes = stock_initial(depart)[0]
-    for a in range(depart, annee + 1):
-        v = _valoriser(lignes, _mouvements(a), corr)
-        lignes = R.reporter(v["lignes"])
-    return {"depart": depart, "annee": annee, "date": str(fin), **info,
+    enregistrer(depart, stock_initial=nouveau, transformations=marques + [marque])
+    apres = chaine(nouveau, annee)
+    return {"depart": depart, "annee": annee, "date": str(fin), **info, "part": round(part, 6),
+            "vise": marque.get("vise"), "annee_visee": marque.get("annee_visee"),
+            "atteint": apres[marque["annee_visee"] - depart]["totaux"]["valeur_finale"] if marque.get("annee_visee") else None,
+            "finals": {str(depart + i): v["totaux"]["valeur_finale"] for i, v in enumerate(apres)},
             "avant": round(sum(max(q, 0.0) for q in finales[-1].values()), 3),
-            "apres": round(sum(max(l["qty_finale"], 0.0) for l in v["lignes"]), 3),
-            "erpnext": round(sum(max(q, 0.0) for q in cible.values()), 3), "negatifs": v["totaux"]["negatifs"]}
+            "apres": round(sum(max(l["qty_finale"], 0.0) for l in apres[-1]["lignes"]), 3),
+            "erpnext": round(sum(max(q, 0.0) for q in cible.values()), 3), "negatifs": apres[-1]["totaux"]["negatifs"]}
 
 
 def stock(annee, article: str | None = None) -> dict:
@@ -1211,6 +1247,7 @@ def stock(annee, article: str | None = None) -> dict:
         "initial": {"articles": len({l["item_code"] for l in initial}),
                     "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3), **origine,
                     "rapproche": initial_rapproche(origine["depart"]),
+                    "rapproche_detail": initial_rapproche(origine["depart"], detail=True),
                     "ajouts": {"articles": len(ajouts), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in ajouts), 3),
                                **({k: v for k, v in R.absorber_ajouts(reglages(origine["depart"])["stock_initial"])[1].items() if k != "ajouts"}
                                   if origine["depart"] else {})}},

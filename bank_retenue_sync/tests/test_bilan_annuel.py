@@ -593,6 +593,21 @@ class TestStock(unittest.TestCase):
         self.assertEqual(R.absorber_ajouts(saisi), (saisi, {"taux": 0.0, "coefficient": 1.0, "saisi": 2150.0, "ajouts": 0.0,
                                                             "retire_qty": 0.0, "retire_valeur": 0.0, "retire_articles": 0}))
 
+    def test_rapprochement_dose(self):
+        """Viser un stock final : une part seulement des retraits, en unités entières quand le retrait l'est."""
+        plein = {"A": 60.0, "B": 10.0, "C": -4.0, "M": 12.5, "P": 1.0}
+        self.assertEqual(R.doser(plein, 1), plein)
+        self.assertEqual(R.doser(plein, 0), {})
+        d = R.doser(plein, 0.84)
+        self.assertEqual(d["M"], 10.5, "une quantité à virgule suit la part")
+        self.assertTrue(all(d[c] == int(d[c]) and abs(d[c] - plein[c] * 0.84) < 1 for c in "ABC"), d)
+        gros = {"X%d" % i: 3.0 for i in range(600)}
+        sommes = [sum(R.doser(gros, p / 100).values()) for p in range(0, 101)]
+        self.assertEqual(sommes, sorted(sommes), "plus la part monte, plus on retire")
+        self.assertLess(max(y - x for x, y in zip(sommes, sommes[1:])), 60, "sans à-coup : 600 articles de 3 ne basculent pas ensemble")
+        self.assertLess(abs(sommes[84] - 1800 * 0.84), 40)
+        self.assertEqual(R.doser(plein, 7), plein, "jamais plus que tout le rapprochement")
+
     def test_stock_initial_rapproche_article_vide(self):
         """Un article entièrement retiré quitte la liste ; ajouts et retraits tiennent ensemble dans le même total."""
         lignes, info = R.absorber_ajouts([{"item_code": "A", "qty": 10, "valeur": 10, "retire": 10.0},
