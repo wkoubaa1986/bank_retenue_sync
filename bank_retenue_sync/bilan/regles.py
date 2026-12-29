@@ -586,7 +586,8 @@ def composants(qty: float, composition: list, pour: float = 1.0) -> list:
 
 
 def valoriser(initial: list, entrees: list, sorties: list, transformations: list | None = None,
-              ecarts: list | None = None, correspondances: list | None = None, valeurs: dict | None = None) -> dict:
+              ecarts: list | None = None, correspondances: list | None = None, valeurs: dict | None = None,
+              gains: bool = True) -> dict:
     """Le stock d'après les factures, article par article.
 
     `initial` : [{"item_code", "qty", "valeur" (unitaire)}] ; `entrees` : [{"item_code", "qty", "montant"}] (lignes de
@@ -607,6 +608,11 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
       aucun coût (une machine montée, jamais achetée) prend la valeur que le propriétaire lui a fixée (`valeurs` :
       {article: valeur unitaire}), sinon celle d'ERPNext — il est alors signalé (alerte « a_verifier », liste
       `sans_cout`) tant qu'on n'a dit ni d'où il vient ni ce qu'il vaut.
+
+    `gains` faux (choix du propriétaire : « ne compter un article trouvé en plus que s'il est expliqué ») : ce qu'une
+    correspondance n'explique pas et dont il n'a pas fixé la valeur entre en QUANTITÉ seulement, sans valeur. Aucun
+    gain n'est donc montré à l'inventaire ; il apparaît à la vente (l'article coûte moins cher à l'unité). Ce qui
+    n'est pas compté est rendu à part (`non_comptes`, `totaux["trouves_non_comptes"]`).
 
     Coût moyen de l'année = valeur (initiale + achats + transformations + écarts) / quantité de même.
     """
@@ -689,7 +695,7 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
                            "qty_vers": round(fois * q_vers, 6), "valeur": round(v, 3)})
     manquants = trouves = 0.0
     n_manquants = n_trouves = 0
-    sans_cout, fixees = [], []
+    sans_cout, fixees, non_comptes = [], [], []
     for code in sorted(reste):
         q = -reste[code]
         if q <= 1e-6:
@@ -708,21 +714,27 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
         dispo = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"]
         valeur = x["valeur_initiale"] + x["valeur_entree"] + x["valeur_transfo"] + x["valeur_ecart"]
         base = x["qty_initiale"] + x["qty_entree"]
+        compte = gains
         if dispo > 1e-9 and valeur > 1e-9:
             cout = valeur / dispo
         elif base > 1e-9 and x["valeur_initiale"] + x["valeur_entree"] > 1e-9:
             cout = (x["valeur_initiale"] + x["valeur_entree"]) / base
         elif code in (valeurs or {}):
             cout = max(float(valeurs[code] or 0), 0.0)
+            compte = True          # il a dit ce que l'article vaut : c'est une explication
             fixees.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
         else:
             cout = valeur_erp.get(code, 0.0)
             x["a_verifier"] = True
-            sans_cout.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
+            sans_cout.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3),
+                              "compte": compte})
         x["qty_ecart"] += q
+        n_trouves += 1
+        if not compte:
+            non_comptes.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
+            continue
         x["valeur_ecart"] += q * cout
         trouves += q * cout
-        n_trouves += 1
 
     lignes = []
     tot = {"valeur_initiale": 0.0, "valeur_entree": 0.0, "valeur_transfo": 0.0, "valeur_ecart": 0.0, "cout_sorties": 0.0,
@@ -760,8 +772,52 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     tot["pertes"] = round(pertes, 3)
     tot["manquants"], tot["trouves"] = round(manquants, 3), round(trouves, 3)
     tot["articles_manquants"], tot["articles_trouves"] = n_manquants, n_trouves
-    tot["trouves_sans_cout"] = round(sum(l["montant"] for l in sans_cout), 3)
-    return {"lignes": lignes, "totaux": tot, "sans_cout": sans_cout, "fixees": fixees, "correspondances": appliquees}
+    tot["trouves_sans_cout"] = round(sum(l["montant"] for l in sans_cout if l["compte"]), 3)
+    tot["trouves_non_comptes"] = round(sum(l["montant"] for l in non_comptes), 3)
+    tot["articles_non_comptes"] = len(non_comptes)
+    return {"lignes": lignes, "totaux": tot, "sans_cout": sans_cout, "fixees": fixees, "correspondances": appliquees,
+            "non_comptes": non_comptes}
+
+
+TAUX_MINI_ARTICLES = 3      # en dessous, le groupe d'articles ne dit rien : on prend le taux de tout le stock
+
+
+def taux_de_cout(lignes: list, prix: dict, groupes: dict) -> dict:
+    """Ce que le coût pèse dans le prix de vente HT, d'après les articles dont le coût est connu : coût des ventes ÷
+    ventes HT, pour tout le stock (`ensemble`) et par groupe d'articles (`groupes`, à partir de TAUX_MINI_ARTICLES
+    articles vendus). `lignes` : celles de `valoriser` ; `prix` : {article: prix de vente HT} ; `groupes` :
+    {article: groupe}. Un taux ne dépasse jamais 1 : on ne donne pas à un article plus que son prix de vente."""
+    tout, par = [0.0, 0.0, 0], {}
+    for l in lignes:
+        p, c, q = float(prix.get(l["item_code"]) or 0), l.get("cout_moyen") or 0, float(l.get("qty_sortie") or 0)
+        if p <= 1e-9 or c <= 1e-9 or q <= 1e-9 or "a_verifier" in (l.get("alertes") or []):
+            continue
+        for x in (tout, par.setdefault(groupes.get(l["item_code"]), [0.0, 0.0, 0])):
+            x[0] += q * c
+            x[1] += q * p
+            x[2] += 1
+    taux = lambda x: round(min(x[0] / x[1], 1.0), 4) if x[1] > 1e-9 else None
+    return {"ensemble": taux(tout), "articles": tout[2],
+            "groupes": {g: taux(x) for g, x in par.items() if g and x[2] >= TAUX_MINI_ARTICLES and taux(x)}}
+
+
+def estimer_valeurs(codes: list, lignes: list, prix: dict, groupes: dict) -> dict:
+    """La valeur d'un article qui n'a aucun coût, estimée d'après son prix de vente : prix de vente HT × ce que le
+    coût pèse d'habitude dans le prix (taux de son groupe d'articles, sinon de tout le stock — `taux_de_cout`).
+    Rend {article: {"valeur", "prix", "taux", "base": "groupe" | "ensemble"}} ; rien pour un article sans prix de
+    vente connu (il garde la valeur d'ERPNext)."""
+    t = taux_de_cout(lignes, prix, groupes)
+    res = {}
+    for code in codes:
+        p = float(prix.get(code) or 0)
+        if p <= 1e-9:
+            continue
+        g = groupes.get(code)
+        taux, base = (t["groupes"][g], "groupe") if g in t["groupes"] else (t["ensemble"], "ensemble")
+        if not taux:
+            continue
+        res[code] = {"valeur": round(p * taux, 3), "prix": round(p, 3), "taux": taux, "base": base, "groupe": g}
+    return res
 
 
 def combler(ajouts: dict, lignes: list, valeur_de) -> int:

@@ -430,7 +430,7 @@ class TestStock(unittest.TestCase):
         v = R.valoriser([], [], [{"item_code": "M", "qty": 1}], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}])
         m = v["lignes"][0]
         self.assertEqual((m["cout_moyen"], m["cout_sorties"], m["valeur_finale"], m["alertes"]), (350.0, 350.0, 350.0, ["a_verifier"]))
-        self.assertEqual(v["sans_cout"], [{"item_code": "M", "qty": 2.0, "valeur": 350.0, "montant": 700.0}])
+        self.assertEqual(v["sans_cout"], [{"item_code": "M", "qty": 2.0, "valeur": 350.0, "montant": 700.0, "compte": True}])
         self.assertEqual(v["totaux"]["trouves_sans_cout"], 700.0)
         # le propriétaire fixe sa valeur : plus rien à vérifier, ERPNext ne sert plus
         v = R.valoriser([], [], [], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}], valeurs={"M": 120.0})
@@ -439,6 +439,52 @@ class TestStock(unittest.TestCase):
         # une valeur fixée ne remplace jamais le coût d'un article qui en a un
         v = R.valoriser([{"item_code": "M", "qty": 1, "valeur": 80.0}], [], [], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}], valeurs={"M": 120.0})
         self.assertEqual((v["lignes"][0]["cout_moyen"], v["fixees"]), (80.0, []))
+
+    def test_trouves_non_expliques_entrent_sans_valeur(self):
+        """Son choix « ne compter que ce qui est expliqué » : la quantité entre, pas la valeur ; le gain attend la vente."""
+        v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 20}], [], [{"item_code": "A", "qty": 5}],
+                        ecarts=[{"item_code": "A", "qty": 10, "valeur": 0}, {"item_code": "M", "qty": 1, "valeur": 900},
+                                {"item_code": "F", "qty": 2, "valeur": 50}],
+                        valeurs={"F": 300}, gains=False)
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertEqual((par["A"]["qty_ecart"], par["A"]["valeur_ecart"], par["A"]["cout_moyen"]), (10.0, 0.0, 10.0))
+        self.assertEqual((par["A"]["cout_sorties"], par["A"]["valeur_finale"]), (50.0, 150.0))
+        self.assertEqual((par["M"]["qty_finale"], par["M"]["valeur_finale"], par["M"]["alertes"]), (1.0, 0.0, ["a_verifier"]))
+        self.assertEqual(par["F"]["valeur_ecart"], 600.0, "une valeur qu'il a fixée est une explication : elle compte")
+        t = v["totaux"]
+        self.assertEqual((t["trouves"], t["trouves_non_comptes"], t["articles_non_comptes"], t["trouves_sans_cout"]), (600.0, 1100.0, 2, 0.0))
+        self.assertEqual([x["item_code"] for x in v["non_comptes"]], ["A", "M"])
+        self.assertEqual((t["negatifs"], t["sans_valeur"]), (0, 0))
+
+    def test_correspondance_compte_meme_si_les_gains_ne_comptent_pas(self):
+        v = R.valoriser([{"item_code": "BIDON", "qty": 2, "valeur": 250}], [], [],
+                        ecarts=[{"item_code": "BIDON", "qty": -1, "valeur": 0}, {"item_code": "LITRE", "qty": 30, "valeur": 35}],
+                        correspondances=[{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}], gains=False)
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertEqual((par["LITRE"]["qty_transfo"], par["LITRE"]["valeur_transfo"]), (25.0, 250.0))
+        self.assertEqual((par["LITRE"]["qty_ecart"], par["LITRE"]["valeur_ecart"]), (5.0, 0.0), "les 5 litres de trop n'apportent rien")
+        self.assertEqual(par["LITRE"]["valeur_finale"], 250.0)
+        self.assertEqual(v["totaux"]["trouves_non_comptes"], 50.0, "5 litres au coût venu du bidon")
+
+    def test_valeur_estimee_d_apres_le_prix_de_vente(self):
+        """Un article sans coût : prix de vente HT × la part du coût dans le prix, de son groupe s'il compte assez d'articles."""
+        lignes = [{"item_code": c, "cout_moyen": cout, "qty_sortie": q, "alertes": al}
+                  for c, cout, q, al in (("G1", 40, 10, []), ("G2", 50, 10, []), ("G3", 30, 20, []), ("X1", 10, 100, []),
+                                         ("X2", 500, 1, ["a_verifier"]), ("X3", None, 5, []), ("X4", 20, 0, []))]
+        prix = {"G1": 100, "G2": 100, "G3": 100, "X1": 100, "X2": 100, "X3": 100, "X4": 100, "M1": 1000, "M2": 2000, "M3": 0}
+        groupes = {"G1": "Filtres", "G2": "Filtres", "G3": "Filtres", "X1": "Raccords", "M1": "Filtres", "M2": "Machines"}
+        t = R.taux_de_cout(lignes, prix, groupes)
+        self.assertEqual(t["groupes"], {"Filtres": 0.375}, "(400 + 500 + 600) / 4 000 ; un groupe d'un seul article ne dit rien")
+        self.assertEqual((t["ensemble"], t["articles"]), (0.1786, 4), "(1 500 + 1 000) / 14 000 ; ni l'article à vérifier, ni le sans coût, ni l'invendu")
+        e = R.estimer_valeurs(["M1", "M2", "M3", "M4"], lignes, prix, groupes)
+        self.assertEqual((e["M1"]["valeur"], e["M1"]["base"]), (375.0, "groupe"))
+        self.assertEqual((e["M2"]["valeur"], e["M2"]["base"]), (357.2, "ensemble"))
+        self.assertEqual(sorted(e), ["M1", "M2"], "sans prix de vente, pas d'estimation : l'article garde la valeur d'ERPNext")
+
+    def test_taux_de_cout_plafonne_au_prix_de_vente(self):
+        lignes = [{"item_code": c, "cout_moyen": 150, "qty_sortie": 1, "alertes": []} for c in ("A", "B", "C")]
+        t = R.taux_de_cout(lignes, {"A": 100, "B": 100, "C": 100}, {"A": "G", "B": "G", "C": "G"})
+        self.assertEqual((t["ensemble"], t["groupes"]["G"]), (1.0, 1.0))
 
     def test_trouve_apres_tout_transforme_garde_son_cout_d_avant(self):
         v = R.valoriser([{"item_code": "A", "qty": 3, "valeur": 10.0}], [], [],

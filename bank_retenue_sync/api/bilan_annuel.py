@@ -232,3 +232,11 @@ def retirer_transformation(vers, de=None):
     """Retire une transformation déclarée (`de` → `vers`) ou, sans `de`, la valeur fixée de l'article `vers`."""
     _acces()
     return L.retirer_correspondance(de, vers)
+
+
+@frappe.whitelist()
+def compter_trouves(annee, expliques_seuls):
+    """Le choix du propriétaire pour les articles trouvés en plus à l'inventaire : les compter à leur coût (0), ou ne
+    compter que ceux qui sont expliqués — venus d'un autre article ou de valeur fixée (1). Vaut pour toutes les années."""
+    _acces()
+    return L.regler_trouves(annee, bool(cint(expliques_seuls)))

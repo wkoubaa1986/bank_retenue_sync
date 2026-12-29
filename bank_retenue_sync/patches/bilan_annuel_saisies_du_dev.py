@@ -73,7 +73,7 @@ def execute():
                 change = True
         declare = None
         if voulu.get("transformations") and not actuel["transformations"]:
-            declare = [c for c in voulu["transformations"] if all(frappe.db.exists("Item", a) for a in (c.get("de"), c["vers"]) if a)]
+            declare = [c for c in voulu["transformations"] if all(frappe.db.exists("Item", a) for a in (c.get("de"), c.get("vers")) if a)]
             if len(declare) != len(voulu["transformations"]):
                 print("bilan annuel :", len(voulu["transformations"]) - len(declare), "declaration(s) d'inventaire sur un article introuvable, laissee(s) de cote")
         if stock or change or declare:

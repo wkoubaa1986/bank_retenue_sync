@@ -48,10 +48,14 @@ def correspondances() -> dict:
 
     `liste` : les transformations (« avec 1 bidon on fait 25 litres ») — elles valent pour chaque année où l'un manque
     et l'autre est en plus. `valeurs` : {article: valeur unitaire} fixée à la main pour un article qui n'a aucun coût
-    (une machine montée). Dans la fiche, une valeur fixée est une ligne sans « de »."""
-    vues, liste, valeurs = set(), [], {}
+    (une machine montée). Dans la fiche, une valeur fixée est une ligne sans « de ». `expliques_seuls` : il a choisi de
+    ne compter un article trouvé en plus que s'il est expliqué (ligne « regle » d'une fiche, voir `regler_trouves`)."""
+    vues, liste, valeurs, expliques_seuls = set(), [], {}, False
     for annee in sorted(frappe.get_all(DOCTYPE, pluck="name")):
         for c in reglages(annee)["transformations"]:
+            if c.get("regle"):
+                expliques_seuls = expliques_seuls or c["regle"] == REGLE_EXPLIQUES_SEULS
+                continue
             cle = (c.get("de"), c["vers"])
             if cle in vues:
                 continue
@@ -60,7 +64,24 @@ def correspondances() -> dict:
                 liste.append(c)
             else:
                 valeurs[c["vers"]] = flt(c.get("valeur"))
-    return {"liste": liste, "valeurs": valeurs}
+    return {"liste": liste, "valeurs": valeurs, "expliques_seuls": expliques_seuls}
+
+
+REGLE_EXPLIQUES_SEULS = "trouves_expliques_seuls"
+
+
+def regler_trouves(annee, expliques_seuls: bool) -> bool:
+    """Compter les articles trouvés en plus à l'inventaire à leur coût (défaut), ou seulement ceux qui sont expliqués
+    (venus d'un autre article, ou de valeur fixée) : le choix vaut pour toutes les années, il est rangé avec les
+    déclarations (une ligne « regle » dans la fiche de l'année où il a été fait)."""
+    for a in frappe.get_all(DOCTYPE, pluck="name"):
+        liste = reglages(a)["transformations"]
+        garde = [c for c in liste if not c.get("regle")]
+        if len(garde) != len(liste):
+            enregistrer(a, transformations=garde)
+    if expliques_seuls:
+        enregistrer(annee, transformations=reglages(annee)["transformations"] + [{"regle": REGLE_EXPLIQUES_SEULS}])
+    return bool(expliques_seuls)
 
 
 def declarer_correspondance(annee, de, qty_de, vers, qty_vers):
@@ -84,7 +105,7 @@ def retirer_correspondance(de, vers) -> int:
     de = de or None
     for annee in frappe.get_all(DOCTYPE, pluck="name"):
         liste = reglages(annee)["transformations"]
-        garde = [c for c in liste if (c.get("de") or None, c["vers"]) != (de, vers)]
+        garde = [c for c in liste if c.get("regle") or (c.get("de") or None, c["vers"]) != (de, vers)]
         if len(garde) != len(liste):
             enregistrer(annee, transformations=garde)
             n += len(liste) - len(garde)
@@ -837,12 +858,50 @@ def _mouvements(annee) -> dict:
     """Les factures d'import, les entrées, les sorties, les transformations et les écarts d'inventaire d'une année."""
     imp = imports(annee)
     return {"imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
-            "transformations": transformations(annee), "ecarts": ecarts_inventaire(annee)}
+            "transformations": transformations(annee), "ecarts": ecarts_inventaire(annee),
+            "prix": prix_de_vente(annee), "groupes": dict(frappe.db.sql("select name, item_group from `tabItem`"))}
+
+
+TVA_TARIF = 1.19        # les listes de prix sont TTC ; les factures donnent le prix HT directement
+
+
+def prix_de_vente(annee) -> dict:
+    """Le prix de vente HT d'une unité de stock, par article : la moyenne facturée dans l'année ; sinon la moyenne
+    de toutes ses ventes facturées ; sinon le plus bas tarif de vente de sa fiche, ramené hors taxe."""
+    debut, fin = bornes(annee)
+    moyenne = """select i.item_code, sum(i.base_net_amount) / nullif(sum(i.stock_qty), 0)
+        from `tabSales Invoice Item` i join `tabSales Invoice` s on s.name = i.parent
+        where s.docstatus = 1 and s.is_return = 0 and i.stock_qty > 0 and i.base_net_amount > 0 and {periode}
+        group by i.item_code"""
+    prix = {}
+    for code, p in frappe.db.sql("""select item_code, min(price_list_rate) from `tabItem Price`
+            where selling = 1 and price_list_rate > 0 group by item_code"""):
+        prix[code] = flt(p) / TVA_TARIF
+    for sql, args in ((moyenne.format(periode="1 = 1"), ()),
+                      (moyenne.format(periode="s.posting_date between %s and %s"), (debut, fin))):
+        for code, p in frappe.db.sql(sql, args):
+            if flt(p) > 0:
+                prix[code] = flt(p)
+    return prix
 
 
 def _valoriser(lignes, m: dict, corr: dict) -> dict:
-    return R.valoriser(lignes, m["entrees"]["lignes"], m["sorties"]["lignes"], m["transformations"], m["ecarts"],
-                       corr["liste"], corr["valeurs"])
+    """`regles.valoriser` sur les mouvements d'une année. Un article trouvé en plus sans aucun coût prend une valeur
+    estimée d'après son prix de vente (`regles.estimer_valeurs`) plutôt que celle d'ERPNext, souvent sans rapport
+    avec ce prix : d'où un second passage, une fois les coûts des autres articles connus."""
+    def passer(ecarts):
+        return R.valoriser(lignes, m["entrees"]["lignes"], m["sorties"]["lignes"], m["transformations"], ecarts,
+                           corr["liste"], corr["valeurs"], gains=not corr.get("expliques_seuls"))
+
+    v = passer(m["ecarts"])
+    est = R.estimer_valeurs([x["item_code"] for x in v["sans_cout"]], v["lignes"], m.get("prix") or {}, m.get("groupes") or {})
+    if est:
+        erpnext = {e["item_code"]: e["valeur"] for e in m["ecarts"]}
+        v = passer([dict(e, valeur=est[e["item_code"]]["valeur"]) if e["item_code"] in est else e for e in m["ecarts"]])
+        for x in v["sans_cout"]:
+            if x["item_code"] in est:
+                x["estimation"] = dict(est[x["item_code"]], erpnext=erpnext.get(x["item_code"], 0.0))
+    return v
 
 
 def resultat(annee) -> dict:
@@ -980,6 +1039,10 @@ def stock(annee, article: str | None = None) -> dict:
     ecarts = {
         "manquants": {"articles": v["totaux"]["articles_manquants"], "valeur": v["totaux"]["manquants"]},
         "trouves": {"articles": v["totaux"]["articles_trouves"], "valeur": v["totaux"]["trouves"]},
+        "expliques_seuls": bool(corr.get("expliques_seuls")),
+        "non_comptes": {"articles": v["totaux"]["articles_non_comptes"], "valeur": v["totaux"]["trouves_non_comptes"],
+                        "lignes": sorted(({**x, "nom": nom(x["item_code"])} for x in v["non_comptes"]),
+                                         key=lambda x: -x["montant"])[:200]},
         "net": round(v["totaux"]["trouves"] - v["totaux"]["manquants"], 3),
         "sans_cout": [{**x, "nom": nom(x["item_code"]), "unite": (noms.get(x["item_code"]) or {}).get("stock_uom") or ""}
                       for x in v["sans_cout"]],
