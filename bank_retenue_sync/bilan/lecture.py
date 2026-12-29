@@ -56,6 +56,8 @@ def correspondances() -> dict:
             if c.get("regle"):
                 expliques_seuls = expliques_seuls or c["regle"] == REGLE_EXPLIQUES_SEULS
                 continue
+            if c.get("inventaire"):
+                continue
             cle = (c.get("de"), c["vers"])
             if cle in vues:
                 continue
@@ -68,6 +70,28 @@ def correspondances() -> dict:
 
 
 REGLE_EXPLIQUES_SEULS = "trouves_expliques_seuls"
+
+
+def choix_inventaires() -> dict:
+    """Ce que le propriétaire a dit des inventaires qui ressemblent à une transformation : {pièce: "transformation" |
+    "ecart"} (lignes « inventaire » des fiches, toutes années confondues)."""
+    choix = {}
+    for annee in sorted(frappe.get_all(DOCTYPE, pluck="name")):
+        for c in reglages(annee)["transformations"]:
+            if c.get("inventaire"):
+                choix[c["inventaire"]] = c.get("choix")
+    return choix
+
+
+def decider_inventaire(annee, piece, choix) -> None:
+    """Range (ou retire, `choix` vide) la décision sur un inventaire, dans la fiche de l'année."""
+    for a in frappe.get_all(DOCTYPE, pluck="name"):
+        liste = reglages(a)["transformations"]
+        garde = [c for c in liste if c.get("inventaire") != piece]
+        if len(garde) != len(liste):
+            enregistrer(a, transformations=garde)
+    if choix:
+        enregistrer(annee, transformations=reglages(annee)["transformations"] + [{"inventaire": piece, "choix": choix}])
 
 
 def regler_trouves(annee, expliques_seuls: bool) -> bool:
@@ -105,7 +129,7 @@ def retirer_correspondance(de, vers) -> int:
     de = de or None
     for annee in frappe.get_all(DOCTYPE, pluck="name"):
         liste = reglages(annee)["transformations"]
-        garde = [c for c in liste if c.get("regle") or (c.get("de") or None, c["vers"]) != (de, vers)]
+        garde = [c for c in liste if c.get("regle") or c.get("inventaire") or (c.get("de") or None, c["vers"]) != (de, vers)]
         if len(garde) != len(liste):
             enregistrer(annee, transformations=garde)
             n += len(liste) - len(garde)
@@ -801,6 +825,32 @@ def transformations(annee) -> list:
     return list(par_piece.values())
 
 
+def inventaires(annee) -> list:
+    """Les inventaires de l'année, pièce par pièce : l'écart de chaque article (compté − système), tous dépôts réunis."""
+    debut, fin = bornes(annee)
+    de_stock = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
+    par_piece = {}
+    for r in frappe.db.sql("""select i.parent, r.posting_date, i.item_code, sum(cast(i.quantity_difference as decimal(18,6))) as qty,
+            sum(i.amount_difference) as montant
+        from `tabStock Reconciliation Item` i join `tabStock Reconciliation` r on r.name = i.parent
+        where r.docstatus = 1 and r.purpose = 'Stock Reconciliation' and r.posting_date between %s and %s
+        group by i.parent, r.posting_date, i.item_code order by r.posting_date, i.parent, i.item_code""", (debut, fin), as_dict=True):
+        if r.item_code not in de_stock or abs(flt(r.qty)) <= 1e-6:
+            continue
+        par_piece.setdefault(r.parent, {"piece": r.parent, "date": str(r.posting_date), "lignes": []})["lignes"].append(
+            {"item_code": r.item_code, "qty": flt(r.qty), "montant": flt(r.montant)})
+    return list(par_piece.values())
+
+
+def recettes() -> dict:
+    """Les recettes des reconditionnements d'ERPNext, toutes années confondues (`regles.recettes`) : une recette vue en
+    2026 vaut pour un inventaire de 2025. Gardé le temps de la requête."""
+    if getattr(frappe.local, "brs_bilan_recettes", None) is None:
+        ans = sorted({getdate(d).year for d in frappe.get_all("Stock Entry", filters={"docstatus": 1}, pluck="posting_date")})
+        frappe.local.brs_bilan_recettes = R.recettes([t for a in ans for t in transformations(a)])
+    return frappe.local.brs_bilan_recettes
+
+
 def est_defectueux(depot) -> bool:
     return "defectueux" in R.sans_accent(depot or "").lower()
 
@@ -857,9 +907,17 @@ def stock_defectueux(annee) -> dict:
 def _mouvements(annee) -> dict:
     """Les factures d'import, les entrées, les sorties, les transformations et les écarts d'inventaire d'une année."""
     imp = imports(annee)
+    groupes = dict(frappe.db.sql("select name, item_group from `tabItem`"))
+    debut = bornes(annee)[0]
+    # Avant les reconditionnements, une transformation se saisissait par un inventaire : on la retire des écarts.
+    inv = R.transformations_d_inventaire(inventaires(annee), recettes(), groupes, choix_inventaires())
+    ecarts = R.retirer_des_ecarts(ecarts_inventaire(annee), inv["retire"])
+    for e in ecarts:
+        if e["qty"] > 1e-6 and flt(e.get("valeur")) <= 1e-9:
+            e["valeur"] = round(valeur_erpnext(e["item_code"], debut), 6)
     return {"imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
-            "transformations": transformations(annee), "ecarts": ecarts_inventaire(annee),
-            "prix": prix_de_vente(annee), "groupes": dict(frappe.db.sql("select name, item_group from `tabItem`"))}
+            "transformations": transformations(annee) + inv["pieces"], "ecarts": ecarts, "inventaires": inv,
+            "prix": prix_de_vente(annee), "groupes": groupes}
 
 
 TVA_TARIF = 1.19        # les listes de prix sont TTC ; les factures donnent le prix HT directement
@@ -1014,7 +1072,9 @@ def stock(annee, article: str | None = None) -> dict:
     corr = correspondances()
     v = _valoriser(initial, m, corr)
     defect = stock_defectueux(annee)
-    codes = [l["item_code"] for l in v["lignes"]] + [c for x in corr["liste"] for c in (x["de"], x["vers"])] + list(defect) + list(corr["valeurs"])
+    inv = m["inventaires"]
+    codes = ([l["item_code"] for l in v["lignes"]] + [c for x in corr["liste"] for c in (x["de"], x["vers"])] + list(defect)
+             + list(corr["valeurs"]) + [l["item_code"] for k in ("probables", "confirmes", "refuses") for x in inv[k] for l in x["lignes"]])
     noms = {}
     for paquet in _par_paquets(codes):
         for it in frappe.db.sql("select name, item_name, stock_uom from `tabItem` where name in %s", (tuple(paquet),), as_dict=True):
@@ -1035,12 +1095,18 @@ def stock(annee, article: str | None = None) -> dict:
         base = flt(l.get("qty_initiale")) + flt(l.get("qty_entree"))
         return (flt(l.get("valeur_initiale")) + flt(l.get("valeur_entree"))) / base if base > 1e-9 else 0.0
 
+    def inventaires_dits(liste):
+        return [{**x, "lignes": [{**l, "nom": nom(l["item_code"]), "valeur": round(abs(l["qty"]) * cout(l["item_code"]), 3)} for l in x["lignes"]],
+                 "valeur": round(sum(abs(l["qty"]) * cout(l["item_code"]) for l in x["lignes"]), 3)} for x in liste]
+
     appliquees = {(c["de"], c["vers"]): c for c in v["correspondances"]}
     rebut = [x for x in ec if x["defectueux"] < -1e-6]
     ecarts = {
         "manquants": {"articles": v["totaux"]["articles_manquants"], "valeur": v["totaux"]["manquants"]},
         "trouves": {"articles": v["totaux"]["articles_trouves"], "valeur": v["totaux"]["trouves"]},
         "expliques_seuls": bool(corr.get("expliques_seuls")),
+        "inventaires": {"probables": sorted(inventaires_dits(inv["probables"]), key=lambda x: -x["valeur"]),
+                        "confirmes": inventaires_dits(inv["confirmes"]), "refuses": inventaires_dits(inv["refuses"])},
         "non_comptes": {"articles": v["totaux"]["articles_non_comptes"], "valeur": v["totaux"]["trouves_non_comptes"],
                         "lignes": sorted(({**x, "nom": nom(x["item_code"])} for x in v["non_comptes"]),
                                          key=lambda x: -x["montant"])[:200]},
@@ -1073,7 +1139,8 @@ def stock(annee, article: str | None = None) -> dict:
         "sorties": s["info"],
         "ecarts": ecarts,
         "transformations": {
-            "pieces": len(tr), "declarees": len(v["correspondances"]),
+            "pieces": sum(1 for t in tr if t["type"] != R.TYPE_INVENTAIRE), "declarees": len(v["correspondances"]),
+            "inventaires": sum(1 for t in tr if t["type"] == R.TYPE_INVENTAIRE), "prouvees": inv["prouvees"],
             "consommes": sum(1 for l in v["lignes"] if l["qty_transfo"] < -1e-6),
             "produits": sum(1 for l in v["lignes"] if l["qty_transfo"] > 1e-6),
             "valeur": round(sum(l["valeur_transfo"] for l in v["lignes"] if l["valeur_transfo"] > 0), 3),

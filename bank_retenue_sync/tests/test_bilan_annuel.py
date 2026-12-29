@@ -440,6 +440,67 @@ class TestStock(unittest.TestCase):
         v = R.valoriser([{"item_code": "M", "qty": 1, "valeur": 80.0}], [], [], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}], valeurs={"M": 120.0})
         self.assertEqual((v["lignes"][0]["cout_moyen"], v["fixees"]), (80.0, []))
 
+    def test_recettes_des_reconditionnements(self):
+        pieces = [{"lignes": [{"item_code": "PP", "qty": -10}, {"item_code": "UDF", "qty": -10}, {"item_code": "PACK", "qty": 10}]},
+                  {"lignes": [{"item_code": "PP", "qty": -3}, {"item_code": "UDF", "qty": -3}, {"item_code": "PACK", "qty": 3}]},
+                  {"lignes": [{"item_code": "PP", "qty": -2}, {"item_code": "PACK", "qty": 1}]},
+                  {"lignes": [{"item_code": "BIDON", "qty": -1}, {"item_code": "LITRE", "qty": 25}]},
+                  {"lignes": [{"item_code": "X", "qty": -1}]},                                    # mise au rebut : pas une recette
+                  {"lignes": [{"item_code": "A", "qty": -1}, {"item_code": "B", "qty": 1}, {"item_code": "C", "qty": 1}]}]  # deux produits
+        r = R.recettes(pieces)
+        self.assertEqual(sorted(r), ["LITRE", "PACK"])
+        self.assertEqual(r["PACK"], [{"PP": 1.0, "UDF": 1.0}, {"PP": 2.0}], "la plus fréquente d'abord")
+        self.assertEqual(r["LITRE"], [{"BIDON": 0.04}])
+
+    def test_inventaire_qui_etait_une_transformation(self):
+        """Avant les reconditionnements : −100 cartouches de chaque, +100 packs dans le même inventaire."""
+        recettes = {"PACK": [{"PP": 1.0, "UDF": 1.0}]}
+        inv = [{"piece": "INV-1", "date": "2025-05-15", "lignes": [{"item_code": "PP", "qty": -100}, {"item_code": "UDF", "qty": -104},
+                                                                   {"item_code": "PACK", "qty": 100}, {"item_code": "Z", "qty": 3}]},
+               {"piece": "INV-2", "date": "2025-06-01", "lignes": [{"item_code": "PACK", "qty": -2}, {"item_code": "PP", "qty": 2}, {"item_code": "UDF", "qty": 5}]},
+               {"piece": "INV-3", "date": "2025-07-01", "lignes": [{"item_code": "PACK", "qty": 7}]}]
+        t = R.transformations_d_inventaire(inv, recettes, {})
+        self.assertEqual(t["prouvees"], 2)
+        self.assertEqual(t["retire"], {"PACK": 98.0, "PP": -98.0, "UDF": -98.0}, "100 montés le 15/05, 2 démontés le 01/06")
+        self.assertEqual([(p["piece"], p["type"], sorted((l["item_code"], l["qty"]) for l in p["lignes"])) for p in t["pieces"]],
+                         [("INV-1", R.TYPE_INVENTAIRE, [("PACK", 100.0), ("PP", -100.0), ("UDF", -100.0)]),
+                          ("INV-2", R.TYPE_INVENTAIRE, [("PACK", -2.0), ("PP", 2.0), ("UDF", 2.0)])])
+        ecarts = R.retirer_des_ecarts([{"item_code": "PACK", "qty": 105, "valeur": 9, "defectueux": 0}, {"item_code": "PP", "qty": -98, "valeur": 0, "defectueux": 0},
+                                       {"item_code": "UDF", "qty": -99, "valeur": 0, "defectueux": 0}, {"item_code": "Z", "qty": 3, "valeur": 1, "defectueux": 0}], t["retire"])
+        self.assertEqual([(e["item_code"], e["qty"]) for e in ecarts], [("PACK", 7.0), ("UDF", -1.0), ("Z", 3.0)], "le vrai écart qui reste")
+        # la valeur des cartouches suit le pack : ni perte ni gain
+        v = R.valoriser([{"item_code": "PP", "qty": 200, "valeur": 1}, {"item_code": "UDF", "qty": 200, "valeur": 2}], [], [], t["pieces"], ecarts)
+        par = {l["item_code"]: l for l in v["lignes"]}
+        # 100 packs montés prennent 100 × (1 + 2) ; les 2 démontés, jamais achetés, ne rendent pas de valeur aux
+        # cartouches (un article sort à son coût d'achat) : elle reste sur les 98 packs. Rien n'est créé ni perdu.
+        self.assertEqual((par["PACK"]["qty_transfo"], par["PACK"]["valeur_transfo"]), (98.0, 300.0))
+        self.assertEqual((par["PP"]["qty_transfo"], par["PP"]["valeur_transfo"]), (-98.0, -100.0))
+        self.assertEqual(v["totaux"]["valeur_transfo"], 0.0)
+        self.assertEqual(par["PACK"]["qty_ecart"], 7.0)
+        self.assertAlmostEqual(par["PACK"]["valeur_ecart"], 7 * 300 / 98, places=3, msg="7 packs vraiment en plus, au coût du pack")
+        self.assertEqual(v["totaux"]["manquants"], 2.0, "une seule cartouche UDF vraiment manquante")
+
+    def test_inventaire_probable_il_tranche(self):
+        groupes = {"AP-5": "Osmoseurs", "SP-5": "Osmoseurs", "X": "Autre"}
+        inv = [{"piece": "INV-1", "date": "2025-10-27", "lignes": [{"item_code": "AP-5", "qty": -12, "montant": -1200}, {"item_code": "SP-5", "qty": 14, "montant": 1100}]},
+               {"piece": "INV-2", "date": "2025-10-28", "lignes": [{"item_code": "AP-5", "qty": -1}, {"item_code": "X", "qty": 1}]},        # deux groupes
+               {"piece": "INV-3", "date": "2025-10-29", "lignes": [{"item_code": "AP-5", "qty": -1}, {"item_code": "SP-5", "qty": -1}]}]   # rien ne monte
+        t = R.transformations_d_inventaire(inv, {}, groupes)
+        self.assertEqual(([x["piece"] for x in t["probables"]], t["pieces"], t["retire"]), (["INV-1"], [], {}), "sans son avis, cela reste un écart")
+        t = R.transformations_d_inventaire(inv, {}, groupes, {"INV-1": "transformation"})
+        self.assertEqual((t["retire"], [x["piece"] for x in t["confirmes"]], t["probables"]), ({"AP-5": -12.0, "SP-5": 14.0}, ["INV-1"], []))
+        v = R.valoriser([{"item_code": "AP-5", "qty": 20, "valeur": 100}], [], [], t["pieces"], [])
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertEqual((par["SP-5"]["qty_transfo"], par["SP-5"]["valeur_transfo"], par["AP-5"]["valeur_transfo"]), (14.0, 1200.0, -1200.0))
+        t = R.transformations_d_inventaire(inv, {}, groupes, {"INV-1": "ecart"})
+        self.assertEqual((t["retire"], [x["piece"] for x in t["refuses"]], t["probables"], t["pieces"]), ({}, ["INV-1"], [], []))
+
+    def test_grand_inventaire_jamais_devine(self):
+        g = dict.fromkeys("ABCDE", "G")
+        inv = [{"piece": "INV", "date": "2026-10-28", "lignes": [{"item_code": c, "qty": q} for c, q in zip("ABCDE", (-1, 2, -3, 4, -5))]}]
+        t = R.transformations_d_inventaire(inv, {}, g)
+        self.assertEqual((t["probables"], t["pieces"]), ([], []))
+
     def test_ajouts_absorbes_le_total_du_stock_initial_ne_change_pas(self):
         """Son choix du 29/12 : les articles ajoutés pour les négatifs restent, les autres baissent pour les absorber."""
         saisi = [{"item_code": "A", "qty": 10, "valeur": 60}, {"item_code": "B", "qty": 4, "valeur": 100}]

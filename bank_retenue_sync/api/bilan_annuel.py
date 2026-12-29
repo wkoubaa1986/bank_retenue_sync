@@ -240,3 +240,17 @@ def compter_trouves(annee, expliques_seuls):
     compter que ceux qui sont expliqués — venus d'un autre article ou de valeur fixée (1). Vaut pour toutes les années."""
     _acces()
     return L.regler_trouves(annee, bool(cint(expliques_seuls)))
+
+
+@frappe.whitelist()
+def decider_inventaire(annee, piece, choix=None):
+    """Ce que le propriétaire dit d'un petit inventaire où un article baisse et un autre monte : « transformation » (la
+    valeur de ce qui baisse passe à ce qui monte), « ecart » (une perte et un gain, comme avant), ou rien : la
+    question est reposée. N'écrit rien dans le stock."""
+    _acces()
+    if not frappe.db.exists("Stock Reconciliation", piece):
+        frappe.throw("Inventaire introuvable : %s" % piece)
+    if choix not in (None, "", "transformation", "ecart"):
+        frappe.throw("Choix inconnu.")
+    L.decider_inventaire(annee, piece, choix or None)
+    return True

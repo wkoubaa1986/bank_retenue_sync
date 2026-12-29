@@ -779,6 +779,108 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
             "non_comptes": non_comptes}
 
 
+TYPE_INVENTAIRE = "Inventaire (transformation)"
+PROBABLE_MAXI = 4           # au-delà, un inventaire est un comptage : on n'y devine pas de transformation
+
+
+def recettes(pieces: list) -> dict:
+    """Les recettes que montrent les reconditionnements d'ERPNext : {produit: [{intrant: quantité par unité}, …]}, la
+    plus fréquente d'abord. `pieces` : celles de `valoriser` (`transformations`) ; seules comptent celles qui
+    produisent UN article à partir d'un ou plusieurs autres (« 1 pack = 3 cartouches »)."""
+    vues = {}
+    for t in pieces:
+        sortis = [(l["item_code"], -float(l["qty"])) for l in t["lignes"] if float(l["qty"] or 0) < -1e-9]
+        entres = [(l["item_code"], float(l["qty"])) for l in t["lignes"] if float(l["qty"] or 0) > 1e-9]
+        if len(entres) != 1 or not sortis or any(c == entres[0][0] for c, _q in sortis):
+            continue
+        produit, q = entres[0]
+        cle = tuple(sorted((c, round(x / q, 4)) for c, x in sortis))
+        vues.setdefault(produit, {})
+        vues[produit][cle] = vues[produit].get(cle, 0) + 1
+    return {p: [dict(cle) for cle, _n in sorted(v.items(), key=lambda kv: (-kv[1], kv[0]))] for p, v in sorted(vues.items())}
+
+
+def transformations_d_inventaire(inventaires: list, recettes: dict, groupes: dict, choix: dict | None = None) -> dict:
+    """Ce qui, dans les inventaires de l'année, était en réalité une transformation et non un écart.
+
+    Avant les reconditionnements, une transformation se saisissait par un inventaire : les pièces baissent, le produit
+    monte. `inventaires` : [{"piece", "date", "lignes": [{"item_code", "qty" (compté − système), "montant"}]}].
+
+    - PROUVÉE : dans le même inventaire, un produit monte et ses intrants baissent selon une recette connue
+      (`recettes`), ou l'inverse (démontage) — dans la limite de ce que l'inventaire montre.
+    - PROBABLE : ce qui reste d'un petit inventaire (2 à PROBABLE_MAXI articles, tous du même groupe d'articles, l'un
+      monte, l'autre baisse). Le propriétaire tranche (`choix` : {pièce: "transformation" | "ecart"}) ; sans choix,
+      cela reste un écart et la pièce est proposée (`probables`).
+
+    Rend {"pieces" (pour `valoriser`), "retire" ({article: quantité à ôter de l'écart net de l'année}), "probables",
+    "confirmes", "refuses", "prouvees" (nombre d'inventaires)}.
+    """
+    choix = choix or {}
+    pieces, retire, probables, confirmes, refuses, prouvees = [], {}, [], [], [], 0
+
+    def oter(lignes):
+        for c, q in lignes.items():
+            retire[c] = retire.get(c, 0.0) + q
+
+    for inv in inventaires:
+        r, montant = {}, {}
+        for l in inv["lignes"]:
+            r[l["item_code"]] = r.get(l["item_code"], 0.0) + float(l["qty"] or 0)
+            montant[l["item_code"]] = montant.get(l["item_code"], 0.0) + float(l.get("montant") or 0)
+        prouve = {}
+        for sens in (1.0, -1.0):                      # montage, puis démontage
+            for produit in sorted(recettes):
+                for recette in recettes[produit]:
+                    if sens * r.get(produit, 0.0) <= 1e-6:
+                        break
+                    fois = min([sens * r[produit]] + [max(-sens * r.get(c, 0.0), 0.0) / q for c, q in recette.items() if q > 1e-9])
+                    if fois <= 1e-6:
+                        continue
+                    for c, q in [(produit, sens * fois)] + [(c, -sens * fois * q) for c, q in recette.items()]:
+                        r[c] = r.get(c, 0.0) - q
+                        prouve[c] = prouve.get(c, 0.0) + q
+        prouve = {c: round(q, 6) for c, q in prouve.items() if abs(q) > 1e-6}
+        if prouve:
+            prouvees += 1
+            oter(prouve)
+            pieces.append({"piece": inv["piece"], "date": inv["date"], "type": TYPE_INVENTAIRE, "source": "recette",
+                           "lignes": [{"item_code": c, "qty": q, "poids": 0.0} for c, q in sorted(prouve.items())]})
+        reste = {c: round(q, 6) for c, q in r.items() if abs(q) > 1e-6}
+        famille = {groupes.get(c) for c in reste}
+        if not (2 <= len(reste) <= PROBABLE_MAXI and len(famille) == 1 and None not in famille
+                and any(q > 0 for q in reste.values()) and any(q < 0 for q in reste.values())):
+            continue
+        fiche = {"piece": inv["piece"], "date": inv["date"],
+                 "lignes": [{"item_code": c, "qty": q} for c, q in sorted(reste.items(), key=lambda x: (x[1], x[0]))]}
+        if choix.get(inv["piece"]) == "transformation":
+            oter(reste)
+            confirmes.append(fiche)
+            pieces.append({"piece": inv["piece"], "date": inv["date"], "type": TYPE_INVENTAIRE, "source": "confirme",
+                           "lignes": [{"item_code": c, "qty": q, "poids": max(montant.get(c, 0.0), 0.0) if q > 0 else 0.0}
+                                      for c, q in sorted(reste.items())]})
+        elif choix.get(inv["piece"]) == "ecart":
+            refuses.append(fiche)
+        else:
+            probables.append(fiche)
+    return {"pieces": pieces, "retire": {c: round(q, 6) for c, q in retire.items() if abs(q) > 1e-6},
+            "probables": probables, "confirmes": confirmes, "refuses": refuses, "prouvees": prouvees}
+
+
+def retirer_des_ecarts(ecarts: list, retire: dict) -> list:
+    """Les écarts d'inventaire nets de l'année, moins ce qui était une transformation (`transformations_d_inventaire`)."""
+    res, vus = [], set()
+    for e in ecarts:
+        vus.add(e["item_code"])
+        q = round(float(e["qty"] or 0) - retire.get(e["item_code"], 0.0), 6)
+        if abs(q) <= 1e-6 and abs(float(e.get("defectueux") or 0)) <= 1e-6:
+            continue
+        res.append(dict(e, qty=q))
+    for c, q in retire.items():                       # ne devrait pas arriver : une transformation sans écart net
+        if c not in vus and abs(q) > 1e-6:
+            res.append({"item_code": c, "qty": round(-q, 6), "valeur": 0.0, "defectueux": 0.0})
+    return res
+
+
 TAUX_MINI_ARTICLES = 3      # en dessous, le groupe d'articles ne dit rien : on prend le taux de tout le stock
 
 

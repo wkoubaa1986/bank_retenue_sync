@@ -56,6 +56,7 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="stock-initial"]', () => this.saisir_stock_initial());
     this.$root.on("click", '[data-action="combler"]', () => this.combler(false));
     this.$root.on("click", '[data-action="decombler"]', () => this.combler(true));
+    this.$root.on("click", '[data-action="inventaire"]', (ev) => this.decider_inventaire($(ev.currentTarget).attr("data-piece"), $(ev.currentTarget).attr("data-choix")));
     this.$root.on("click", '[data-action="compter-trouves"]', (ev) => this.compter_trouves($(ev.currentTarget).attr("data-expliques") === "1"));
     this.$root.on("click", '[data-action="vient-de"]', (ev) => this.declarer_transformation($(ev.currentTarget).attr("data-article")));
     this.$root.on("click", '[data-action="fixer-valeur"]', (ev) => this.fixer_valeur($(ev.currentTarget).attr("data-article"), $(ev.currentTarget).attr("data-valeur")));
@@ -501,7 +502,7 @@ class BilanAnnuel {
       <div class="ba-note">${__("Stock calculé d’après les factures, pas un inventaire : entrées = factures d’achat, sorties = factures de vente.")}
         ${__("{0} lignes d’articles et {1} lignes d’ensembles sorties par leurs composants", [s.lignes_stock, s.lignes_ensemble])}${sources ? ` (${sources})` : ""}.
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
-      ${tr.pieces || tr.declarees ? `<div class="ba-note">🔁 ${__("Transformations : {0} écritures de reconditionnement ou d’échange prises dans ERPNext", [tr.pieces])}${tr.declarees ? " " + __("et {0} transformations que vous avez déclarées", [tr.declarees]) : ""}.
+      ${tr.pieces || tr.declarees || tr.inventaires ? `<div class="ba-note">🔁 ${__("Transformations : {0} écritures de reconditionnement ou d’échange prises dans ERPNext", [tr.pieces])}${tr.inventaires ? ", " + __("{0} inventaires qui étaient en réalité des transformations (les pièces baissent, le produit monte)", [tr.inventaires]) : ""}${tr.declarees ? " " + __("et {0} transformations que vous avez déclarées", [tr.declarees]) : ""}.
         ${__("{0} articles consommés, {1} articles produits : {2} de valeur passent des uns aux autres, au coût des factures. Une transformation ne crée pas de valeur.", [tr.consommes, tr.produits, ba_dt(tr.valeur)])}
         ${ba_nul(tr.pertes) ? "" : __("{0} consommés sans rien produire sortent du stock (perte).", [ba_dt(tr.pertes)])}</div>` : ""}
 
@@ -538,12 +539,18 @@ class BilanAnnuel {
   // Écarts d'inventaire de l'année : ce qui manque est une perte, ce qui est en plus un gain ; ce qui n'a aucun coût
   // attend qu'on dise d'où il vient ou ce qu'il vaut.
   bloc_ecarts(ec, df, signe) {
-    if (!ec.manquants.articles && !ec.trouves.articles && !ec.correspondances.length && !ec.fixees.length && !df.articles && !df.rebut.articles) return "";
+    if (!ec.manquants.articles && !ec.trouves.articles && !ec.correspondances.length && !ec.fixees.length && !df.articles && !df.rebut.articles
+        && !(ec.inventaires && (ec.inventaires.probables.length || ec.inventaires.confirmes.length || ec.inventaires.refuses.length))) return "";
     const vient = (a) => `<button type="button" class="btn btn-default btn-xs" data-action="vient-de" data-article="${ba_esc(a)}">🔁 ${__("Vient d’un autre article")}</button>`;
     const geste = (a, v) => `${vient(a)}
       <button type="button" class="btn btn-default btn-xs" data-action="fixer-valeur" data-article="${ba_esc(a)}" data-valeur="${v}">✏️ ${__("Fixer sa valeur")}</button>`;
     const retirer = (de, vers) => `<button type="button" class="btn btn-default btn-xs" data-action="retirer-declaration" data-de="${ba_esc(de || "")}" data-vers="${ba_esc(vers)}">↩ ${__("Retirer")}</button>`;
     const declare = ec.correspondances.length + ec.fixees.length;
+    const iv = ec.inventaires || { probables: [], confirmes: [], refuses: [] };
+    const choisir = (piece, choix, texte) => `<button type="button" class="btn btn-default btn-xs" data-action="inventaire" data-piece="${ba_esc(piece)}" data-choix="${choix}">${texte}</button>`;
+    const mouvement = (x) => x.lignes.map((l) => `<span style="white-space:nowrap" title="${ba_esc(l.nom)}"><b>${l.qty > 0 ? "+" : "−"} ${ba_qte(Math.abs(l.qty))}</b> ${ba_esc(l.item_code)}</span>`).join(" · ");
+    const jour = (d) => frappe.datetime.str_to_user(d);
+    const decides = iv.confirmes.length + iv.refuses.length;
     return `<div class="ba-titre">${__("Écarts d’inventaire")}</div>
       <div class="ba-note">📦 ${__("D’après les inventaires de l’année dans ERPNext, tous dépôts réunis (magasin, hall, véhicules, techniciens, défectueux).")}
         ${__("{0} articles manquants : ils sortent du stock à leur coût, {1} de perte.", [ec.manquants.articles, ba_dt(ec.manquants.valeur)])}
@@ -569,6 +576,16 @@ class BilanAnnuel {
             <td title="${l.estimation ? ba_esc(__("Valeur ERPNext : {0}", [ba_dt(l.estimation.erpnext)])) : ""}">${ba_dt(l.valeur)}
               <div class="text-muted" style="font-size:11px">${l.estimation ? __("{0} % du prix ({1})", [Math.round(l.estimation.taux * 100), l.estimation.base === "groupe" ? __("son groupe") : __("tout le stock")]) : __("valeur ERPNext")}</div></td>
             <td><b>${ba_dt(l.montant)}</b></td><td style="text-align:right;white-space:nowrap">${geste(l.item_code, l.valeur)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
+      ${iv.probables.length ? `<details class="ba-import" open><summary style="cursor:pointer;font-weight:600">🔁 ${__("{0} inventaires qui ressemblent à une transformation", [iv.probables.length])}
+          <span class="ba-pastille en_attente">${__("à vous de dire")}</span></summary>
+        <div class="ba-note" style="margin:6px 0">${__("Dans le même inventaire, un article baisse et un autre du même groupe monte. Si c’était une transformation (ou une erreur de référence), la valeur de ce qui baisse passe à ce qui monte : ni perte ni gain. Sinon, cela reste un écart.")}</div>
+        <div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Inventaire")}</th><th style="text-align:left">${__("Ce qui baisse, ce qui monte")}</th><th>${__("Valeur en jeu")}</th><th></th></tr></thead>
+          <tbody>${iv.probables.map((x) => `<tr><td style="white-space:nowrap">${jour(x.date)} <span class="text-muted">${ba_esc(x.piece)}</span></td><td style="text-align:left">${mouvement(x)}</td><td>${ba_dt(x.valeur)}</td>
+            <td style="text-align:right;white-space:nowrap">${choisir(x.piece, "transformation", "✅ " + __("Transformation"))} ${choisir(x.piece, "ecart", "❌ " + __("Vrai écart"))}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
+      ${decides ? `<details class="ba-import"><summary style="cursor:pointer;font-weight:600">🔁 ${__("Inventaires que vous avez tranchés")} <span class="ba-pastille gris">${decides}</span></summary>
+        <div class="ba-defile"><table class="ba-table"><tbody>
+          ${iv.confirmes.map((x) => ({ x, dit: __("transformation") })).concat(iv.refuses.map((x) => ({ x, dit: __("vrai écart") }))).map(({ x, dit }) => `<tr><td style="white-space:nowrap">${jour(x.date)} <span class="text-muted">${ba_esc(x.piece)}</span></td>
+            <td style="text-align:left">${mouvement(x)}</td><td><b>${dit}</b></td><td style="text-align:right">${choisir(x.piece, "", "↩ " + __("Revenir"))}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
       ${declare ? `<details class="ba-import"><summary style="cursor:pointer;font-weight:600">✅ ${__("Ce que vous avez déclaré")} <span class="ba-pastille gris">${declare}</span></summary>
         ${ec.correspondances.map((c) => `<div class="regl"><span><b>${ba_qte(c.qty_de)} ${ba_esc(c.de)}</b> → <b>${ba_qte(c.qty_vers)} ${ba_esc(c.vers)}</b></span>
           <span class="text-muted">${c.applique ? __("cette année : {0} deviennent {1}, {2} de valeur suivent", [ba_qte(c.applique.qty_de), ba_qte(c.applique.qty_vers), ba_dt(c.applique.valeur)]) : __("rien à transformer cette année")}</span>
@@ -604,6 +621,12 @@ class BilanAnnuel {
       this.cache = {};
       this.aller(this.onglet);
     }, __("Valeur de {0}", [article]), __("Enregistrer"));
+  }
+
+  async decider_inventaire(piece, choix) {
+    await frappe.call({ method: BA_API + "decider_inventaire", args: { annee: this.annee, piece, choix }, freeze: true });
+    this.cache = {};
+    this.aller(this.onglet);
   }
 
   compter_trouves(expliques) {
