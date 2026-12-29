@@ -417,7 +417,7 @@ class BilanAnnuel {
         <tbody>${mois.slice(0, dernier).map((m, i) => { cumul += m.achat + m.depense;
           return `<tr><td style="text-align:left;text-transform:capitalize">${nom_mois(i)}</td>${ba_td(m.achat)}${ba_td(m.depense)}${ba_td(m.achat + m.depense)}${ba_td(cumul)}</tr>`; }).join("")}
           <tr class="total"><td style="text-align:left">${__("Total")}</td>${ba_td(a)}${ba_td(dp)}${ba_td(a + dp)}<td></td></tr></tbody></table></div>
-      <div class="ba-note">${__("Chaque paiement est compté le jour où il est sorti : paiements des factures d’achat datés de {0} (même pour une facture d’une autre année) et dépenses passées par écriture. « Espèces » suit la même règle que la page Caisse Espèces. Les postes non comptés et ce que vous payez vous-même n’y sont pas.", [this.annee])}</div></div>`);
+      <div class="ba-note">${__("Chaque paiement est compté le jour où il est sorti : paiements des factures d’achat datés de {0} (même pour une facture d’une autre année) et dépenses passées par écriture. « Espèces » compte les mêmes paiements que la page Caisse Espèces, mais au jour du paiement : la page, elle, range un paiement à la date de sa facture. Les postes non comptés et ce que vous payez vous-même n’y sont pas.", [this.annee])}</div></div>`);
     new frappe.Chart($z.find(".ba-evo-courbe")[0], {
       data: { labels, datasets: [{ name: __("Total"), values: total, chartType: "line" }, { name: __("Dépenses"), values: depenses, chartType: "line" },
         { name: __("Factures d’achat"), values: achats, chartType: "line" }] },
