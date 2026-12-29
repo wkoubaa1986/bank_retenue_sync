@@ -49,12 +49,14 @@ def correspondances() -> dict:
     `liste` : les transformations (« avec 1 bidon on fait 25 litres ») — elles valent pour chaque année où l'un manque
     et l'autre est en plus. `valeurs` : {article: valeur unitaire} fixée à la main pour un article qui n'a aucun coût
     (une machine montée). Dans la fiche, une valeur fixée est une ligne sans « de ». `expliques_seuls` : il a choisi de
-    ne compter un article trouvé en plus que s'il est expliqué (ligne « regle » d'une fiche, voir `regler_trouves`)."""
-    vues, liste, valeurs, expliques_seuls = set(), [], {}, False
+    ne compter un article trouvé en plus que s'il est expliqué ; `sans_ecarts` : il a choisi de ne pas compter les
+    écarts d'inventaire du tout, sauf les transformations (lignes « regle » d'une fiche, voir `poser_regle`)."""
+    vues, liste, valeurs, expliques_seuls, sans_ecarts = set(), [], {}, False, False
     for annee in sorted(frappe.get_all(DOCTYPE, pluck="name")):
         for c in reglages(annee)["transformations"]:
             if c.get("regle"):
                 expliques_seuls = expliques_seuls or c["regle"] == REGLE_EXPLIQUES_SEULS
+                sans_ecarts = sans_ecarts or c["regle"] == REGLE_SANS_ECARTS
                 continue
             if c.get("inventaire"):
                 continue
@@ -66,10 +68,11 @@ def correspondances() -> dict:
                 liste.append(c)
             else:
                 valeurs[c["vers"]] = flt(c.get("valeur"))
-    return {"liste": liste, "valeurs": valeurs, "expliques_seuls": expliques_seuls}
+    return {"liste": liste, "valeurs": valeurs, "expliques_seuls": expliques_seuls, "sans_ecarts": sans_ecarts}
 
 
 REGLE_EXPLIQUES_SEULS = "trouves_expliques_seuls"
+REGLE_SANS_ECARTS = "sans_ecarts"
 
 
 def choix_inventaires() -> dict:
@@ -98,14 +101,27 @@ def regler_trouves(annee, expliques_seuls: bool) -> bool:
     """Compter les articles trouvés en plus à l'inventaire à leur coût (défaut), ou seulement ceux qui sont expliqués
     (venus d'un autre article, ou de valeur fixée) : le choix vaut pour toutes les années, il est rangé avec les
     déclarations (une ligne « regle » dans la fiche de l'année où il a été fait)."""
+    return poser_regle(annee, REGLE_EXPLIQUES_SEULS, expliques_seuls)
+
+
+def regler_ecarts(annee, compter: bool) -> bool:
+    """Compter les écarts d'inventaire (défaut), ou non : seules restent alors les transformations — celles que les
+    recettes prouvent, celles qu'il a confirmées et celles qui y ressemblent tant qu'il n'a pas dit « vrai écart ».
+    Les quantités suivent toujours l'inventaire (`regles.valoriser`, `ecarts_comptes`). Vaut pour toutes les années."""
+    return not poser_regle(annee, REGLE_SANS_ECARTS, not compter)
+
+
+def poser_regle(annee, regle, active: bool) -> bool:
+    """Pose ou retire une règle qui vaut pour toutes les années : une ligne « regle » dans la fiche de l'année où le
+    choix a été fait. Les autres règles ne sont pas touchées."""
     for a in frappe.get_all(DOCTYPE, pluck="name"):
         liste = reglages(a)["transformations"]
-        garde = [c for c in liste if not c.get("regle")]
+        garde = [c for c in liste if c.get("regle") != regle]
         if len(garde) != len(liste):
             enregistrer(a, transformations=garde)
-    if expliques_seuls:
-        enregistrer(annee, transformations=reglages(annee)["transformations"] + [{"regle": REGLE_EXPLIQUES_SEULS}])
-    return bool(expliques_seuls)
+    if active:
+        enregistrer(annee, transformations=reglages(annee)["transformations"] + [{"regle": regle}])
+    return bool(active)
 
 
 def declarer_correspondance(annee, de, qty_de, vers, qty_vers):
@@ -910,7 +926,8 @@ def _mouvements(annee) -> dict:
     groupes = dict(frappe.db.sql("select name, item_group from `tabItem`"))
     debut = bornes(annee)[0]
     # Avant les reconditionnements, une transformation se saisissait par un inventaire : on la retire des écarts.
-    inv = R.transformations_d_inventaire(inventaires(annee), recettes(), groupes, choix_inventaires())
+    inv = R.transformations_d_inventaire(inventaires(annee), recettes(), groupes, choix_inventaires(),
+                                         presque=correspondances()["sans_ecarts"])
     ecarts = R.retirer_des_ecarts(ecarts_inventaire(annee), inv["retire"])
     for e in ecarts:
         if e["qty"] > 1e-6 and flt(e.get("valeur")) <= 1e-9:
@@ -949,7 +966,8 @@ def _valoriser(lignes, m: dict, corr: dict) -> dict:
     avec ce prix : d'où un second passage, une fois les coûts des autres articles connus."""
     def passer(ecarts):
         return R.valoriser(lignes, m["entrees"]["lignes"], m["sorties"]["lignes"], m["transformations"], ecarts,
-                           corr["liste"], corr["valeurs"], gains=not corr.get("expliques_seuls"))
+                           corr["liste"], corr["valeurs"], gains=not corr.get("expliques_seuls"),
+                           ecarts_comptes=not corr.get("sans_ecarts"))
 
     v = passer(m["ecarts"])
     est = R.estimer_valeurs([x["item_code"] for x in v["sans_cout"]], v["lignes"], m.get("prix") or {}, m.get("groupes") or {})
@@ -1105,6 +1123,10 @@ def stock(annee, article: str | None = None) -> dict:
         "manquants": {"articles": v["totaux"]["articles_manquants"], "valeur": v["totaux"]["manquants"]},
         "trouves": {"articles": v["totaux"]["articles_trouves"], "valeur": v["totaux"]["trouves"]},
         "expliques_seuls": bool(corr.get("expliques_seuls")),
+        "sans_ecarts": bool(corr.get("sans_ecarts")),
+        "gardes": {"articles": v["totaux"]["articles_manquants_gardes"], "valeur": v["totaux"]["manquants_gardes"]},
+        "perdus": {"articles": v["totaux"]["articles_perdus"], "valeur": round(sum(x["montant"] for x in v["perdus"]), 3),
+                   "lignes": sorted(({**x, "nom": nom(x["item_code"])} for x in v["perdus"]), key=lambda x: -x["montant"])[:200]},
         "inventaires": {"probables": sorted(inventaires_dits(inv["probables"]), key=lambda x: -x["valeur"]),
                         "confirmes": inventaires_dits(inv["confirmes"]), "refuses": inventaires_dits(inv["refuses"])},
         "non_comptes": {"articles": v["totaux"]["articles_non_comptes"], "valeur": v["totaux"]["trouves_non_comptes"],

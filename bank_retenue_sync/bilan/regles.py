@@ -587,7 +587,7 @@ def composants(qty: float, composition: list, pour: float = 1.0) -> list:
 
 def valoriser(initial: list, entrees: list, sorties: list, transformations: list | None = None,
               ecarts: list | None = None, correspondances: list | None = None, valeurs: dict | None = None,
-              gains: bool = True) -> dict:
+              gains: bool = True, ecarts_comptes: bool = True) -> dict:
     """Le stock d'après les factures, article par article.
 
     `initial` : [{"item_code", "qty", "valeur" (unitaire)}] ; `entrees` : [{"item_code", "qty", "montant"}] (lignes de
@@ -613,6 +613,13 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     correspondance n'explique pas et dont il n'a pas fixé la valeur entre en QUANTITÉ seulement, sans valeur. Aucun
     gain n'est donc montré à l'inventaire ; il apparaît à la vente (l'article coûte moins cher à l'unité). Ce qui
     n'est pas compté est rendu à part (`non_comptes`, `totaux["trouves_non_comptes"]`).
+
+    `ecarts_comptes` faux (choix du propriétaire : « ne pas compter les écarts d'inventaire ») : les QUANTITÉS suivent
+    toujours l'inventaire, la VALEUR ne bouge plus. Un manquant sort en quantité et sa valeur reste sur ce qui reste
+    de l'article (`manquants_gardes`) ; un trouvé en plus entre sans valeur, comme avec `gains` faux. Ni perte ni gain
+    au jour de l'inventaire : l'effet se voit à la vente. Seule exception : un article dont il ne reste RIEN — sa
+    valeur n'a plus rien pour la porter, elle sort quand même (`totaux["manquants"]`, liste `perdus`). Ce que les
+    correspondances expliquent et les valeurs qu'il a fixées comptent toujours.
 
     Coût moyen de l'année = valeur (initiale + achats + transformations + écarts) / quantité de même.
     """
@@ -695,7 +702,7 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
                            "qty_vers": round(fois * q_vers, 6), "valeur": round(v, 3)})
     manquants = trouves = 0.0
     n_manquants = n_trouves = 0
-    sans_cout, fixees, non_comptes = [], [], []
+    sans_cout, fixees, non_comptes, manquants_gardes, perdus = [], [], [], [], []
     for code in sorted(reste):
         q = -reste[code]
         if q <= 1e-6:
@@ -703,9 +710,17 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
         v = retirer(code, q)
         x = a(code)
         x["qty_ecart"] -= q
+        n_manquants += 1
+        if not ecarts_comptes:
+            if x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"] > 1e-9:
+                manquants_gardes.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
+                continue                       # la valeur reste sur les unités qui restent
+            v = max(x["valeur_initiale"] + x["valeur_entree"] + x["valeur_transfo"] + x["valeur_ecart"], 0.0)
+            if v <= 1e-9:
+                continue
+            perdus.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
         x["valeur_ecart"] -= v
         manquants += v
-        n_manquants += 1
     for code in sorted(reste):
         q = reste[code]
         if q <= 1e-6:
@@ -714,7 +729,7 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
         dispo = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"]
         valeur = x["valeur_initiale"] + x["valeur_entree"] + x["valeur_transfo"] + x["valeur_ecart"]
         base = x["qty_initiale"] + x["qty_entree"]
-        compte = gains
+        compte = gains and ecarts_comptes
         if dispo > 1e-9 and valeur > 1e-9:
             cout = valeur / dispo
         elif base > 1e-9 and x["valeur_initiale"] + x["valeur_entree"] > 1e-9:
@@ -775,8 +790,11 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     tot["trouves_sans_cout"] = round(sum(l["montant"] for l in sans_cout if l["compte"]), 3)
     tot["trouves_non_comptes"] = round(sum(l["montant"] for l in non_comptes), 3)
     tot["articles_non_comptes"] = len(non_comptes)
+    tot["manquants_gardes"] = round(sum(l["montant"] for l in manquants_gardes), 3)
+    tot["articles_manquants_gardes"] = len(manquants_gardes)
+    tot["articles_perdus"] = len(perdus)
     return {"lignes": lignes, "totaux": tot, "sans_cout": sans_cout, "fixees": fixees, "correspondances": appliquees,
-            "non_comptes": non_comptes}
+            "non_comptes": non_comptes, "manquants_gardes": manquants_gardes, "perdus": perdus}
 
 
 TYPE_INVENTAIRE = "Inventaire (transformation)"
@@ -800,7 +818,8 @@ def recettes(pieces: list) -> dict:
     return {p: [dict(cle) for cle, _n in sorted(v.items(), key=lambda kv: (-kv[1], kv[0]))] for p, v in sorted(vues.items())}
 
 
-def transformations_d_inventaire(inventaires: list, recettes: dict, groupes: dict, choix: dict | None = None) -> dict:
+def transformations_d_inventaire(inventaires: list, recettes: dict, groupes: dict, choix: dict | None = None,
+                                 presque: bool = False) -> dict:
     """Ce qui, dans les inventaires de l'année, était en réalité une transformation et non un écart.
 
     Avant les reconditionnements, une transformation se saisissait par un inventaire : les pièces baissent, le produit
@@ -810,7 +829,9 @@ def transformations_d_inventaire(inventaires: list, recettes: dict, groupes: dic
       (`recettes`), ou l'inverse (démontage) — dans la limite de ce que l'inventaire montre.
     - PROBABLE : ce qui reste d'un petit inventaire (2 à PROBABLE_MAXI articles, tous du même groupe d'articles, l'un
       monte, l'autre baisse). Le propriétaire tranche (`choix` : {pièce: "transformation" | "ecart"}) ; sans choix,
-      cela reste un écart et la pièce est proposée (`probables`).
+      cela reste un écart et la pièce est proposée (`probables`). `presque` vrai (il a choisi de ne garder des
+      inventaires que les transformations « explicables ou presque ») : sans choix, c'est une transformation — la
+      pièce reste proposée, marquée `appliquee`, tant qu'il n'a pas tranché.
 
     Rend {"pieces" (pour `valoriser`), "retire" ({article: quantité à ôter de l'écart net de l'année}), "probables",
     "confirmes", "refuses", "prouvees" (nombre d'inventaires)}.
@@ -852,13 +873,18 @@ def transformations_d_inventaire(inventaires: list, recettes: dict, groupes: dic
             continue
         fiche = {"piece": inv["piece"], "date": inv["date"],
                  "lignes": [{"item_code": c, "qty": q} for c, q in sorted(reste.items(), key=lambda x: (x[1], x[0]))]}
-        if choix.get(inv["piece"]) == "transformation":
+        dit = choix.get(inv["piece"])
+        if dit == "transformation" or (presque and dit != "ecart"):
             oter(reste)
-            confirmes.append(fiche)
-            pieces.append({"piece": inv["piece"], "date": inv["date"], "type": TYPE_INVENTAIRE, "source": "confirme",
+            if dit:
+                confirmes.append(fiche)
+            else:
+                probables.append(dict(fiche, appliquee=True))
+            pieces.append({"piece": inv["piece"], "date": inv["date"], "type": TYPE_INVENTAIRE,
+                           "source": "confirme" if dit else "presque",
                            "lignes": [{"item_code": c, "qty": q, "poids": max(montant.get(c, 0.0), 0.0) if q > 0 else 0.0}
                                       for c, q in sorted(reste.items())]})
-        elif choix.get(inv["piece"]) == "ecart":
+        elif dit == "ecart":
             refuses.append(fiche)
         else:
             probables.append(fiche)

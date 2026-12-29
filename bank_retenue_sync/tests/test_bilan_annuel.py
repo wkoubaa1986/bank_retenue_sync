@@ -495,6 +495,54 @@ class TestStock(unittest.TestCase):
         t = R.transformations_d_inventaire(inv, {}, groupes, {"INV-1": "ecart"})
         self.assertEqual((t["retire"], [x["piece"] for x in t["refuses"]], t["probables"], t["pieces"]), ({}, ["INV-1"], [], []))
 
+    def test_ecarts_non_comptes_la_valeur_ne_bouge_pas(self):
+        """Son choix : les quantités suivent l'inventaire, ni perte ni gain. Sauf l'article dont il ne reste rien."""
+        initial = [{"item_code": "A", "qty": 10, "valeur": 100}, {"item_code": "B", "qty": 4, "valeur": 50},
+                   {"item_code": "C", "qty": 5, "valeur": 20}]
+        ecarts = [{"item_code": "A", "qty": -4, "valeur": 100}, {"item_code": "B", "qty": -4, "valeur": 50},
+                  {"item_code": "C", "qty": 5, "valeur": 20}, {"item_code": "N", "qty": 2, "valeur": 70}]
+        v = R.valoriser(initial, [], [{"item_code": "A", "qty": 3}, {"item_code": "C", "qty": 10}, {"item_code": "N", "qty": 1}],
+                        ecarts=ecarts, ecarts_comptes=False)
+        par = {l["item_code"]: l for l in v["lignes"]}
+        t = v["totaux"]
+        self.assertEqual((par["A"]["qty_finale"], par["A"]["valeur_ecart"]), (3.0, 0.0))
+        self.assertAlmostEqual(par["A"]["cout_moyen"], 1000 / 6, places=5, msg="la valeur des 4 manquants reste sur les 6 qui restent")
+        self.assertEqual((par["B"]["qty_finale"], par["B"]["valeur_ecart"]), (0.0, -200.0), "il ne reste rien de B : sa valeur sort")
+        self.assertEqual((par["C"]["qty_finale"], par["C"]["cout_moyen"], par["C"]["cout_sorties"]), (0.0, 10.0, 100.0))
+        self.assertEqual((par["N"]["qty_finale"], par["N"]["valeur_finale"], par["N"]["alertes"]), (1.0, 0.0, ["a_verifier"]))
+        self.assertEqual((t["manquants"], t["trouves"], t["negatifs"], t["sans_valeur"]), (200.0, 0.0, 0, 0))
+        self.assertEqual((t["manquants_gardes"], t["articles_manquants_gardes"], t["articles_perdus"]), (400.0, 1, 1))
+        self.assertEqual((t["trouves_non_comptes"], t["articles_non_comptes"]), (240.0, 2))
+        self.assertEqual([x["item_code"] for x in v["perdus"]], ["B"])
+        self.assertAlmostEqual(t["valeur_initiale"] + t["valeur_ecart"] - t["cout_sorties"] - t["valeur_finale"], 0.0, places=2)
+        # par défaut, rien ne change : un manquant est une perte, un trouvé en plus un gain
+        d = R.valoriser(initial, [], [], ecarts=ecarts)["totaux"]
+        self.assertEqual((d["manquants"], d["trouves"], d["manquants_gardes"], d["articles_perdus"]), (600.0, 240.0, 0, 0))
+
+    def test_ecarts_non_comptes_ce_qui_est_explique_compte(self):
+        """Une transformation déclarée et une valeur fixée restent comptées quand les écarts ne le sont plus."""
+        v = R.valoriser([{"item_code": "BIDON", "qty": 2, "valeur": 250}], [], [],
+                        ecarts=[{"item_code": "BIDON", "qty": -1, "valeur": 250}, {"item_code": "LITRE", "qty": 25, "valeur": 9},
+                                {"item_code": "F", "qty": 1, "valeur": 0}],
+                        correspondances=[{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}], valeurs={"F": 300},
+                        ecarts_comptes=False)
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertEqual((par["LITRE"]["valeur_transfo"], par["BIDON"]["valeur_transfo"]), (250.0, -250.0))
+        self.assertEqual((v["totaux"]["trouves"], v["totaux"]["manquants"], v["totaux"]["articles_non_comptes"]), (300.0, 0.0, 0))
+
+    def test_inventaire_presque_une_transformation(self):
+        """Écarts non comptés : un petit inventaire qui y ressemble est une transformation tant qu'il n'a pas dit non."""
+        inv = [{"piece": "INV-1", "date": "2025-10-27", "lignes": [{"item_code": "AP-5", "qty": -12, "montant": -600},
+                                                                 {"item_code": "SP-5", "qty": 14, "montant": 700}]}]
+        groupes = {"AP-5": "Pompes", "SP-5": "Pompes"}
+        t = R.transformations_d_inventaire(inv, {}, groupes, presque=True)
+        self.assertEqual(([p["source"] for p in t["pieces"]], t["retire"]), (["presque"], {"AP-5": -12.0, "SP-5": 14.0}))
+        self.assertEqual([(x["piece"], x.get("appliquee")) for x in t["probables"]], [("INV-1", True)], "toujours proposé")
+        t = R.transformations_d_inventaire(inv, {}, groupes, {"INV-1": "ecart"}, presque=True)
+        self.assertEqual((t["pieces"], t["retire"], len(t["refuses"])), ([], {}, 1), "« vrai écart » : il a tranché")
+        t = R.transformations_d_inventaire(inv, {}, groupes, {"INV-1": "transformation"}, presque=True)
+        self.assertEqual(([p["source"] for p in t["pieces"]], len(t["confirmes"]), t["probables"]), (["confirme"], 1, []))
+
     def test_grand_inventaire_jamais_devine(self):
         g = dict.fromkeys("ABCDE", "G")
         inv = [{"piece": "INV", "date": "2026-10-28", "lignes": [{"item_code": c, "qty": q} for c, q in zip("ABCDE", (-1, 2, -3, 4, -5))]}]

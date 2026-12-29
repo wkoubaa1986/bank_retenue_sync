@@ -243,6 +243,15 @@ def compter_trouves(annee, expliques_seuls):
 
 
 @frappe.whitelist()
+def compter_ecarts(annee, compter):
+    """Le choix du propriétaire pour les écarts d'inventaire : les compter (1) — un manquant est une perte, un trouvé
+    en plus un gain — ou non (0) : il ne reste que les transformations, prouvées ou qui y ressemblent ; les quantités
+    suivent toujours l'inventaire, la valeur ne bouge plus. Vaut pour toutes les années. N'écrit rien dans le stock."""
+    _acces()
+    return L.regler_ecarts(annee, bool(cint(compter)))
+
+
+@frappe.whitelist()
 def decider_inventaire(annee, piece, choix=None):
     """Ce que le propriétaire dit d'un petit inventaire où un article baisse et un autre monte : « transformation » (la
     valeur de ce qui baisse passe à ce qui monte), « ecart » (une perte et un gain, comme avant), ou rien : la
