@@ -1,12 +1,16 @@
 """Bilan annuel : ce que le proprietaire a saisi sur le dev, reporte en prod (29/12/2026).
 
-Trois choses, rangees dans les fiches « BRS Bilan Annuel » :
-- le stock initial de 2025 : son etat de stock au 31/12/2024, cumule par article (codes d'aujourd'hui) ;
+Ses fiches « BRS Bilan Annuel » du dev, telles qu'il les a laissees :
+- le stock initial de 2025 : son etat de stock au 31/12/2024, cumule par article (codes d'aujourd'hui), avec ce qui
+  a ete ajoute pour les negatifs (lignes « ajout ») et ce que le rapprochement d'ERPNext ote a chaque ligne
+  (« retire ») — le total saisi ne change pas ;
 - sur les factures d'achat d'import : les postes qu'il a coches « a ne pas compter » ;
 - sur ces memes factures : la valeur pour le stock selon son comptable (valeur en douane, transport maritime,
   transitaire, droits de douane, frais locaux), avec les formules qu'il a tapees ;
 - pour les articles trouves en plus a l'inventaire sans aucun cout : d'ou ils viennent (« 1 bidon -> 25 litres ») ou
-  la valeur qu'il leur a fixee.
+  la valeur qu'il leur a fixee ;
+- ses choix : les inventaires qui etaient des transformations, « ne pas compter les ecarts d'inventaire », le
+  stock final vise par le rapprochement.
 
 Rien n'ecrase ce qui serait deja saisi en prod : un stock initial deja la est garde, une facture qui a deja un choix
 aussi. Un article ou une facture introuvable est laisse de cote et signale. Les postes sont reconnus par leur
@@ -31,7 +35,8 @@ def _stock(lignes: list, connus: dict) -> list:
         if not code:
             print("bilan annuel : article introuvable, laisse de cote :", l["item_code"], l["qty"], l["valeur"])
             continue
-        garde.append({"item_code": code, "qty": l["qty"], "valeur": l["valeur"]})
+        garde.append({"item_code": code, "qty": l["qty"], "valeur": l["valeur"],
+                      **{k: l[k] for k in ("ajout", "retire") if l.get(k)}})
     return garde
 
 
@@ -73,9 +78,10 @@ def execute():
                 change = True
         declare = None
         if voulu.get("transformations") and not actuel["transformations"]:
-            declare = [c for c in voulu["transformations"] if all(frappe.db.exists("Item", a) for a in (c.get("de"), c.get("vers")) if a)]
+            declare = [c for c in voulu["transformations"] if all(frappe.db.exists("Item", a) for a in (c.get("de"), c.get("vers")) if a)
+                       and (not c.get("inventaire") or frappe.db.exists("Stock Reconciliation", c["inventaire"]))]
             if len(declare) != len(voulu["transformations"]):
-                print("bilan annuel :", len(voulu["transformations"]) - len(declare), "declaration(s) d'inventaire sur un article introuvable, laissee(s) de cote")
+                print("bilan annuel :", len(voulu["transformations"]) - len(declare), "declaration(s) sur un article ou un inventaire introuvable, laissee(s) de cote")
         if stock or change or declare:
             L.enregistrer(annee, stock_initial=stock or None, imports=imports if change else None, transformations=declare or None)
         faites.append(int(annee))
