@@ -151,8 +151,9 @@ def extract_invoice(pdf_bytes: bytes, extra_hint: str = None) -> dict:
 _HONORAIRE_SYSTEM = (
     "Tu extrais les donnees d'une NOTE D'HONORAIRE (facture d'un cabinet comptable, contexte "
     "tunisien). Reponds STRICTEMENT en JSON (aucun texte hors JSON) avec ces cles : "
-    "invoice_no (chaine, numero imprime de la note sans prefixe, ex. 54/26, conserver les zeros "
-    "et la barre oblique, null si absent ou illisible, ne jamais deduire de la periode), "
+    "invoice_no (chaine, numero exact de la note sans le libelle « N° : », ex. 54/26 ou "
+    "NIBEFE-I13-2026-000066. Conserver les lettres, chiffres, zeros initiaux, tirets, espaces "
+    "internes et barres obliques eventuelles. Si absent ou illisible, null. Ne jamais le deduire de la periode), "
     "invoice_date (YYYY-MM-DD, date de la note), total_ht (number), total_tva (number), "
     "timbre_fiscal (number, droit de timbre), total_ttc (number, Total Facture TTC), "
     "retenue_source (number : R/S retenue a la source, souvent 3%), "

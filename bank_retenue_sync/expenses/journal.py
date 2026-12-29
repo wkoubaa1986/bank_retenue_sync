@@ -10,7 +10,6 @@ tant que ce parametre n'existe pas, on reste en brouillon.
 """
 from __future__ import annotations
 
-import re
 from datetime import timedelta
 
 import frappe
@@ -445,18 +444,20 @@ def create_honoraire_journal_entry(extract: dict, pdf=None, submit=None, insert=
     if regle:
         # Le net imprimé peut ignorer la retenue. Contrôler le TTC indépendamment
         # avant de remplacer les DEUX crédits, pour ne pas masquer une erreur de lecture.
-        total = round(charge + tva, 3)
-        if total <= 0 or (extract.get("total_ttc") is not None
-                          and round(float(extract["total_ttc"]), 3) != total):
+        total = round(float(extract.get("total_ttc") or 0), 3)
+        if not total:
+            raise UnbalancedEntry("Total de la note non lu. Vérifiez le TTC sur la facture.")
+        if total < 0 or total != round(charge + tva, 3):
             raise UnbalancedEntry("Le total de la note ne correspond pas au HT, à la TVA et au timbre.")
         note = recurrentes.honoraire(total, tva, taux=regle.get("taux"))
         if not 0 < note["taux"] < 100:
             raise ValueError("Vérifiez le taux de retenue des honoraires.")
         numero = str(extract.get("invoice_no") or "").strip()
-        if re.fullmatch(r"[\w./-]+", numero) and any(c.isdigit() for c in numero):
+        if (len(numero) <= 64 and any(c.isdecimal() for c in numero)
+                and all(c.isalpha() or c.isdecimal() or c in " /-" for c in numero)):
             remark += f" | Facture n° {numero}"
         if rs and round(rs, 3) != note["retenue"]:
-            remark += f" | Retenue indiquée {rs:.3f} DT, retenue calculée {note['retenue']:.3f} DT"
+            remark += f" | Retenue indiquée {rs:.3f} DT, retenue calculée {note['retenue']:.3f} DT".replace(".", ",")
         rs, net = note["retenue"], note["net"]
 
     company = _company_of(HONORAIRE_CHARGE_ACCOUNT)

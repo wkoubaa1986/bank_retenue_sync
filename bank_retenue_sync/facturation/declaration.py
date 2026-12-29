@@ -19,6 +19,8 @@ formulaire ; les lectures vivent dans `api.cloture.get_declaration`.
 """
 from __future__ import annotations
 
+from datetime import date
+
 from bank_retenue_sync.tej import recurrentes
 
 PRECISION = 3
@@ -116,8 +118,9 @@ def _loyer(charges, hyp):
     # Le local est payé par bimestre. Répartir le virement avant l'arrondi au millime.
     calcul = recurrentes.loyer(_arr(dernier.get("vire")) / 2, dernier.get("taux"))
     if calcul["base"]:
+        jour = date.fromisoformat(str(dernier["date"])).strftime("%d/%m/%Y")
         return _ligne("loyer", "Loyer", calcul["base"], calcul["taux"], calcul["retenue"], "exacte",
-                      f"virement du {dernier['date']} réparti sur deux mois, retenue prise en charge")
+                      f"virement du {jour} réparti sur deux mois, retenue prise en charge")
     base = _arr(hyp.get("loyer_base"))
     return _ligne("loyer", "Loyer", base, TAUX["loyer"], base * TAUX["loyer"] / 100, "hypothese",
                   "loyer mensuel déclaré, payé avec la déclaration (compte Taxe Loyer)")
@@ -133,7 +136,7 @@ def _honoraires(charges, hyp):
         return _ligne("honoraires", "Honoraire", sum(n["assiette"] for n in notes), notes[0]["taux"],
                       sum(n["retenue"] for n in notes), "exacte",
                       "notes comptabilisées dans le mois, hors rattrapages des mois précédents")
-    # Ancien calcul tant que la règle n'est pas activée.
+    # Ancien calcul hors de la période couverte par la règle active.
     lu = charges.get("honoraires_retenue") if source is None else None
     base = _arr(_arr(lu) * 100.0 / TAUX["honoraires"]) if lu is not None else _arr(hyp.get("honoraires_base"))
     note = "aucune note d'honoraires payée dans le mois : dernière déclaration reprise"

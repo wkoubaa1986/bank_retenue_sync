@@ -380,6 +380,123 @@ class TestReglementHonoraire(unittest.TestCase):
             self.assertFalse(paires)
             self.assertEqual(d["status"], "ambigu")
 
+    def deux_notes(self, **champs):
+        autre = dict(self.note, name="JV-13", posting_date=date(2026, 12, 28), attente=231.86, passee=7.14)
+        autre.update(champs)
+        pieces = [dict(autre, montant=autre["attente"]), self.facture]
+        notes = [self.oct, self.nov, self.note, autre]
+        virement = dict(self.vir, debit=231.86, date=date(2026, 12, 30), reference="FTAUTRE")
+        return pieces, notes, virement
+
+    def test_deux_notes_reglees_dans_l_ordre_avec_reprise_une_seule_fois(self):
+        pieces, notes, autre = self.deux_notes()
+        avant = [n.copy() for n in notes]
+        juridique = dict(self.facture, name="JUR", montant=217.58)
+        paires, [d] = self.apparier([autre, self.vir], [juridique, *pieces], notes)
+        self.assertEqual((d["je"], d["status"]), ("JUR", "en attente"))
+        self.assertEqual([(p["facture"]["name"], p["mouvement"]["debit"], p["decision"]["retenue"],
+                           p["decision"]["notes_reprises"]) for p in paires],
+                         [("JV-12", 217.58, 21.42, 2), ("JV-13", 231.86, 7.14, 0)])
+        self.assertEqual(notes, avant)
+        # Le second ne peut pas reprendre encore un des deux arriérés déjà soldés.
+        paires, diag = self.apparier([self.vir, dict(autre, debit=224.72)], pieces, notes)
+        self.assertFalse(paires)
+        self.assertEqual([d["status"] for d in diag], ["ambigu", "ambigu"])
+
+    def test_deux_virements_le_meme_jour_un_seul_ordre_possible_par_les_montants(self):
+        pieces, notes, autre = self.deux_notes(total=298.5, tva=47.5, attente=289.575, passee=8.925)
+        # Le premier est payé en entier, le second reprend sa retenue, sans dette antérieure.
+        premier = dict(self.vir, debit=239)
+        second = dict(autre, debit=282.435, date=premier["date"])
+        paires, diag = self.apparier([second, premier], pieces, notes[2:])
+        self.assertFalse(diag)
+        self.assertEqual([p["mouvement"] for p in paires], [premier, second])
+        self.assertEqual([p["decision"]["retenue"] for p in paires], [0, 16.065])
+
+    def test_deux_notes_du_meme_jour_ne_peuvent_pas_reprendre_les_memes_arrieres(self):
+        pieces, notes, autre = self.deux_notes(posting_date=self.note["posting_date"], total=298.5,
+                                               tva=47.5, attente=289.575, passee=8.925)
+        paires, diag = self.apparier([self.vir, dict(autre, debit=282.435)], pieces, notes)
+        self.assertFalse(paires)
+        self.assertEqual([d["status"] for d in diag], ["ambigu", "ambigu"])
+        paires, diag = self.apparier([self.vir, dict(autre, debit=289.575)], pieces, notes)
+        self.assertFalse(diag)
+        self.assertEqual([p["decision"]["notes_reprises"] for p in paires], [2, 0])
+
+    def test_a_date_de_note_egale_un_rattrapage_ne_precede_pas_le_paiement_entier(self):
+        pieces, notes, autre = self.deux_notes(posting_date=self.note["posting_date"], total=298.5,
+                                               tva=47.5, attente=289.575, passee=8.925)
+        paires, diag = self.apparier([dict(self.vir, debit=282.435), dict(autre, debit=239)], pieces, notes[2:])
+        self.assertFalse(paires)
+        self.assertEqual([d["status"] for d in diag], ["ambigu", "ambigu"])
+        paires, diag = self.apparier([dict(self.vir, debit=298.5), dict(autre, debit=222.935)], pieces, notes[2:])
+        self.assertFalse(diag)
+        self.assertEqual([p["facture"]["name"] for p in paires], ["JV-13", "JV-12"])
+
+    def test_deux_notes_aucun_choix_sur_une_affectation_incomplete_ou_incertaine(self):
+        pieces, notes, autre = self.deux_notes()
+        for virements in (
+                [self.vir, dict(autre, date=self.vir["date"])],  # les deux ordres sont possibles
+                [dict(self.vir, debit=231.86), autre],
+                [self.vir, dict(autre, debit=231.861)],  # le socle seul tolère quelques millimes
+                [self.vir, dict(autre, debit=230)],
+                [self.vir, dict(autre, reference="")],
+                [self.vir, dict(autre, reference=self.vir["reference"].lower() + "\\TN1")],
+                [self.vir, dict(autre, operation="VIR AUTRE")],
+                [self.vir, autre, dict(autre, reference="FT-TROIS")],
+                [self.vir, autre, _vir(239, 30, 12, reference="FT-TROIS")],
+                [self.vir, dict(autre, date=date(2027, 6, 1))]):
+            with self.subTest(virements=virements):
+                paires, diag = self.apparier(virements, pieces, notes)
+                self.assertFalse(paires)
+                self.assertEqual([d["status"] for d in diag], ["ambigu", "ambigu"])
+        self.assertFalse(self.apparier([self.vir, autre], pieces, notes, consommes={"FTAUTRE"})[0])
+
+    def test_deux_reglements_conservent_chacun_dates_piece_et_credits(self):
+        pieces, notes, autre = self.deux_notes()
+        anciennes = []
+        for n in notes[2:]:
+            lignes = [dict(l) for l in self.anciennes]
+            lignes[-1]["credit_in_account_currency"] = n["attente"]
+            lignes[-2]["credit_in_account_currency"] = n["passee"]
+            ancienne = Mock(posting_date=n["posting_date"], docstatus=1, user_remark="Note " + n["name"], accounts=lignes)
+            ancienne.name = n["name"]
+            anciennes.append(ancienne)
+        with patch.object(AR.recurrentes, "regles", return_value=[self.REGLE]), \
+                patch.object(AR, "pieces_en_attente", return_value=pieces), \
+                patch.object(AR, "notes_honoraires", return_value=notes), patch.object(AR, "frappe") as f, \
+                patch.object(AR, "_fichiers_de", side_effect=lambda nom: [nom + ".pdf"]), \
+                patch.object(AR.journal, "_attach") as joindre, \
+                patch.object(AR.journal, "_auto_submit_enabled", return_value=True), \
+                patch.object(AR.journal, "build_journal_entry", side_effect=[Mock(), Mock()]) as creer:
+            f.get_doc.side_effect = anciennes
+            res = AR.process_reglements([autre, self.vir], consommes=set(), only="honoraire")
+        self.assertEqual([d["status"] for d in res], ["regle", "regle"], res)
+        f.db.rollback.assert_not_called()
+        for i, (vir, rs) in enumerate(((self.vir, 21.42), (autre, 7.14))):
+            appel = creer.call_args_list[i]
+            self.assertEqual(appel.args[1], notes[i + 2]["posting_date"])
+            self.assertEqual(appel.kwargs["cheque_date"], vir["date"])
+            self.assertIn(vir["reference"], appel.kwargs["remark"])
+            self.assertEqual([l["credit"] for l in appel.args[2] if "credit" in l], [vir["debit"], rs])
+            self.assertEqual(joindre.call_args_list[i].args[1], [notes[i + 2]["name"] + ".pdf"])
+
+    def test_les_deux_reglements_dependent_l_un_de_l_autre(self):
+        pieces, notes, autre = self.deux_notes()
+        with patch.object(AR.recurrentes, "regles", return_value=[self.REGLE]), \
+                patch.object(AR, "pieces_en_attente", return_value=pieces), \
+                patch.object(AR, "notes_honoraires", return_value=notes), patch.object(AR, "frappe") as f, \
+                patch.object(AR, "regler") as regler:
+            for effets in ([ValueError("1")], [{"status": "regle"}, ValueError("2")]):
+                regler.reset_mock()
+                f.db.reset_mock()
+                regler.side_effect = effets
+                res = AR.process_reglements([autre, self.vir], consommes=set(), only="honoraire")
+                self.assertEqual([d["status"] for d in res], ["error", "error"])
+                self.assertEqual(regler.call_count, len(effets))
+                f.db.savepoint.assert_called_once_with("reglement_honoraire")
+                f.db.rollback.assert_called_once_with(save_point="reglement_honoraire")
+
     def test_les_honoraires_juridiques_au_decouvert_ne_sont_pas_la_note_du_comptable(self):
         autre = dict(self.facture, name="AUTRE", montant=217.58)
         [paire], [d] = self.apparier(pieces=[autre, self.facture])

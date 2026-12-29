@@ -1,6 +1,7 @@
 """Projection mensuelle des retenues récurrentes, sans site."""
 import inspect
 import unittest
+from datetime import date
 from unittest.mock import patch
 
 import frappe
@@ -41,6 +42,28 @@ class TestDeclarationRecurrentes(unittest.TestCase):
             notes.assert_not_called()
             f.get_all.assert_not_called()
 
+    def test_avant_la_regle_les_notes_saisies_au_net_ne_remplacent_pas_l_hypothese(self):
+        hon = {"nature": "Honoraires", "depuis": "2026-11-01", "arrieres_depuis": date(2026, 8, 15)}
+        with patch.object(recurrentes, "regles", return_value=[hon]), \
+                patch.object(reglement, "notes_honoraires") as notes:
+            for mois, net, tva, base in (("2026-06", 463.72, 76, 476), ("2026-07", 231.86, 38, 238)):
+                notes.return_value = [dict(name="N", total=net, tva=tva, docstatus=1)]
+                charges = cloture._retenues_recurrentes(*cloture.periode.bornes(mois))
+                hyp = declaration.hypotheses_par_defaut(mois)
+                for valeur in (base, base + 10):
+                    corrige = declaration.fusionner_hypotheses(hyp, {"honoraires_base": valeur})
+                    res = declaration.estimer({"charges": charges}, corrige)
+                    ligne = next(l for l in res["retenues"]["lignes"] if l["cle"] == "honoraires")
+                    self.assertEqual((ligne["base"], ligne["montant"], ligne["source"]),
+                                     (valeur, round(valeur * 0.03, 3), "hypothese"))
+            notes.assert_not_called()
+            notes.return_value = [dict(name="N", total=239, tva=38, docstatus=1)]
+            aout = cloture._retenues_recurrentes("2026-08-01", "2026-08-31")
+            self.assertEqual(self.projection(**aout)["honoraires"], (238, 7.14, "exacte"))
+            hon["arrieres_depuis"] = None
+            self.assertNotIn("honoraires", cloture._retenues_recurrentes("2026-10-01", "2026-10-31"))
+            self.assertIn("honoraires", cloture._retenues_recurrentes("2026-11-01", "2026-11-30"))
+
     @patch("frappe.get_system_settings", new=lambda key: None)
     def test_ecran_dernier_loyer_identifie_et_note_du_mois_sans_tripler_le_rattrapage(self):
         regles = [{"nature": "Loyer", "motif_virement": "bailleur", "taux": 10,
@@ -67,6 +90,6 @@ class TestDeclarationRecurrentes(unittest.TestCase):
         self.assertNotIn("PRIVE", str(res))
         lignes = res["estimation"]["retenues"]["lignes"]
         self.assertEqual([l["montant"] for l in lignes[2:]], [336.111, 7.14, 1])
-        self.assertIn("2026-12-15", lignes[2]["note"])
+        self.assertIn("15/12/2026", lignes[2]["note"])
         self.assertIn("hors rattrapages", lignes[3]["note"])
         self.assertEqual(res["estimation"]["recap"]["rs"], round(sum(l["montant"] for l in lignes), 3))

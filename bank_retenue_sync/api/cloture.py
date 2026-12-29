@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import frappe
 from frappe import _
+from frappe.utils import getdate
 
 from bank_retenue_sync.facturation import caisse as M_caisse
 from bank_retenue_sync.facturation import charges as M_charges
@@ -183,7 +184,10 @@ def _retenues_recurrentes(debut, fin):
                 break
 
     hon = next((r for r in regles if r["nature"] == recurrentes.HONORAIRES), None)
-    if hon:
+    # Les anciennes notes saisies au net ne donnent pas le TTC. Avant le mois
+    # de début des reprises, conserver la lecture historique et son hypothèse.
+    depuis = hon and (hon.get("arrieres_depuis") or hon.get("depuis"))
+    if hon and (not depuis or getdate(fin) >= getdate(depuis)):
         notes = [n for n in reglement.notes_honoraires(debut, fin) if n["docstatus"] == 1 and n["total"] > 0]
         sources["honoraires"] = {"taux": hon.get("taux"),
                                  "notes": [{"name": n["name"], "total": n["total"], "tva": n["tva"]}
