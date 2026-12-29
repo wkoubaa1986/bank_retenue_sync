@@ -16,7 +16,10 @@ from __future__ import annotations
 import inspect
 import os
 import unittest
-from unittest.mock import patch
+from datetime import date
+from unittest.mock import Mock, patch
+
+import frappe
 
 from bank_retenue_sync.api import mouvements as API
 from bank_retenue_sync.bank import classify as C, rules as R
@@ -24,6 +27,110 @@ from bank_retenue_sync.bank import classify as C, rules as R
 PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                     "bank_retenue_sync", "page", "identification_bancaire",
                     "identification_bancaire.js")
+
+
+class TestArbitrageCarte(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(frappe, "get_system_settings", return_value=None))
+        self.enterContext(patch.object(frappe, "session", frappe._dict(user="test")))
+        self.enterContext(patch.object(API, "_", str))
+        self.enterContext(patch.object(frappe, "throw", side_effect=ValueError))
+        self.droits = self.enterContext(patch.object(frappe, "has_permission", return_value=True))
+        self.enterContext(patch.object(frappe.utils, "now_datetime", side_effect=["T1", "T2", "T3"]))
+        self.docs = {}
+        for cle, sens in (("D", "Debit"), ("C", "Credit")):
+            doc = frappe._dict(name=cle, cle=cle, sens=sens, date=date(2026, 12, 31), reference="FTTEST",
+                               banque="Zitouna", debit=379 if cle == "D" else 0, credit=379 if cle == "C" else 0,
+                               operation="REGLEMENT CB", groupe=R.GROUPE_ANNULATION_CB + "D",
+                               document_name="JE" if cle == "D" else None,
+                               check_permission=Mock(), add_comment=Mock())
+            doc.as_dict = lambda d=doc: {k: v for k, v in d.items() if not callable(v)}
+            self.docs[cle] = doc
+        self.ouvrir = self.enterContext(patch.object(frappe, "get_doc", side_effect=lambda dt, k, **kw: self.docs[k]))
+        self.db = self.enterContext(patch.object(frappe, "db", Mock()))
+        self.db.get_value.side_effect = lambda dt, k, *a, **kw: self.docs[k]
+        self.db.set_value.side_effect = self.ecrire
+        self.enterContext(patch.object(API.registry, "registry_as_movements", return_value=[]))
+        self.ctx = C.LinkContext(je_par_reference={"FTTEST": ["JE"]}, je_sens_banque={"JE": (0, 379)})
+        self.enterContext(patch.object(C, "build_context", return_value=self.ctx))
+        self.arbitrer = inspect.unwrap(API.arbitrer_annulation_cb)
+
+    def ecrire(self, dt, k, champ, valeur=None, **kw):
+        self.assertEqual(dt, API.DOCTYPE)
+        if isinstance(champ, dict):
+            self.assertFalse(set(champ).intersection(API.registry.HUMAN_FIELDS))
+            self.docs[k].update(champ)
+        else:
+            self.assertEqual(champ, "arbitrage_cb")
+            self.docs[k][champ] = valeur
+
+    def test_confirmer_separer_et_reformer_sans_toucher_aux_pieces(self):
+        self.arbitrer("D", "C", "confirmer", "  Retour  <confirmé> ")
+        self.droits.assert_called_with(API.DOCTYPE, "write")
+        self.assertEqual([appel.args[1] for appel in self.ouvrir.call_args_list], ["C", "D"])
+        for appel in self.ouvrir.call_args_list:
+            self.assertTrue(appel.kwargs["for_update"])
+        for cle, doc in self.docs.items():
+            doc.check_permission.assert_called_with("write")
+            self.assertEqual(doc.statut, C.STATUT_IDENTIFIE)
+            self.assertEqual(API.registry.arbitrage_cb(doc), dict(
+                decision="confirmer", autre="D" if cle == "C" else "C", motif="Retour <confirmé>",
+                par="test", le="T1", pieces=["JE"]))
+            self.assertIn("&lt;confirmé&gt;", doc.add_comment.call_args.args[1])
+        self.assertEqual(self.docs["D"].document_name, "JE")
+        self.arbitrer("C", "D", "separer", "Deux opérations", "T1")
+        self.assertTrue(all(not d.groupe for d in self.docs.values()))
+        self.assertEqual(self.docs["C"].statut, C.STATUT_A_VERIFIER)
+        self.assertEqual(self.docs["D"].document_name, "JE")
+        self.arbitrer("D", "C", "confirmer", "Relevé vérifié", "T2")
+        for doc in self.docs.values():
+            self.assertEqual(doc.groupe, R.GROUPE_ANNULATION_CB + "D")
+            self.assertEqual(doc.add_comment.call_count, 3)
+        self.db.commit.assert_not_called()
+
+    def test_refus_si_decision_perimee_ou_paire_invalide(self):
+        for modification in (dict(banque="BIAT"), dict(credit=378.999), dict(reference="AUTRE"),
+                             dict(groupe=None), dict(ignore_manuel=1),
+                             dict(arbitrage_cb=dict(decision="confirmer", autre="D", le="hier"))):
+            with self.subTest(modification=modification), patch.dict(self.docs["C"], modification):
+                with self.assertRaises(ValueError):
+                    self.arbitrer("D", "C", "separer", "Erreur de paire")
+        self.db.set_value.assert_not_called()
+
+    def test_biat_reclasse_uniquement_les_deux_lignes_sans_passage_bancaire(self):
+        from bank_retenue_sync.bank import biat
+
+        for doc in self.docs.values():
+            doc.banque = "BIAT"
+        with patch.object(biat, "charger_contexte", return_value={}), \
+                patch.object(API.registry, "liens_manuels", return_value={}), \
+                patch.object(biat, "passage") as passage:
+            self.arbitrer("D", "C", "confirmer", "Retour confirmé")
+            self.assertTrue(all(d.statut == C.STATUT_IDENTIFIE for d in self.docs.values()))
+            self.arbitrer("C", "D", "separer", "Deux opérations", "T1")
+            self.assertTrue(all(not d.groupe for d in self.docs.values()))
+            passage.assert_not_called()
+
+    def test_doc_type_non_synchronise_aucune_ecriture_partielle(self):
+        self.db.has_column.return_value = False
+        self.assertEqual(API.registry.champs_arbitrage_cb(), [])
+        with self.assertRaises(ValueError):
+            self.arbitrer("D", "C", "separer", "Deux opérations")
+        self.db.set_value.assert_not_called()
+
+    def test_motif_et_droits_obligatoires(self):
+        with self.assertRaises(ValueError):
+            self.arbitrer("C", "D", "confirmer", "  ")
+        self.droits.return_value = False
+        with self.assertRaises(ValueError):
+            self.arbitrer("C", "D", "confirmer", "Confirmation")
+        self.ouvrir.assert_not_called()
+
+    def test_contrepartie_hors_page(self):
+        self.db.get_all.return_value = list(self.docs.values())
+        API._contreparties_cb([self.docs["C"]], "Zitouna")
+        self.assertEqual(self.docs["C"].autre_cb, "D")
+        self.assertEqual(self.db.get_all.call_args.kwargs["filters"]["banque"], "Zitouna")
 
 
 class TestMontantOriente(unittest.TestCase):

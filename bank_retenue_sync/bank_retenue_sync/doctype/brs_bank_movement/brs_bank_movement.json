@@ -39,6 +39,7 @@
   "lien_motif",
   "lien_par",
   "lien_le",
+  "arbitrage_cb",
   "note",
   "section_meta",
   "origine",
@@ -253,6 +254,14 @@
    "read_only": 1
   },
   {
+   "description": "Décision sur les deux lignes du paiement par carte, avec contrepartie, auteur, date et motif.",
+   "fieldname": "arbitrage_cb",
+   "fieldtype": "Small Text",
+   "hidden": 1,
+   "label": "Arbitrage du paiement par carte",
+   "read_only": 1
+  },
+  {
    "description": "Commentaire libre. Jamais ecrase par un re-import.",
    "fieldname": "note",
    "fieldtype": "Small Text",
@@ -329,7 +338,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-10-06 11:00:00.000000",
+ "modified": "2026-12-29 17:46:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "BRS Bank Movement",

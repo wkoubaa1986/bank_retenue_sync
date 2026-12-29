@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import frappe
 
 from bank_retenue_sync.api import mouvements
-from bank_retenue_sync.bank import biat, classify as C, ecarts, registry, rules as R
+from bank_retenue_sync.bank import biat, classify as C, ecarts, registry, rules as R, solde
 from bank_retenue_sync.expenses import audit, engine, fees, pertes
 
 
@@ -91,7 +91,86 @@ class TestAnnulationCarte(TestCase):
         ctx = C.LinkContext(je_par_reference={"FTTEST123": ["JE-ACHAT", "JE-RETOUR"]},
                             je_sens_banque={"JE-ACHAT": (0, 379), "JE-RETOUR": (379, 0)})
         c, = C.classify([self.credit], ctx)
-        self.assertEqual((c.statut, c.document_name), (C.STATUT_A_VERIFIER, "JE-RETOUR"))
+        self.assertEqual((c.statut, c.document_name), (C.STATUT_IDENTIFIE, "JE-RETOUR"))
+        self.assertEqual((c.montant_document, c.ecart), (379, 0))
+        self.assertIn("référence", c.raison)
+
+    def test_credit_isole_rattache_ou_seulement_devine(self):
+        cle = registry.movement_key(self.credit)
+        ctx = C.LinkContext(pieces_cartes={cle: ("Journal Entry", "JE")})
+        c, = C.classify([dict(self.credit, document_name="JE")], ctx)
+        self.assertEqual((c.statut, c.document_name), (C.STATUT_A_VERIFIER, None))
+        self.assertIn("remboursement", c.raison)
+        ctx.liens_manuels[cle] = dict(pieces=[dict(doctype="Journal Entry", name="JE", docstatus=1, montant=379)])
+        c, = C.classify([self.credit], ctx)
+        self.assertEqual((c.statut, c.document_name, c.ecart), (C.STATUT_IDENTIFIE, "JE", 0))
+
+    def test_bouton_creer_sur_un_credit_avec_ou_sans_reference_indexable(self):
+        from bank_retenue_sync.encaissement.pending import COMPANY
+        from bank_retenue_sync.expenses import journal
+        from bank_retenue_sync.facturation import reglement
+
+        compte = frappe._dict(company=COMPANY, root_type="Asset")
+        doc = frappe._dict(self.credit, banque="Zitouna", statut=C.STATUT_A_VERIFIER)
+        cle = registry.movement_key(doc)
+        je = frappe._dict(name="JE", flags=frappe._dict(), insert=Mock(), submit=Mock())
+        with patch.object(frappe, "db", Mock()) as db, patch.object(frappe, "get_doc", return_value=doc), \
+                patch.object(frappe, "session", frappe._dict(user="test")), \
+                patch.object(frappe.utils, "formatdate", return_value="10/12/2026"), \
+                patch.object(reglement, "compte_de_la_banque", return_value="Banque"), \
+                patch.object(journal, "build_journal_entry", return_value=je) as creer, \
+                patch.object(registry, "marquer_lien") as lier:
+            db.get_value.return_value = compte
+            mouvements.ecrire_sans_piece(cle, "Compte", "Retour carte")
+            je.submit.assert_called_once()
+            self.assertEqual(creer.call_args.args[2][0], {"account": "Banque", "debit": 379})
+            self.assertEqual(creer.call_args.kwargs["cheque_no"], doc.reference)
+            lier.assert_not_called()
+            ctx = C.LinkContext(je_par_reference={doc.reference: [je.name]}, je_sens_banque={je.name: (379, 0)})
+            c, = C.classify([doc], ctx)
+            self.assertEqual((c.statut, c.document_name), (C.STATUT_IDENTIFIE, je.name))
+            doc.reference = ""
+            cle = registry.movement_key(doc)
+            mouvements.ecrire_sans_piece(cle, "Compte", "Retour carte")
+            lier.assert_called_once_with(cle, [{"doctype": "Journal Entry", "name": je.name}], "Retour carte", "test")
+
+    def test_credit_partiel_ne_prend_pas_l_achat_ni_une_piece_ambigue(self):
+        ctx = C.LinkContext(je_par_reference={"FTTEST123": ["ACHAT"]}, je_sens_banque={"ACHAT": (0, 379)})
+        credit = carte(11, credit=300)
+        _, c = C.classify([self.debit, credit], ctx)
+        self.assertEqual((c.statut, c.document_name), (C.STATUT_A_VERIFIER, None))
+        ctx.je_par_reference["FTTEST123"].extend(["A", "B"])
+        ctx.je_sens_banque.update(A=(300, 0), B=(300, 0))
+        c, = C.classify([credit], ctx)
+        self.assertEqual(c.statut, C.STATUT_A_VERIFIER)
+        self.assertIn("plusieurs", c.raison)
+
+    def test_trois_passages_la_piece_devinee_revient_au_second_essai(self):
+        autre = carte(11, debit=379, reference="FTAUTRE")
+        piece = dict(voucher_type="Journal Entry", voucher_no="JE", sens="Debit",
+                     posting_date=self.debit["date"], montant=379, texte="Dépense carte")
+        premier, = C.classify([self.debit], C.LinkContext(pieces=[piece]))
+        self.assertEqual((premier.statut, premier.document_name), (C.STATUT_IDENTIFIE, "JE"))
+        self.assertIn("montant et la date", premier.raison)
+        ancien = {premier.cle: (premier.document_type, premier.document_name)}
+        lien = dict(pieces=[dict(doctype="Journal Entry", name="JE", docstatus=1, montant=379)])
+        for liens in ({}, {registry.movement_key(autre): lien}):
+            ctx = C.LinkContext(pieces=[piece], pieces_cartes=ancien, liens_manuels=liens)
+            a, b, retour = C.classify([vars(premier), autre, carte(11, credit=379)], ctx)
+            self.assertEqual((b.statut, b.document_name), (C.STATUT_IDENTIFIE, "JE"))
+            self.assertIn("à la main" if liens else "montant et la date", b.raison)
+            for c in (a, retour):
+                self.assertEqual((c.statut, c.document_name), (C.STATUT_IDENTIFIE, None))
+
+    def test_une_reference_citee_cede_devant_le_choix_explicite_d_un_autre_debit(self):
+        autre = carte(11, debit=379, reference="FTAUTRE")
+        lien = dict(pieces=[dict(doctype="Journal Entry", name="JE", docstatus=1, montant=379)])
+        ctx = C.LinkContext(je_par_reference={"FTTEST123": ["JE"]}, je_sens_banque={"JE": (0, 379)},
+                            liens_manuels={registry.movement_key(autre): lien})
+        a, b, retour = C.classify([self.debit, autre, self.credit], ctx)
+        self.assertEqual(b.document_name, "JE")
+        for c in (a, retour):
+            self.assertEqual((c.statut, c.document_name), (C.STATUT_IDENTIFIE, None))
 
     def test_paire_prioritaire_sur_un_paiement_du_meme_montant(self):
         ctx = C.LinkContext(pe_bancaires=[
@@ -103,7 +182,7 @@ class TestAnnulationCarte(TestCase):
         lien = dict(pieces=[dict(doctype="Journal Entry", name="JE-X", docstatus=1, montant=379)])
         for ctx in (C.LinkContext(liens_manuels={self.cle: lien}),
                     C.LinkContext(je_par_reference={"FTTEST123": ["JE-X"]}, je_brouillons={"JE-X"}),
-                    C.LinkContext(pieces_cartes={self.cle: ("Journal Entry", "JE-X")})):
+                    C.LinkContext(je_par_reference={"FTTEST123": ["JE-X"]}, je_sens_banque={"JE-X": (0, 379)})):
             a, b = C.classify([self.debit, self.credit], ctx)
             self.assertEqual((a.document_name, b.document_name), ("JE-X", None))
             for c in (a, b):
@@ -130,6 +209,55 @@ class TestAnnulationCarte(TestCase):
             self.assertEqual(c.statut, C.STATUT_A_VERIFIER)
             self.assertIn("détacher", c.raison)
             self.assertNotIn("à annuler", c.raison)
+
+    def test_confirmation_reserve_les_deux_cles_et_conserve_la_piece(self):
+        autre = carte(9, debit=379)
+        debit = dict(self.debit, cle="D", arbitrage_cb=dict(decision="confirmer", autre="C", pieces=["JE"]))
+        credit = dict(self.credit, cle="C", arbitrage_cb=dict(decision="confirmer", autre="D", pieces=["JE"]))
+        lien = dict(pieces=[dict(doctype="Journal Entry", name="JE", docstatus=1, montant=379)])
+        ctx = C.LinkContext(liens_manuels={"D": lien})
+        a, b, reste = C.classify([debit, credit, autre], ctx)
+        self.assertEqual((a.document_name, b.document_name, reste.groupe), ("JE", None, None))
+        for ligne in (a, b):
+            self.assertEqual((ligne.statut, ligne.groupe), (C.STATUT_IDENTIFIE, R.GROUPE_ANNULATION_CB + "D"))
+            self.assertIn("confirmée", ligne.raison)
+            self.assertIn("JE", ligne.raison)
+        self.assertEqual(C.sans_annulations_carte([debit, credit, autre])[0]["date"], autre["date"])
+        lien["pieces"].append(dict(doctype="Journal Entry", name="JE2", docstatus=1, montant=10))
+        for ligne in C.classify([debit, credit], ctx):
+            self.assertEqual(ligne.statut, C.STATUT_A_VERIFIER)
+            self.assertIn("JE2", ligne.raison)
+
+    def test_separation_persistante_meme_sur_un_export_brut(self):
+        cle = registry.movement_key(self.credit)
+        debit = dict(self.debit, arbitrage_cb=dict(decision="separer", autre=cle))
+        credit = dict(self.credit, arbitrage_cb=dict(decision="separer", autre=self.cle))
+        self.assertEqual(len(C.sans_annulations_carte([debit, credit])), 2)
+        with patch.object(registry, "registry_as_movements", return_value=[debit, credit]), \
+                patch.object(C, "build_context", return_value=C.LinkContext()), \
+                patch.object(registry, "apply_classifications", return_value={}) as ecrire, \
+                patch.object(frappe, "db", Mock()):
+            C.run(movements=[self.credit, self.debit])
+        a, b = ecrire.call_args.args[0]
+        for ligne in (a, b):
+            self.assertIsNone(ligne.groupe)
+            self.assertEqual(ligne.statut, C.STATUT_A_VERIFIER)
+            self.assertEqual(ligne.arbitrage_cb["decision"], "separer")
+        self.assertIn("séparé", a.raison)
+
+    def test_classement_ancien_ne_remplace_pas_un_arbitrage_simultane(self):
+        a, b = C.classify([self.debit, self.credit], C.LinkContext())
+        with patch.object(frappe, "db", Mock()) as db:
+            db.get_value.return_value = frappe._dict(arbitrage_cb='{"decision":"separer","autre":"C"}')
+            self.assertEqual(registry.apply_classifications([a, b])["ignores"], 2)
+            db.set_value.assert_not_called()
+
+    def test_le_filtre_retrouve_une_piece_plus_de_45_jours_avant_le_credit(self):
+        credit = dict(self.credit, date=date(2027, 2, 28))
+        with patch.object(registry, "registry_as_movements", return_value=[self.debit, credit]), \
+                patch.object(C, "build_context", return_value=C.LinkContext()) as contexte:
+            C.run(date_from=credit["date"], movements=[credit], persist=False)
+        self.assertEqual(contexte.call_args.args[1], self.debit["date"])
 
     def test_paiement_reference_sur_le_debit(self):
         pe = dict(name="PE-X", reference_no="FTTEST123", sens="debit", paid_amount=379)
@@ -159,7 +287,7 @@ class TestAnnulationCarte(TestCase):
         self.assertIn(C.STATUT_A_VERIFIER, bilan["kpi"]["credit"])
 
     def test_export_incremental_credit_hors_registre_et_debit_deja_lie(self):
-        ctx = C.LinkContext(pieces_cartes={self.cle: ("Payment Entry", "PE-X")})
+        ctx = C.LinkContext(pe_par_reference={"FTTEST123": ["PE-X"]})
         with patch.object(registry, "registry_as_movements", return_value=[self.debit]), \
                 patch.object(C, "build_context", return_value=ctx), \
                 patch.object(registry, "apply_classifications", return_value={}) as ecrire, \
@@ -175,7 +303,6 @@ class TestAnnulationCarte(TestCase):
         ctx = {"ecritures_par_reference": {"FTTEST123": [{"name": "JE-B"}]}}
         with patch.object(frappe, "db", Mock()) as db, patch.object(biat, "charger_contexte", return_value=ctx), \
                 patch.object(registry, "liens_manuels", return_value={}), \
-                patch.object(C, "pieces_cartes", return_value={}), \
                 patch.object(registry, "apply_classifications", return_value={}) as ecrire:
             db.get_all.return_value = rows
             biat.classer_registre(_frais=False)
@@ -184,6 +311,15 @@ class TestAnnulationCarte(TestCase):
         for c in (a, b):
             self.assertEqual(c["statut"], C.STATUT_A_VERIFIER)
             self.assertIn("JE-B", c["raison"])
+
+    def test_biat_credit_isole_avec_ecriture_de_remboursement(self):
+        ligne = dict(self.credit, cle="C", banque="BIAT", sens="Credit")
+        ctx = {"ecritures_par_reference": {"FTTEST123": [{"name": "JE", "docstatus": 1}]},
+               "ecritures_versement": [dict(name="JE", montant=379)]}
+        with patch.object(registry, "liens_manuels", return_value={}):
+            biat.contexte_cartes([ligne], ctx)
+        c = biat.classer_ligne(ligne, ctx)
+        self.assertEqual((c["statut"], c["document_name"]), (C.STATUT_IDENTIFIE, "JE"))
 
     def test_aucun_frais_ni_depense_ni_ecart_artificiel(self):
         lignes = [self.debit, self.credit]
@@ -206,6 +342,29 @@ class TestAnnulationCarte(TestCase):
         with patch.object(frappe, "throw", side_effect=ValueError) as refus, self.assertRaises(ValueError):
             mouvements._sans_piece(frappe._dict(vars(c)))
         self.assertIn("annulé", refus.call_args.args[0])
+
+    def test_arrete_avant_et_apres_le_retour_de_la_banque(self):
+        debut, fin = date(2026, 12, 31), date(2027, 1, 2)
+        cs = C.classify([carte(31, debit=379), dict(self.credit, date=fin)], C.LinkContext())
+        lignes = [frappe._dict(vars(c), sens="Debit" if c.debit else "Credit", montant=379) for c in cs]
+
+        def lire(dt, filters, **kwargs):
+            self.assertEqual(filters["banque"], "Zitouna")
+            if "ecart" in filters:
+                return []
+            self.assertEqual(filters["groupe"][1], R.GROUPE_ANNULATION_CB + "%")
+            return lignes if filters["groupe"][0] == "like" else []
+
+        with patch.object(frappe, "db", Mock()) as db, patch.object(solde, "dernier_solde", return_value=None):
+            db.get_all.side_effect = lire
+            for arrete, montant in ((debut, 379), (date(2027, 1, 1), 379), (fin, 0), (None, 0)):
+                db.sql.side_effect = [[(str(debut), str(fin))], [(379 - montant, 379)], [(0, 0)]]
+                bilan = solde.decomposition_ecart(date_max=arrete)
+                self.assertEqual(bilan["effet_attendu"], montant)
+                self.assertEqual([r["cle"] for r in bilan["lignes"]], [cs[0].cle] if montant else [])
+                if montant:
+                    for texte in ("02/01/2027", "écart de date", "rien à saisir"):
+                        self.assertIn(texte, bilan["lignes"][0]["raison"])
 
     def test_les_banques_ne_partagent_ni_paire_ni_piece(self):
         debit = dict(self.debit, banque="BIAT", cle="b1")

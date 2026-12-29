@@ -57,11 +57,24 @@ CLASSIFICATION_FIELDS = (
 )
 
 # Champs qu'un humain renseigne et que la machine ne touche jamais.
-HUMAN_FIELDS = ("ignore_manuel", "ignore_motif", "note",
+HUMAN_FIELDS = ("ignore_manuel", "ignore_motif", "note", "arbitrage_cb",
                 "lien_manuel", "lien_pieces", "lien_motif", "lien_par", "lien_le")
 
 # Ce qu'un rattachement manuel peut designer : les deux natures de piece qui touchent la banque.
 DOCTYPES_RATTACHABLES = ("Journal Entry", "Payment Entry")
+
+
+def champs_arbitrage_cb():
+    """Le registre reste lisible en attendant la synchronisation du DocType."""
+    return ["arbitrage_cb"] if frappe.db.has_column(DOCTYPE, "arbitrage_cb") else []
+
+
+def arbitrage_cb(m):
+    """Décision posée sur cette ligne et sa jumelle, indépendante du rattachement à une pièce."""
+    valeur = m.get("arbitrage_cb")
+    if not valeur:
+        return None
+    return json.loads(valeur) if isinstance(valeur, str) else valeur
 
 
 def _montant_cle(valeur):
@@ -185,17 +198,18 @@ def apply_classifications(classifications: list, snapshot_run: str = None) -> di
     from bank_retenue_sync.expenses import ordres
 
     maj = ignores = absents = 0
+    champs = ["name", "ignore_manuel", "regle"] + champs_arbitrage_cb()
     for c in classifications:
         c = c if isinstance(c, dict) else c.__dict__
         cle = c.get("cle")
         if not cle:
             continue
-        row = frappe.db.get_value(DOCTYPE, cle, ["name", "ignore_manuel", "regle"],
-                                  as_dict=True, for_update=True)
+        row = frappe.db.get_value(DOCTYPE, cle, champs, as_dict=True, for_update=True)
         if not row:
             absents += 1
             continue
-        if row.ignore_manuel:
+        # Un reclassement commencé avant l'arbitrage ne doit pas le contredire.
+        if row.ignore_manuel or arbitrage_cb(row) != arbitrage_cb(c):
             ignores += 1
             continue
         values = {f: c.get(f) for f in CLASSIFICATION_FIELDS}
@@ -236,13 +250,15 @@ def registry_as_movements(date_from=None, date_to=None, categorie=None, sens=Non
         filters["sens"] = sens
     rows = frappe.db.get_all(
         DOCTYPE, filters=filters, limit_page_length=0, order_by="date asc, creation asc",
-        fields=["name", "date", "date_valeur", "operation", "reference", "debit", "credit", "groupe"])
+        fields=["name", "date", "date_valeur", "operation", "reference", "debit", "credit", "groupe"]
+        + champs_arbitrage_cb())
     origine = {"banque": banque} if banque else {}
     return [
         {
             **origine,
             "cle": r.name,  # conserve le suffixe des lignes identiques (assign_keys)
             "groupe": r.groupe,
+            "arbitrage_cb": arbitrage_cb(r),
             "date": r.date,
             "date_valeur": r.date_valeur,
             "operation": r.operation or "",

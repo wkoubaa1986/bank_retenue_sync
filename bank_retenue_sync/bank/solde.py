@@ -205,6 +205,28 @@ def ecart_par_categorie(date_min=None, date_max=None) -> list:
              "nb": r.nb, "montant": flt(r.total, 3)} for r in rows]
 
 
+def _annulations_a_cheval(fin, champs):
+    """Un paiement déjà débité et rendu après l'arrêté explique une sortie temporaire."""
+    cartes = frappe.db.get_all(
+        DOCTYPE_MOUVEMENT,
+        filters={"banque": BANQUE, "ignore_manuel": 0, "groupe": ["like", GROUPE_ANNULATION_CB + "%"]},
+        fields=champs + ["groupe", "document_type"], limit_page_length=0)
+    retours = {r["groupe"]: getdate(r["date"]) for r in cartes
+               if r["sens"] == "Credit" and getdate(r["date"]) > fin}
+    lignes = []
+    for r in cartes:
+        retour = retours.get(r["groupe"])
+        if not retour or r["sens"] != "Debit" or getdate(r["date"]) > fin or r.get("document_type"):
+            continue
+        ligne = dict(r)
+        ligne.pop("groupe")
+        ligne.pop("document_type", None)
+        raison = "écart de date, rien à saisir." if r["statut"] == "Identifie" else r["raison"]
+        ligne["raison"] = f"Paiement annulé par la banque le {retour:%d/%m/%Y} — {raison}"
+        lignes.append(ligne)
+    return lignes
+
+
 def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
     """D'ou vient l'ecart entre le solde banque et le solde ERPNext, poste par poste.
 
@@ -249,7 +271,7 @@ def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
     ]
 
     ecart_actuel = None
-    dernier = dernier_solde()
+    dernier = dernier_solde(date_max)
     if dernier:
         ecart_actuel = flt(flt(dernier.solde_banque, 3) - solde_erpnext(dernier.date_solde), 3)
 
@@ -264,17 +286,26 @@ def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
     # Le test porte sur `document_type` et non `document_name` : un mouvement solde par un
     # Encaissement Paiement porte le type sans le nom (le document groupe plusieurs operations),
     # et il est bel et bien comptabilise.
+    champs = ["name as cle", "date", "reference", "operation", "sens", "montant",
+              "categorie", "statut", "raison"]
     lignes = frappe.db.get_all(
         DOCTYPE_MOUVEMENT,
         filters={"ignore_manuel": 0, "document_type": ["is", "not set"], "banque": BANQUE,
                  "groupe": ["not like", GROUPE_ANNULATION_CB + "%"],
                  "date": ["between", [debut, fin]]},
-        fields=["name as cle", "date", "reference", "operation", "sens", "montant",
-                "categorie", "statut", "raison"],
+        fields=champs,
         order_by="montant desc", limit_page_length=limite)
+    if date_max and fin < getdate(bornes[1]):
+        # Garder les décalages visibles même s'il reste déjà 40 grosses pièces à saisir.
+        lignes = _annulations_a_cheval(fin, champs) + lignes
+        if limite:
+            lignes = lignes[:limite]
 
+    filtres_ecarts = {"ignore_manuel": 0, "ecart": ["!=", 0], "banque": BANQUE}
+    if date_max:
+        filtres_ecarts["date"] = ["<=", fin]
     ecarts = frappe.db.get_all(
-        DOCTYPE_MOUVEMENT, filters={"ignore_manuel": 0, "ecart": ["!=", 0], "banque": BANQUE},
+        DOCTYPE_MOUVEMENT, filters=filtres_ecarts,
         fields=["name as cle", "date", "reference", "operation", "sens", "montant",
                 "montant_document", "ecart"],
         order_by="abs(ecart) desc", limit_page_length=limite)
@@ -433,10 +464,13 @@ def archiver_solde(fichier: str, image: bytes, lu: dict, details: dict = None,
             "fichier": fichier}
 
 
-def dernier_solde():
-    """Dernier releve archive, ou None."""
+def dernier_solde(date_max=None):
+    """Dernier relevé archivé, limité au jour exact en cas d'arrêté."""
+    filtres = {"banque": BANQUE}
+    if date_max:
+        filtres["date_solde"] = getdate(date_max)
     rows = frappe.db.get_all(
-        DOCTYPE_SOLDE, filters={"banque": BANQUE}, limit_page_length=1, order_by="date_solde desc, creation desc",
+        DOCTYPE_SOLDE, filters=filtres, limit_page_length=1, order_by="date_solde desc, creation desc",
         fields=["name", "date_solde", "solde_banque", "solde_erpnext", "ecart", "type_solde",
                 "concordance", "compte", "derniere_operation", "capture_datetime"])
     return rows[0] if rows else None

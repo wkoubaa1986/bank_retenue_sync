@@ -132,10 +132,12 @@ def get_data(date_from=None, date_to=None, statut=None, categorie=None, sens=Non
     order_by = order_by if order_by in _SORTABLE else "date"
     order_dir = "asc" if str(order_dir).lower() == "asc" else "desc"
 
-    rows = frappe.db.get_all(DOCTYPE, filters=filters, or_filters=or_filters, fields=_FIELDS,
+    rows = frappe.db.get_all(DOCTYPE, filters=filters, or_filters=or_filters,
+                             fields=_FIELDS + registry.champs_arbitrage_cb(),
                              order_by=f"`{order_by}` {order_dir}, creation desc",
                              start=frappe.utils.cint(start),
                              page_length=frappe.utils.cint(page_length) or 100)
+    _contreparties_cb(rows, filters["banque"])
     # Garder le lien vers l'écriture. Les ordres confirmés avant la règle traite_emise
     # portent eux aussi le numéro de traite et le bénéficiaire.
     debits = {r.cle: r for r in rows if r.sens == "Debit" and not r.ignore_manuel}
@@ -175,6 +177,87 @@ def get_data(date_from=None, date_to=None, statut=None, categorie=None, sens=Non
             "start": frappe.utils.cint(start), "seuil_ecart": seuil,
             "ecarts": {"nb": len(hors_seuil),
                        "montant": flt(sum(abs(flt(e.ecart, 3)) for e in hors_seuil), 3)}}
+
+
+def _contreparties_cb(rows, banque):
+    """L'autre ligne peut être hors page, hors période ou masquée par un filtre de sens."""
+    groupes = {r.groupe for r in rows if (r.groupe or "").startswith(R.GROUPE_ANNULATION_CB)}
+    cles = {}
+    if groupes:
+        for r in frappe.db.get_all(DOCTYPE, filters={"banque": banque, "groupe": ["in", list(groupes)]},
+                                   fields=["name", "groupe"], limit_page_length=0):
+            cles.setdefault(r.groupe, set()).add(r.name)
+    for r in rows:
+        choix = registry.arbitrage_cb(r)
+        if choix:
+            r.arbitrage_cb = choix
+            r.autre_cb = choix["autre"]
+        elif r.groupe in groupes:
+            autres = cles.get(r.groupe, set()) - {r.cle}
+            if len(autres) == 1:
+                r.autre_cb = autres.pop()
+
+
+@frappe.whitelist(methods=["POST"])
+def arbitrer_annulation_cb(cle: str, autre: str, decision: str, motif: str, precedent: str = "") -> dict:
+    """Arbitrage réversible sur les deux lignes, sans écriture comptable ni import."""
+    _guard(write=True)
+    if not registry.champs_arbitrage_cb():
+        frappe.throw(_("Le registre bancaire doit être mis à jour avant cet arbitrage."))
+    if decision not in ("confirmer", "separer") or not cle or not autre or cle == autre:
+        frappe.throw(_("Choisissez une paire et une décision valides."))
+    motif = " ".join((motif or "").split())
+    if not 5 <= len(motif) <= 500:
+        frappe.throw(_("Indiquez le motif de cette décision en 5 à 500 caractères."))
+
+    docs = [frappe.get_doc(DOCTYPE, k, for_update=True) for k in sorted([cle, autre])]
+    for doc in docs:
+        doc.check_permission("write")
+    lignes = [dict(doc.as_dict(), cle=doc.name, arbitrage_cb=None) for doc in docs]
+    if not C.apparier_annulations_carte(lignes):
+        frappe.throw(_("Ces deux mouvements ne forment pas une annulation de paiement par carte."))
+    banque = registry.filtre_banque(docs[0].banque)["banque"]
+    groupe = R.GROUPE_ANNULATION_CB + next(d.name for d in docs if flt(d.debit))
+    quand = str(frappe.utils.now_datetime())
+    for doc, ligne in zip(docs, lignes):
+        jumelle = autre if doc.name == cle else cle
+        ancien = registry.arbitrage_cb(doc) or {}
+        attendu = "" if ancien.get("decision") == "separer" else groupe
+        if (doc.ignore_manuel or doc.regle == ordres.REGLE_TRAITE
+                or ancien.get("le", "") != precedent or ancien.get("autre", jumelle) != jumelle
+                or (doc.groupe or "") != attendu or (decision == "separer" and not attendu)):
+            frappe.throw(_("Cette paire a changé. Actualisez le relevé avant de décider."))
+        ligne["arbitrage_cb"] = dict(autre=jumelle, decision=decision, motif=motif,
+                                     par=frappe.session.user, le=quand)
+
+    # Recalculer avant toute écriture. Aucun passage bancaire ni commit intermédiaire.
+    if banque == "BIAT":
+        from bank_retenue_sync.bank import biat
+
+        contexte_biat = biat.charger_contexte(lignes)
+        biat.contexte_cartes(lignes, contexte_biat)
+        contexte = contexte_biat["contexte_cb"]
+    else:
+        registre = {m["cle"]: m for m in registry.registry_as_movements()}
+        registre.update({m["cle"]: m for m in lignes})
+        mouvements = list(registre.values())
+        contexte = C.build_context(mouvements)
+    if decision == "confirmer":
+        pieces = sorted({nom for m in lignes for _, nom in C._pieces_carte(m, contexte)})
+        for ligne in lignes:
+            ligne["arbitrage_cb"]["pieces"] = pieces
+    if banque == "BIAT":
+        classements = [biat.classer_ligne(m, contexte_biat) for m in lignes]
+    else:
+        classements = [c for c in C.classify(mouvements, contexte) if c.cle in (cle, autre)]
+    action = _("Annulation de carte confirmée") if decision == "confirmer" else _("Lignes de carte séparées")
+    for doc, ligne in zip(docs, lignes):
+        choix = ligne["arbitrage_cb"]
+        frappe.db.set_value(DOCTYPE, doc.name, "arbitrage_cb", json.dumps(choix, ensure_ascii=False))
+        doc.add_comment("Info", frappe.utils.escape_html(f"{action} ({choix['autre']}) — {motif}"))
+    if registry.apply_classifications(classements)["maj"] != 2:
+        frappe.throw(_("Impossible de mettre à jour les deux mouvements ensemble."))
+    return {"decision": decision}
 
 
 @frappe.whitelist()
@@ -473,10 +556,6 @@ def detacher(cle: str) -> dict:
     if doc.regle == ordres.REGLE_TRAITE or doc.banque != registry.BANQUE_DEFAUT:
         frappe.throw(_("Détachement refusé. Aucune traite confirmée ne correspond à ce débit."))
     registry.retirer_lien(cle)
-    if R.is_reglement_cb(doc):
-        # Après « Détacher », ne pas relire le document de l'ancien lien comme
-        # une preuve indépendante de ce rattachement au passage suivant.
-        frappe.db.set_value(DOCTYPE, cle, {"document_type": None, "document_name": None})
     C.run(persist=True)
     return {"statut": frappe.db.get_value(DOCTYPE, cle, "statut")}
 
@@ -670,10 +749,10 @@ def ecrire_sans_piece(cle: str, compte: str, motif: str = "", party: str | None 
     reclassement : l'appelant les porte — le bouton, ou un patch qui rejoue une saisie du dev
     (`origine` remplace alors « par <utilisateur> » dans la remarque). -> Journal Entry soumise."""
     from bank_retenue_sync.encaissement.pending import COMPANY
-    from bank_retenue_sync.expenses import journal as J
+    from bank_retenue_sync.expenses import journal as J, lookup
     from bank_retenue_sync.facturation.reglement import compte_de_la_banque
 
-    doc = frappe.get_doc(DOCTYPE, cle)
+    doc = frappe.get_doc(DOCTYPE, cle, for_update=True)
     _sans_piece(doc)
     banque = compte_de_la_banque(doc.banque)
     acc = frappe.db.get_value("Account", compte, ["is_group", "company", "account_type", "disabled",
@@ -708,6 +787,9 @@ def ecrire_sans_piece(cle: str, compte: str, motif: str = "", party: str | None 
     je.flags.ignore_permissions = True
     je.insert()
     je.submit()
+    if R.is_reglement_cb(doc) and len((doc.reference or "").strip()) < lookup.MIN_REF_LEN:
+        # Sans référence indexable, seul le geste de création prouve le lien.
+        registry.marquer_lien(cle, [{"doctype": "Journal Entry", "name": je.name}], motif, frappe.session.user)
     return je
 
 

@@ -253,6 +253,9 @@ class IdentificationBancaire {
     this.$root.on("click", "[data-rattacher]", (e) =>
       this._rattacher($(e.currentTarget).attr("data-rattacher"))
     );
+    this.$root.on("click", "[data-arbitrer-cb]", (e) =>
+      this._arbitrer_cb(e.currentTarget.dataset.arbitrerCb, e.currentTarget.dataset.decision)
+    );
     this.$root.on("click", "[data-detacher]", (e) =>
       this._detacher($(e.currentTarget).attr("data-detacher"), e.currentTarget.hasAttribute("data-traite"))
     );
@@ -1494,8 +1497,13 @@ class IdentificationBancaire {
      On compare les FLUX réellement enregistrés de part et d'autre sur la période du registre,
      plutôt que de se fier au statut : « À vérifier » désigne un mouvement catégorisé sans
      automatisation, ce qui ne veut pas dire qu'il manque en comptabilité. */
-  _decomposer_ecart() {
-    const d = (this._solde && this._solde.decomposition) || null;
+  async _decomposer_ecart() {
+    const date_max = this._filters().date_to;
+    let d = this._solde && this._solde.decomposition;
+    if (date_max) {
+      const r = await frappe.call({ method: this._m("get_solde"), args: { date_max }, freeze: true });
+      d = r.message && r.message.decomposition;
+    }
     const esc = frappe.utils.escape_html;
     if (!d || !d.postes || !d.postes.length) {
       frappe.msgprint(__("Décomposition indisponible : capturez d'abord le solde bancaire."));
@@ -1524,7 +1532,8 @@ class IdentificationBancaire {
           <td style="white-space:nowrap">${frappe.datetime.str_to_user(l.date)}</td>
           <td><span class="ib-badge ${esc(l.sens)}">${esc(l.sens)}</span></td>
           <td>${esc(l.reference || "")}</td>
-          <td>${esc((l.operation || "").slice(0, 46))}</td>
+          <td>${esc((l.operation || "").slice(0, 46))}
+            ${l.raison ? `<div class="text-muted">${esc(l.raison)}</div>` : ""}</td>
           <td style="text-align:right">${nb(l.montant)}</td>
           <td>${esc(l.categorie || "")}</td>
         </tr>`
@@ -1568,12 +1577,12 @@ class IdentificationBancaire {
             <tbody>${postes}</tbody>
             <tfoot>
               <tr><th colspan="4">Écart constaté</th>
-                  <th style="text-align:right">${nb(d.ecart)}</th></tr>
+                  <th style="text-align:right">${d.ecart == null ? __("Sans relevé à cette date") : nb(d.ecart)}</th></tr>
               <tr><th colspan="4">Effet attendu des postes ci-dessus</th>
                   <th style="text-align:right">${signe(d.effet_attendu)}</th></tr>
               <tr><th colspan="4">Non expliqué (écritures antérieures au registre,
                   ou sans contrepartie au relevé)</th>
-                  <th style="text-align:right">${nb(d.inexplique)}</th></tr>
+                  <th style="text-align:right">${d.inexplique == null ? "—" : nb(d.inexplique)}</th></tr>
             </tfoot>
           </table>
 
@@ -2046,6 +2055,11 @@ class IdentificationBancaire {
   _raison_cell(r) {
     const esc = frappe.utils.escape_html;
     const texte = r.raison || r.ignore_motif || "";
+    if (r.arbitrage_cb) {
+      const a = r.arbitrage_cb;
+      const choix = a.decision === "separer" ? __("Lignes séparées") : __("Annulation confirmée");
+      return `${esc(texte)}<div class="text-muted">${choix} · ${esc(a.par)} · ${esc(a.le)}<br>${esc(a.motif)}</div>`;
+    }
     if (!/impay/i.test(texte)) return esc(texte);
     // « … : chèque 4000608 de CFP (3800.982) revenu impayé, … » → tête + détail
     const coupe = texte.search(/chèque\s|pièce\s/i);
@@ -2096,7 +2110,21 @@ class IdentificationBancaire {
   _actions_cell(r) {
     const esc = frappe.utils.escape_html;
     const b = [];
-    if (ib_carte_annulee(r) && !r.lien_manuel && !r.ignore_manuel) return "";
+    if (!r.ignore_manuel && r.autre_cb) {
+      const decision = (r.arbitrage_cb || {}).decision;
+      if (decision !== "confirmer" || r.statut === "A verifier") {
+        b.push(`<button data-arbitrer-cb="${esc(r.cle)}" data-decision="confirmer">${__("Confirmer l’annulation")}</button>`);
+      }
+      if (decision !== "separer") {
+        b.push(`<button data-arbitrer-cb="${esc(r.cle)}" data-decision="separer">${__("Séparer les lignes")}</button>`);
+      }
+    }
+    if (ib_carte_annulee(r) && !r.ignore_manuel) {
+      if (r.lien_manuel && !this._autre_banque()) {
+        b.push(`<button data-detacher="${esc(r.cle)}">${__("Détacher")}</button>`);
+      }
+      return `<div class="ib-act">${b.join("")}</div>`;
+    }
     if (!r.ignore_manuel && (r.ordre_traite || r.regle === "traite_emise")) {
       return `<div class="ib-act"><button data-detacher="${esc(r.cle)}" data-traite>${__("Détacher")}</button></div>`;
     }
@@ -2370,6 +2398,37 @@ class IdentificationBancaire {
         this.load();
       }
     );
+  }
+
+  _arbitrer_cb(cle, decision) {
+    const ligne = this._data.rows.find((r) => r.cle === cle);
+    if (!ligne || !ligne.autre_cb) return;
+    const confirmer = decision === "confirmer";
+    const esc = frappe.utils.escape_html;
+    const titre = confirmer ? __("Confirmer l’annulation") : __("Séparer les lignes");
+    const effet = confirmer
+      ? __("Le débit et le crédit se compensent. Toute pièce déjà rattachée reste à contrôler séparément.")
+      : __("Le débit et le crédit seront traités séparément, même au prochain import.");
+    const d = new frappe.ui.Dialog({
+      title: titre,
+      fields: [
+        { fieldtype: "HTML", options: `<p><b>${esc(ligne.reference)} · ${this._money(ligne.montant)}</b></p>
+          <p>${esc(ligne.raison || "")}</p><p>${effet} ${__("Aucune écriture ni aucun lien ne sera modifié.")}</p>` },
+        { fieldname: "motif", fieldtype: "Small Text", label: __("Motif de la décision"), reqd: 1 },
+      ],
+      primary_action_label: titre,
+      primary_action: async ({ motif }) => {
+        await frappe.call({
+          method: this._m("arbitrer_annulation_cb"), type: "POST", freeze: true,
+          args: { cle, autre: ligne.autre_cb, decision, motif, precedent: (ligne.arbitrage_cb || {}).le || "" },
+        });
+        d.hide();
+        this.load();
+        if (this._autre_banque()) this._load_solde_biat();
+        else this._load_solde();
+      },
+    });
+    d.show();
   }
 
   _ignorer(cle) {

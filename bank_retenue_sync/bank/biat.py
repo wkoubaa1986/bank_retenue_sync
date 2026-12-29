@@ -179,6 +179,8 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
            "groupe": None, "statut": STATUT_A_VERIFIER, "raison": "", "document_type": None,
            "document_name": None, "montant_document": 0.0, "ecart": 0.0}
     autre = (contexte.get("annulations_cb") or {}).get(out["cle"])
+    if ligne.get("arbitrage_cb"):
+        out["arbitrage_cb"] = registry.arbitrage_cb(ligne)
     if autre or (sens == "Credit" and rules.is_reglement_cb(ligne)):
         from bank_retenue_sync.bank import classify as C
 
@@ -1176,25 +1178,37 @@ def regler_dettes(insert: bool = True) -> list:
     return reglement.process_reglements(_movements_geres(mouvements), insert=insert)
 
 
+def contexte_cartes(lignes, contexte):
+    """Les remboursements isolés ont besoin du sens de la pièce eux aussi."""
+    from bank_retenue_sync.bank import classify as C
+
+    if not any(rules.is_reglement_cb(m) for m in lignes):
+        return
+    contexte["annulations_cb"] = C.apparier_annulations_carte(lignes)
+    entrees = {}
+    for e in contexte.get("ecritures_versement", []):
+        entrees[e["name"]] = entrees.get(e["name"], 0) + _m(e["montant"])
+    refs = contexte.get("ecritures_par_reference", {})
+    contexte["contexte_cb"] = C.LinkContext(
+        liens_manuels=registry.liens_manuels(BANQUE),
+        je_par_reference={ref: [je["name"] for je in pieces] for ref, pieces in refs.items()},
+        je_sens_banque={nom: (montant, 0) for nom, montant in entrees.items()},
+        je_brouillons={je["name"] for pieces in refs.values() for je in pieces if je.get("docstatus") == 0})
+
+
 def classer_registre(persist: bool = True, _frais: bool = True) -> dict:
     """Reclasse toutes les lignes BIAT du registre. Un arbitrage humain (ignore, lien manuel) n'est
     jamais ecrase : `apply_classifications` saute les lignes ignorees, et une ligne rattachee a la
     main garde son rattachement. -> {mouvements, kpi, maj?}"""
-    from bank_retenue_sync.bank import classify as C
     from bank_retenue_sync.expenses import ordres
 
     lignes = frappe.db.get_all(
         registry.DOCTYPE, filters={"banque": BANQUE}, limit_page_length=0, order_by="date asc, creation asc",
         fields=["name as cle", "banque", "date", "operation", "reference", "debit", "credit", "montant", "sens",
-                "lien_manuel", "ignore_manuel", "regle"])
+                "lien_manuel", "ignore_manuel", "regle"] + registry.champs_arbitrage_cb())
     contexte = charger_contexte(lignes)
-    paires = C.apparier_annulations_carte(lignes)
-    if paires:
-        contexte["annulations_cb"] = paires
-        contexte["contexte_cb"] = C.LinkContext(
-            liens_manuels=registry.liens_manuels(BANQUE), pieces_cartes=C.pieces_cartes(paires),
-            je_par_reference={ref: [je["name"] for je in pieces]
-                              for ref, pieces in contexte["ecritures_par_reference"].items()})
+    contexte_cartes(lignes, contexte)
+    paires = contexte.get("annulations_cb", {})
     classements = []
     for ligne in lignes:
         # Une écriture de traite en brouillon peut avoir été validée depuis le rattachement.
