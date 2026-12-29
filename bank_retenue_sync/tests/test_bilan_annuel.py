@@ -440,6 +440,31 @@ class TestStock(unittest.TestCase):
         v = R.valoriser([{"item_code": "M", "qty": 1, "valeur": 80.0}], [], [], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}], valeurs={"M": 120.0})
         self.assertEqual((v["lignes"][0]["cout_moyen"], v["fixees"]), (80.0, []))
 
+    def test_ajouts_absorbes_le_total_du_stock_initial_ne_change_pas(self):
+        """Son choix du 29/12 : les articles ajoutés pour les négatifs restent, les autres baissent pour les absorber."""
+        saisi = [{"item_code": "A", "qty": 10, "valeur": 60}, {"item_code": "B", "qty": 4, "valeur": 100}]
+        ajouts = [{"item_code": "A", "qty": 2, "valeur": 50, "ajout": True}, {"item_code": "C", "qty": 1, "valeur": 0, "ajout": True}]
+        lignes, info = R.absorber_ajouts(saisi + ajouts)
+        self.assertEqual(info, {"taux": 0.1, "saisi": 1000.0, "ajouts": 100.0})
+        self.assertAlmostEqual(sum(l["qty"] * l["valeur"] for l in lignes), 1000.0, places=6)
+        par = {(l["item_code"], bool(l.get("ajout"))): l for l in lignes}
+        self.assertAlmostEqual(par[("A", False)]["valeur"], 54.0)
+        self.assertAlmostEqual(par[("B", False)]["valeur"], 90.0)
+        self.assertEqual((par[("A", False)]["valeur_saisie"], par[("A", True)]["valeur"], par[("A", True)]["qty"]), (60, 50, 2))
+        v = R.valoriser(lignes, [], [])
+        self.assertEqual(v["totaux"]["valeur_initiale"], 1000.0)
+        self.assertEqual([l["qty_initiale"] for l in v["lignes"]], [12.0, 4.0, 1.0], "les quantités, elles, sont bien ajoutées")
+
+    def test_sans_ajout_rien_ne_bouge(self):
+        saisi = [{"item_code": "A", "qty": 10, "valeur": 60}]
+        lignes, info = R.absorber_ajouts(saisi)
+        self.assertIs(lignes, saisi)
+        self.assertEqual(info["taux"], 0.0)
+
+    def test_ajouts_plus_gros_que_l_inventaire(self):
+        lignes, info = R.absorber_ajouts([{"item_code": "A", "qty": 1, "valeur": 10}, {"item_code": "B", "qty": 1, "valeur": 30, "ajout": True}])
+        self.assertEqual((info["taux"], lignes[0]["valeur"]), (1.0, 0.0))
+
     def test_trouves_non_expliques_entrent_sans_valeur(self):
         """Son choix « ne compter que ce qui est expliqué » : la quantité entre, pas la valeur ; le gain attend la vente."""
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 20}], [], [{"item_code": "A", "qty": 5}],

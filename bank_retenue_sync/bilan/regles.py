@@ -840,6 +840,24 @@ def combler(ajouts: dict, lignes: list, valeur_de) -> int:
     return n
 
 
+def absorber_ajouts(lignes: list) -> tuple:
+    """Le stock initial saisi et ses lignes « ajout » (ce qui manquait aux articles finis en négatif), sans que le
+    total change (choix du propriétaire, 29/12/2026) : la valeur unitaire de chaque ligne saisie baisse du même taux,
+    de quoi absorber la valeur des ajouts. Le total reste celui de l'inventaire saisi ; les quantités ne bougent pas.
+
+    Rend (lignes, {"taux", "saisi", "ajouts"}) ; chaque ligne saisie garde sa valeur d'origine dans `valeur_saisie`.
+    Si les ajouts valaient plus que tout l'inventaire, les lignes saisies tombent à zéro (taux 1), pas en dessous."""
+    base = [l for l in lignes if not l.get("ajout")]
+    ajouts = [l for l in lignes if l.get("ajout")]
+    total = lambda ls: sum(float(l["qty"] or 0) * float(l["valeur"] or 0) for l in ls)
+    saisi, ajoute = total(base), total(ajouts)
+    if ajoute <= 1e-9 or saisi <= 1e-9:
+        return lignes, {"taux": 0.0, "saisi": round(saisi, 3), "ajouts": round(ajoute, 3)}
+    garde = max(saisi - ajoute, 0.0) / saisi
+    return ([dict(l, valeur=float(l["valeur"] or 0) * garde, valeur_saisie=l["valeur"]) for l in base] + ajouts,
+            {"taux": round(1 - garde, 6), "saisi": round(saisi, 3), "ajouts": round(ajoute, 3)})
+
+
 def reporter(lignes: list) -> list:
     """Le stock final d'une année devient le stock initial de la suivante : quantité finale, au coût moyen.
 

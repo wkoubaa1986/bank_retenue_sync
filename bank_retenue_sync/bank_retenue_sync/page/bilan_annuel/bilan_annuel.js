@@ -484,7 +484,7 @@ class BilanAnnuel {
       ${reporte ? `<div class="ba-note">${__("Le stock initial de {0} est le stock final calculé de {1} (année de départ : {2}). Un article fini en négatif repart de zéro.", [this.annee, +this.annee - 1, d.initial.depart])}</div>` : ""}
       <div class="ba-cartes">
         ${this.carte(__("Stock initial"), ba_dt(t.valeur_initiale), reporte ? __("{0} articles · repris du stock final de {1}", [d.initial.articles, +this.annee - 1])
-          : __("{0} articles saisis", [d.initial.articles]) + (aj.articles ? " · " + __("dont {0} ajoutés pour les négatifs", [ba_dt(aj.valeur)]) : ""), "")}
+          : __("{0} articles saisis", [d.initial.articles]) + (aj.articles ? " · " + __("dont {0} ajoutés pour les négatifs, sans changer le total", [ba_dt(aj.valeur)]) : ""), "")}
         ${this.carte(__("Achats de l’année (HT)"), ba_dt(t.valeur_entree), __("{0} lignes de factures d’achat", [d.entrees.lignes]), "bleu")}
         ${this.carte(__("Coût des ventes"), ba_dt(t.cout_sorties), __("ce que les articles vendus dans l’année vous ont coûté à l’achat : quantité vendue × coût moyen"), "orange")}
         ${ec.manquants.articles || ec.trouves.articles ? this.carte(__("Écarts d’inventaire"), signe(ec.net),
@@ -497,7 +497,7 @@ class BilanAnnuel {
         ${aj.articles ? `<button type="button" class="btn btn-default btn-sm" data-action="decombler">↩ ${__("Retirer les ajouts")}</button>` : ""}
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="stock">⬇ ${__("Exporter (Excel)")}</button>
       </div>
-      ${aj.articles ? `<div class="ba-note">➕ ${__("Pour qu’aucun article ne finisse en négatif, {0} articles ont été ajoutés au stock initial de {1}, pour {2}. Ils sont rangés à part de votre inventaire : « Retirer les ajouts » les enlève.", [aj.articles, d.initial.depart, ba_dt(aj.valeur)])}</div>` : ""}
+      ${aj.articles ? `<div class="ba-note">➕ ${__("Pour qu’aucun article ne finisse en négatif, {0} articles ont été ajoutés au stock initial de {1}, pour {2}. Le total de votre inventaire ne change pas ({3}) : la valeur de chaque article saisi baisse de {4} % pour absorber ces ajouts. « Retirer les ajouts » remet tout comme avant.", [aj.articles, d.initial.depart, ba_dt(aj.valeur), ba_dt(aj.saisi), String(Math.round((aj.taux || 0) * 100000) / 1000).replace(".", ",")])}</div>` : ""}
       <div class="ba-note">${__("Stock calculé d’après les factures, pas un inventaire : entrées = factures d’achat, sorties = factures de vente.")}
         ${__("{0} lignes d’articles et {1} lignes d’ensembles sorties par leurs composants", [s.lignes_stock, s.lignes_ensemble])}${sources ? ` (${sources})` : ""}.
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
@@ -647,7 +647,7 @@ class BilanAnnuel {
 
   async combler(defaire) {
     const question = defaire ? __("Retirer du stock initial ce qui a été ajouté pour combler les négatifs ?")
-      : __("Ajouter au stock initial ce qui manque aux articles finis en négatif ? Chaque article ajouté prend son coût moyen, ou la valeur d’ERPNext s’il n’en a pas. Votre inventaire saisi ne change pas : les ajouts sont rangés à part.");
+      : __("Ajouter au stock initial ce qui manque aux articles finis en négatif ? Chaque article ajouté prend son coût moyen, ou la valeur d’ERPNext s’il n’en a pas. Le total de votre stock initial ne change pas : la valeur des autres articles baisse un peu, tous du même pourcentage, pour absorber ces ajouts.");
     frappe.confirm(question, async () => {
       const r = (await frappe.call({ method: BA_API + "combler_negatifs", args: { annee: this.annee, defaire: defaire ? 1 : 0 }, freeze: true })).message;
       frappe.show_alert({ indicator: "green", message: defaire ? __("Ajouts retirés.")

@@ -927,17 +927,18 @@ def stock_initial(annee) -> tuple:
 
     Saisi pour l'année → celui-là. Sinon, on part de la dernière année antérieure dont le stock initial est saisi et
     on enchaîne : le stock final calculé d'une année est le stock initial de la suivante (`regles.reporter`).
-    Rend (lignes, {"type": "saisi" | "report" | "aucun", "depart": année de départ}).
+    Rend (lignes, {"type": "saisi" | "report" | "aucun", "depart": année de départ}). Les lignes ajoutées pour combler
+    les négatifs sont absorbées par les lignes saisies (`regles.absorber_ajouts`) : le total reste celui de l'inventaire.
     """
     annee = cint(annee)
     saisi = reglages(annee)["stock_initial"]
     if saisi:
-        return saisi, {"type": "saisi", "depart": annee}
+        return R.absorber_ajouts(saisi)[0], {"type": "saisi", "depart": annee}
     avant = sorted((cint(n) for n in frappe.get_all(DOCTYPE, pluck="name") if cint(n) < annee), reverse=True)
     depart = next((a for a in avant if reglages(a)["stock_initial"]), None)
     if not depart:
         return [], {"type": "aucun", "depart": None}
-    lignes = reglages(depart)["stock_initial"]
+    lignes = R.absorber_ajouts(reglages(depart)["stock_initial"])[0]
     corr = correspondances()
     for a in range(depart, annee):
         lignes = R.reporter(_valoriser(lignes, _mouvements(a), corr)["lignes"])
@@ -992,7 +993,7 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
         return valeurs[code]
 
     for _tour in range(12):
-        lignes, trouve = base + list(ajouts.values()), 0
+        lignes, trouve = R.absorber_ajouts(base + list(ajouts.values()))[0], 0
         for a in range(depart, annee + 1):
             v = _valoriser(lignes, mouvements[a], corr)
             trouve += R.combler(ajouts, v["lignes"], valeur_de)
@@ -1065,7 +1066,9 @@ def stock(annee, article: str | None = None) -> dict:
         "totaux": v["totaux"], "lignes": v["lignes"], "imports": imp,
         "initial": {"articles": len({l["item_code"] for l in initial}),
                     "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3), **origine,
-                    "ajouts": {"articles": len(ajouts), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in ajouts), 3)}},
+                    "ajouts": {"articles": len(ajouts), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in ajouts), 3),
+                               **({k: v for k, v in R.absorber_ajouts(reglages(origine["depart"])["stock_initial"])[1].items() if k != "ajouts"}
+                                  if origine["depart"] else {})}},
         "entrees": {"lignes": len(e["lignes"]), "hors_stock": e["hors_stock"]},
         "sorties": s["info"],
         "ecarts": ecarts,
