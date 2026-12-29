@@ -273,7 +273,7 @@ def decomposition_ecart(date_max=None, limite: int = 40, *, ancre=None) -> dict:
     ecart_actuel, source = None, None
     dernier = ancre or dernier_solde(date_max)
     if dernier:
-        if date_max and getdate(_jour_capture(dernier)) != fin:
+        if date_max:
             source = solde_derive(fin, ancre=dernier)
         else:
             source = {"ancre": "jour", "capture": dernier.name, "date_capture": _jour_capture(dernier),
@@ -480,7 +480,7 @@ def _jour_capture(releve):
 
 
 def dernier_solde(date_max=None):
-    """À l’arrêté, préférer le jour même, puis le lendemain matin, puis le dernier jour connu."""
+    """À l’arrêté, préférer le lendemain matin, puis le soir même, puis le dernier jour connu."""
     champs = ["name", "date_solde", "solde_banque", "solde_erpnext", "ecart", "type_solde",
               "concordance", "compte", "derniere_operation", "capture_datetime", "creation"]
     if date_max:
@@ -492,7 +492,7 @@ def dernier_solde(date_max=None):
                 where banque = %(banque)s
                   and date(coalesce(capture_datetime, date_solde)) <= %(demain)s
                 order by case date(coalesce(capture_datetime, date_solde))
-                             when %(fin)s then 0 when %(demain)s then 1 else 2 end,
+                             when %(demain)s then 0 when %(fin)s then 1 else 2 end,
                          case when date(coalesce(capture_datetime, date_solde)) = %(demain)s
                               then coalesce(capture_datetime, creation) end asc,
                          date(coalesce(capture_datetime, date_solde)) desc,
@@ -504,14 +504,14 @@ def dernier_solde(date_max=None):
     return rows[0] if rows else None
 
 
-def _flux_arrete(ancre, fin, lendemain):
+def _flux_arrete(ancre, fin, mode):
     """Les heures de création de la fiche solde et des mouvements sont sur la même horloge."""
     demain = frappe.utils.add_days(fin, 1)
-    if lendemain:
-        # Le portail peut encore afficher le dernier mouvement de la veille.
-        if ancre.get("derniere_operation") and getdate(ancre.derniere_operation) < demain:
-            return {"mouvements": 0, "net": 0}
-        condition = "`date` = %(demain)s and creation <= %(capture)s"
+    if mode == "lendemain":
+        # Le week-end, une opération déjà visible peut être datée du lundi.
+        condition = "`date` > %(fin)s and creation <= %(capture)s"
+    elif mode == "jour":
+        condition = "`date` = %(fin)s and creation > %(capture)s"
     else:
         # Inclure notamment les mouvements importés le soir de la dernière
         # capture. Exclure les imports à partir de minuit après l'arrêté.
@@ -519,8 +519,8 @@ def _flux_arrete(ancre, fin, lendemain):
     nb, net = frappe.db.sql(
         f"""select count(*), sum(ifnull(credit, 0) - ifnull(debit, 0))
             from `tab{DOCTYPE_MOUVEMENT}` where banque = %(banque)s and {condition}""",
-        {"banque": BANQUE, "demain": demain, "capture": ancre.creation})[0]
-    return {"mouvements": nb, "net": flt(net, 3) * (-1 if lendemain else 1)}
+        {"banque": BANQUE, "fin": fin, "demain": demain, "capture": ancre.creation})[0]
+    return {"mouvements": nb, "net": flt(net, 3) * (-1 if mode == "lendemain" else 1)}
 
 
 def solde_derive(date_max=None, *, ancre=None) -> dict | None:
@@ -541,10 +541,10 @@ def solde_derive(date_max=None, *, ancre=None) -> dict | None:
     else:
         fin = getdate(date_max)
         filtres["date"] = ["<=", fin]
-        if jour == fin or jour > add_days(fin, 1) or not ancre.get("creation"):
+        if jour > add_days(fin, 1) or not ancre.get("creation"):
             return None
-        mode = "lendemain" if jour > fin else "imports"
-        f = _flux_arrete(ancre, fin, jour > fin)
+        mode = "lendemain" if jour > fin else "jour" if jour == fin else "imports"
+        f = _flux_arrete(ancre, fin, mode)
     dernier_mvt = frappe.db.get_all(DOCTYPE_MOUVEMENT, filters=filtres, limit_page_length=1,
                                     order_by="date desc", fields=["date"])
     return {

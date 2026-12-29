@@ -1670,7 +1670,7 @@ def actif() -> bool:
         return False
 
 
-def passage(refresh: bool = None, courriels: bool = None) -> dict:
+def passage(refresh: bool = None, courriels: bool = None, *, valider_import=False) -> dict:
     """Un passage BIAT complet : releve (si le robot est actif), encaissement des remises, classement.
     Appele par le planificateur apres chaque verification Zitouna, et par le depot d'un bordereau."""
     if not actif():
@@ -1695,7 +1695,7 @@ def passage(refresh: bool = None, courriels: bool = None) -> dict:
     if courriels if courriels is not None else refresh is None:
         from bank_retenue_sync.bank import monetique
 
-        cartes = monetique.collecter_sans_echec()
+        cartes = monetique.collecter_sans_echec(valider_import=valider_import)
     if refresh is None:
         try:
             refresh = bool(frappe.utils.cint(frappe.db.get_single_value("Bank Retenue Sync Settings", "biat_robot_actif")))

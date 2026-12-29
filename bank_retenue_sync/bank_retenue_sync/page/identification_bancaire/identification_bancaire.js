@@ -1183,6 +1183,12 @@ class IdentificationBancaire {
           ? `<button type="button" class="btn btn-default btn-sm" data-defaire-tpe="${esc(r.name)}">
               ${r.statut_ecriture === 2 ? "Rechoisir les paiements" : "Défaire le rapprochement"}</button>` : ""}
         ${r.a_signaler ? `<div class="small" style="color:${ROUGE};white-space:pre-line">${esc(r.a_signaler)}</div>` : ""}
+        ${choisir && r.reprise_biat ? `<button type="button" class="btn btn-default btn-sm" data-reprendre-biat="${esc(r.name)}">
+          Reprendre le contrôle BIAT</button>` : ""}
+        ${choisir ? (r.reclamations || []).map((demande, i) => `<div class="small">
+          ${esc(demande.biat)} · autorisation ${esc(demande.autorisation)} · ${esc(demande.paiement)}
+          <button type="button" class="btn btn-default btn-sm" data-ecarter-biat="${esc(r.name)}" data-index="${i}">
+            Écarter la réclamation</button></div>`).join("") : ""}
         ${(r.transactions || []).map((t) => transaction(t, r)).join("")}
         <div class="small" style="margin-top:6px">${pieces}</div>
       </details>`;
@@ -1267,6 +1273,21 @@ class IdentificationBancaire {
       this._load_solde_biat();
       this._cartes_biat(false, cle, limite, $filtre.val());
     };
+    d.$body.find("[data-ecarter-biat]").on("click", (e) => {
+      const { ecarterBiat, index } = e.currentTarget.dataset;
+      const r = m.remises.find((x) => x.name === ecarterBiat);
+      this._ecarter_reclamation(r, r.reclamations[index], actualiserCartes);
+    });
+    d.$body.find("[data-reprendre-biat]").on("click", (e) => {
+      const remise = e.currentTarget.dataset.reprendreBiat;
+      frappe.confirm(`Relancer le contrôle de ${esc(remise)} ? En cas de preuve complète, l’écriture Zitouna
+        peut être annulée et ses paiements libérés.`, async () => {
+        try {
+          await frappe.call({ method: this._m("reprendre_controle_biat"), type: "POST", freeze: true, args: { remise } });
+        } catch { /* Frappe affiche le refus du serveur. */ }
+        actualiserCartes();
+      });
+    });
     d.$body.find("[data-defaire-tpe]").on("click", (e) => {
       const r = m.remises.find((x) => x.name === e.currentTarget.dataset.defaireTpe);
       const effet = r.statut_ecriture === 2 ? __("L’écriture est déjà annulée.")
@@ -1349,6 +1370,31 @@ class IdentificationBancaire {
       this._load_solde();
       this._load_solde_biat();
     }
+  }
+
+  _ecarter_reclamation(r, demande, actualiser) {
+    const esc = frappe.utils.escape_html;
+    const d = new frappe.ui.Dialog({
+      title: __("Écarter la réclamation"),
+      fields: [
+        { fieldtype: "HTML", options: `La remise BIAT ${esc(demande.biat)} réclame le paiement
+          <b>${esc(demande.paiement)}</b> (autorisation ${esc(demande.autorisation)}).
+          L’écriture ${esc(r.ecriture)} et les paiements de ${esc(r.name)} resteront chez Zitouna.
+          Le ticket BIAT restera à vérifier.` },
+        { fieldname: "motif", fieldtype: "Small Text", label: __("Motif"), reqd: 1 },
+      ],
+      primary_action_label: __("Conserver l’écriture Zitouna"),
+      primary_action: async ({ motif }) => {
+        d.hide();
+        try {
+          await frappe.call({ method: this._m("ecarter_reclamation_biat"), type: "POST", freeze: true,
+            args: { remise: r.name, ecriture: r.ecriture, biat: demande.biat, ligne: demande.ligne,
+              identite: demande.identite, motif } });
+        } catch { /* Frappe affiche le refus du serveur. */ }
+        actualiser(r.mouvement);
+      },
+    });
+    d.show();
   }
 
   /* Accepter l'écart d'une transaction carte : ce qui va se passer est dit AVANT, avec les montants et le compte. */
@@ -1596,7 +1642,10 @@ class IdentificationBancaire {
     const jour = (v) => esc(frappe.datetime.str_to_user(v));
     const correction = !estime ? "" : source.ancre === "lendemain"
       ? `Première capture du lendemain, le ${jour(source.date_capture)} (${nb(source.solde_capture)} DT).
-          Retrait des mouvements du lendemain déjà inclus (${source.mouvements_ajoutes}).`
+          Retrait des mouvements datés après l’arrêté et déjà importés lors de cette capture (${source.mouvements_ajoutes}).`
+      : source.ancre === "jour"
+      ? `Dernière capture du jour, le ${jour(source.date_capture)} (${nb(source.solde_capture)} DT).
+          Ajout de ${source.mouvements_ajoutes} mouvement(s) du jour importé(s) après cette capture.`
       : `Dernière capture antérieure du ${jour(source.date_capture)} (${nb(source.solde_capture)} DT).
           Ajout de ${source.mouvements_ajoutes} mouvement(s) importé(s) après cette capture jusqu’à la fin du ${jour(source.date_comparaison)}.`;
     const origine = !source ? __("Aucune capture disponible pour calculer ce solde.")

@@ -115,6 +115,19 @@ async function verifier(banque) {
 
 (async () => {
   for (const banque of ["BIAT", "Zitouna"]) await verifier(banque);
+  let cible;
+  const demande = { biat: "BIAT", paiement: "<P>", autorisation: "002345", ligne: "L", identite: "preuve" };
+  page._ecarter_reclamation({ name: "Z", ecriture: "<JE>", mouvement: "C" }, demande, (cle) => { cible = cle; });
+  assert.match(dialogue.fields[0].options, /&lt;P&gt;/);
+  assert.match(dialogue.fields[0].options, /002345/);
+  assert.match(dialogue.fields[0].options, /&lt;JE&gt;/);
+  assert.ok(dialogue.fields[1].reqd);
+  await dialogue.primary_action({ motif: "Ticket vérifié" });
+  assert.match(appels.at(-1).method, /\.ecarter_reclamation_biat$/);
+  assert.equal(appels.at(-1).type, "POST");
+  assert.deepEqual({ ...appels.at(-1).args }, { remise: "Z", ecriture: "<JE>", biat: "BIAT",
+    ligne: "L", identite: "preuve", motif: "Ticket vérifié" });
+  assert.equal(cible, "C");
   page._filters = () => ({ date_to: "2026-12-31" });
   await page._decomposer_ecart();
   assert.equal(appels.at(-1).args.date_max, "2026-12-31");
@@ -134,5 +147,10 @@ async function verifier(banque) {
   await page._decomposer_ecart();
   assert.match(dialogue.fields[0].options, /Première capture du lendemain, le 2027-01-01/);
   assert.match(dialogue.fields[0].options, /Retrait des mouvements/);
+  assert.match(dialogue.fields[0].options, /datés après l’arrêté/);
+  Object.assign(page._solde.decomposition.source_solde, { ancre: "jour", date_capture: "2026-12-31" });
+  await page._decomposer_ecart();
+  assert.match(dialogue.fields[0].options, /Dernière capture du jour/);
+  assert.match(dialogue.fields[0].options, /du jour importé/);
   console.log("Annulation, séparation et motif de l’écart à la date d’arrêté OK");
 })();

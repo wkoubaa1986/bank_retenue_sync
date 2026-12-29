@@ -192,6 +192,8 @@ def _passage_tpe_zitouna(biat):
         out = tpe_zitouna.traiter()
         frappe.db.commit()
         return out
+    except tpe_zitouna.BaseIndisponible as exc:
+        return {"erreur": str(exc)}
     except Exception:
         frappe.db.rollback()
         frappe.log_error(title="Cartes Zitouna", message=frappe.get_traceback())
@@ -220,12 +222,16 @@ def recharges_total_job():
 
 def _passage_biat() -> dict:
     """Le passage BIAT, resume pour le journal. Ne leve jamais."""
+    from bank_retenue_sync.bank.tpe_zitouna import BaseIndisponible
+
     try:
         from bank_retenue_sync.bank import biat
 
-        out = biat.passage() or {}
+        out = biat.passage(valider_import=True) or {}
         frappe.db.commit()
         return biat.resume_passage(out)
+    except BaseIndisponible as exc:
+        return {"erreur": str(exc)}
     except Exception as e:
         frappe.db.rollback()
         frappe.log_error(f"passage BIAT echoue\n{frappe.get_traceback()}", "brs scheduler")

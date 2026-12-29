@@ -435,6 +435,8 @@ class Reprise(TestCase):
         self.je.cancel.assert_called_once()
         self.assertIn("choisi ce paiement à la main", self.je.add_comment.call_args.args[1])
         self.assertIn("choisi ce paiement à la main", alertes[0].a_signaler)
+        self.assertIn("autorisation 0123456", alertes[0].a_signaler)
+        self.assertIn("paiement C", alertes[0].a_signaler)
 
     def test_ecriture_pointee_jamais_annulee_automatiquement(self):
         self.remise(LIBRES[:1])
@@ -453,11 +455,39 @@ class Reprise(TestCase):
             for passage in range(1, 5):
                 r, = Z.rendre_a_biat([t], LIBRES[:1], {"A"}, alertes)
                 self.assertIsNone(r["paiement"])
-                self.assertEqual(r["paiement_retenu"], "A" if passage >= 3 else None)
+                self.assertEqual(r["paiement_retenu"], "A")
                 self.assertEqual(self.fiche.controle, M.BON)
             self.assertEqual(defaire.call_count, 3)
             self.assertEqual(self.erreur.call_count, 3)
-            self.assertEqual(len(alertes), 2)
+            self.assertEqual(len(alertes), 3)  # le journal inclut aussi l'essai 2/3
+
+    def test_avant_synchronisation_de_la_remise(self):
+        self.db.has_column.return_value = False
+        self.db.sql.return_value = []
+        Z.rendre_a_biat([], [], set(), [])
+        self.assertNotIn("r.essais_automatiques", self.db.sql.call_args.args[0])
+        self.assertEqual(Z.reclamations("F"), [])
+
+    def test_interblocage_pendant_annulation_pas_de_second_point_disparu(self):
+        self.remise(LIBRES[:1])
+        t = dict(autorisation="123456", montant=169, date_achat=LIBRES[0].date)
+        biat = frappe._dict(name="B", banque=M.BANQUE, controle=M.SANS_RELEVE, save=Mock())
+        ouvrir = frappe.get_doc.side_effect
+        frappe.get_doc.side_effect = lambda dt, nom, **kw: biat if nom == "B" else ouvrir(dt, nom, **kw)
+        self.db.exists.return_value = True
+        self.db.rollback.side_effect = [RuntimeError(1305, "SAVEPOINT"), None]
+        with patch.object(Z, "defaire", side_effect=frappe.QueryDeadlockError(1213, "Deadlock")), \
+                patch.object(M, "_rapprocher", side_effect=lambda n, avis, **kw: Z.rendre_a_biat([t], LIBRES, {"A"}, avis)):
+            resultat = M.rapprocher("B")
+        self.assertTrue(resultat["interrompu"])
+        self.assertEqual(self.db.rollback.call_count, 2)
+        self.db.rollback.assert_called_with()
+        self.db.commit.assert_called_once_with()
+        self.assertEqual(biat.essais_automatiques, 1)
+        self.alerte.assert_called_once_with(biat)
+        self.erreur.assert_called_once()
+        self.je.cancel.assert_not_called()
+        self.fiche.save.assert_not_called()
 
     def test_montant_modifie_pendant_la_prise_du_verrou(self):
         a = LIBRES[0]
@@ -472,6 +502,125 @@ class Reprise(TestCase):
             M.rapprocher("BIAT")
         defaire.assert_not_called()
         self.db.rollback.assert_called_once_with(save_point="rapprochement_biat")
+
+    def test_effacement_apres_disparition_de_la_demande_sans_toucher_a_la_piece(self):
+        for essais in (0, 1, 3):
+            self.remise(LIBRES[:1])
+            self.fiche.update(essais_automatiques=essais, a_signaler="La BIAT réclame ce paiement.", add_comment=Mock())
+            self.db.get_all.return_value = ["F"]
+            self.db.sql.side_effect = None
+            self.db.sql.return_value = []
+            with patch.object(Z, "_mouvements", return_value=[credit()]):
+                Z.actualiser_reclamations()
+                Z.actualiser_reclamations()
+            self.assertEqual((self.fiche.a_signaler, self.fiche.essais_automatiques), ("", 0))
+            self.fiche.add_comment.assert_called_once()
+            self.assertEqual(self.fiche.ecriture, "JE")
+            self.assertEqual(self.fiche.transactions[0].paiement, "A")
+            self.je.cancel.assert_not_called()
+            self.reclasse.assert_called_with([credit()])
+        self.fiche.update(ecriture=None, controle=M.A_SIGNALER, a_signaler="Écriture annulée")
+        Z.actualiser_reclamations()
+        self.assertEqual(self.fiche.a_signaler, "Écriture annulée")
+
+    def test_ecarter_la_seule_reclamation_vue_et_garder_la_piece(self):
+        import inspect
+        from bank_retenue_sync.api import mouvements as api
+
+        self.remise(LIBRES[:1])
+        self.fiche.update(essais_automatiques=1, a_signaler="La BIAT réclame ce paiement.", add_comment=Mock())
+        t = frappe._dict(name="L", parent="B", autorisation="0123456", date_achat=LIBRES[0].date, montant=169,
+                         paiement_retenu="A", etat=M.INTROUVABLE)
+        t.as_dict = lambda: dict(t)
+        b = frappe._dict(name="B", banque=M.BANQUE, controle=M.A_SIGNALER, transactions=[t],
+                         flags=frappe._dict(), save=Mock(), add_comment=Mock())
+        self.db.get_value.return_value = 1
+        self.db.get_all.return_value = ["F"]
+        z_sql = self.db.sql.side_effect
+        self.db.sql.side_effect = lambda *a, **k: [frappe._dict(t, ecriture="JE", montant_remise=169, paid_amount=169,
+            reference_no="123456-", posting_date=LIBRES[0].date, decision=t.reclamation_ecartee)]
+        ouvrir = frappe.get_doc.side_effect
+        frappe.get_doc.side_effect = lambda dt, nom, **kw: b if nom == "B" else ouvrir(dt, nom, **kw)
+        r, = Z.reclamations("F")
+        ecarter = inspect.unwrap(api.ecarter_reclamation_biat)
+        args = ("F", "JE", "B", "L", r["identite"])
+        with patch.object(api, "_guard") as garde, patch.object(frappe, "only_for") as roles, \
+                patch.object(Z, "_mouvements", return_value=[credit()]):
+            roles.side_effect = frappe.PermissionError
+            with self.assertRaises(frappe.PermissionError):
+                ecarter(*args, "Vérifié")
+            garde.assert_called_once_with(write=True)
+            roles.assert_called_once_with(("System Manager", "Accounts Manager"))
+            roles.side_effect = None
+            with self.assertRaises(ValueError):
+                ecarter(*args, "  ")
+            t.montant = 169.001
+            with self.assertRaises(ValueError):
+                ecarter(*args, "Ticket modifié")
+            t.montant = 169
+            b.save.assert_not_called()
+            self.assertEqual(ecarter(*args, "Ticket <vérifié>"), {"cle": "C"})
+            with self.assertRaises(ValueError):
+                ecarter(*args, "Doublon")
+        self.assertEqual((self.fiche.a_signaler, self.fiche.essais_automatiques), ("", 0))
+        self.assertIn("Ticket &lt;vérifié&gt;", b.add_comment.call_args.args[1])
+        self.assertIn("Ticket &lt;vérifié&gt;", self.fiche.add_comment.call_args_list[0].args[1])
+        self.assertEqual(b.controle, M.A_SIGNALER)
+        self.assertFalse(Z.reclamations("F"))
+        self.db.sql.side_effect = z_sql
+        reponse, = Z.rendre_a_biat([t], LIBRES[:1], {"A"}, [])
+        self.assertIsNone(reponse["paiement"])
+        self.assertIn("écartée", reponse["remarque"])
+        self.je.cancel.assert_not_called()
+        # Un autre ticket portant la même autorisation n'a pas été arbitré.
+        with patch.object(Z, "defaire") as annuler:
+            Z.rendre_a_biat([dict(t, name="autre")], LIBRES[:1], {"A"}, [])
+            annuler.assert_called_once()
+
+    def test_remise_groupee_le_retrait_d_une_demande_garde_l_autre(self):
+        self.remise(LIBRES[:2])
+        self.fiche.update(essais_automatiques=1, add_comment=Mock(),
+                          a_signaler=Z._motif_biat({"A": "0123456", "B": "654321"}))
+        reste = [dict(paiement="B", autorisation="654321")]
+        self.assertTrue(Z._actualiser_alerte(self.fiche, reste))
+        self.assertFalse(Z._actualiser_alerte(self.fiche, reste))
+        self.assertNotIn("0123456", self.fiche.a_signaler)
+        self.assertIn("654321", self.fiche.a_signaler)
+        self.assertEqual(self.fiche.essais_automatiques, 1)
+        self.fiche.add_comment.assert_called_once()
+        self.je.cancel.assert_not_called()
+
+    def test_deuxieme_essai_annulation_journal_partiel_sans_double_notification(self):
+        from bank_retenue_sync.tasks import passages
+
+        self.remise(LIBRES[:1])
+        self.fiche.essais_automatiques = 1
+        t = dict(autorisation="123456", montant=169, date_achat=LIBRES[0].date)
+
+        def simuler(nom, alertes, **kw):
+            Z.rendre_a_biat([t], LIBRES, {"A"}, alertes)
+            return {}
+
+        with patch.object(M, "_rapprocher", side_effect=simuler), \
+                patch.object(Z, "defaire", side_effect=frappe.QueryTimeoutError(1205, "Lock wait timeout")):
+            bilan = M.rapprocher("B")
+        journal = passages.resume({"biat": bilan})
+        self.assertEqual(journal["statut"], "Partial")
+        self.assertIn("2/3", journal["alertes_cartes"][0])
+        self.assertNotIn("Lock", journal["alertes_cartes"][0])
+        self.alerte.assert_not_called()
+        self.erreur.assert_called_once()
+
+    def test_deux_fiches_biat_un_seul_essai_par_passage_pour_la_meme_ecriture(self):
+        self.remise(LIBRES[:2])
+        tentees, avis = set(), []
+        with patch.object(Z, "defaire", side_effect=frappe.QueryTimeoutError(1205)) as annuler:
+            for p in LIBRES[:2]:
+                t = dict(autorisation="123456", montant=p.montant, date_achat=p.date)
+                res, = Z.rendre_a_biat([t], LIBRES, {"A", "B"}, avis, tentees=tentees)
+                self.assertEqual(res["paiement_retenu"], p.name)
+        annuler.assert_called_once()
+        self.assertEqual(self.fiche.essais_automatiques, 1)
 
     def test_releve_biat_tardif_repris_par_le_passage_normal(self):
         self.remise(LIBRES[:2])
@@ -538,7 +687,7 @@ class Reprise(TestCase):
             self.je.cancel.assert_not_called()
 
     def test_erreur_en_sauvant_la_biat_annule_la_reprise_sans_alerte(self):
-        def echec(nom, alertes):
+        def echec(nom, alertes, **kw):
             alertes.append("F")
             raise ValueError("Échec")
 
@@ -597,3 +746,51 @@ class Reprise(TestCase):
                     self.assertEqual(self.alerte.call_count, 2)
                     self.assertIn("manuelle", incident.a_signaler)
                 incident.insert.assert_called_once()
+
+    def test_rollback_innodb_sans_point_puis_plafond_sur_la_transaction_suivante(self):
+        incident = self.fiche = frappe._dict(name="F", insert=Mock(), save=Mock())
+        lignes = [credit("A", 169), credit("C", 141, "FT-B")]
+        self.db.exists.return_value = True
+        self.db.rollback.side_effect = [RuntimeError(1305, "SAVEPOINT disparu"), None] * 3
+        effets = [{"remise": "A"}, frappe.QueryDeadlockError(1213, "Deadlock")] * 3
+        with patch.object(Z, "_mouvements", return_value=lignes), patch.object(Z, "fiches", return_value={}) as fiches, \
+                patch.object(Z, "paiements_libres", return_value=LIBRES), patch.object(Z, "_controler", return_value=True), \
+                patch.object(Z, "_attendus_biat", return_value=(set(), set())), patch.object(frappe, "new_doc", return_value=incident), \
+                patch.object(Z, "_enregistrer", side_effect=effets) as creer:
+            for i in (1, 2, 3):
+                bilan = Z.traiter()
+                self.assertEqual(bilan["ecritures"], [])
+                self.assertEqual(incident.essais_automatiques, i)
+                self.assertNotIn("Deadlock", incident.a_signaler)
+                self.assertEqual(self.db.commit.call_count, i)
+                fiches.return_value = {"C": incident}
+            lignes.pop(0)
+            self.assertEqual(Z.traiter(), {"ecritures": [], "a_verifier": 1})
+            self.assertEqual(creer.call_count, 6)
+            self.assertEqual(self.db.rollback.call_count, 6)
+            self.assertEqual(self.erreur.call_count, 3)
+            self.assertEqual(self.alerte.call_count, 2)
+            self.assertIn("manuelle", incident.a_signaler)
+
+    def test_reconnexion_reussie_ou_base_inaccessible(self):
+        self.db.rollback.side_effect = [RuntimeError(2013), RuntimeError(2006), None]
+        self.assertTrue(Z.revenir("remise_zitouna"))
+        self.db.connect.assert_called_once()
+        self.db.rollback.assert_called_with()
+        self.db.rollback.side_effect = RuntimeError(2006)
+        self.db.connect.side_effect = ConnectionError()
+        with self.assertLogs(Z.__name__, level="ERROR"), self.assertRaises(Z.BaseIndisponible):
+            Z.revenir("retour_biat")
+        self.db.commit.assert_not_called()
+
+    def test_messages_techniques_reserves_au_journal(self):
+        for code in (2006, 2013):
+            essais, message = Z.suite_echec(RuntimeError(code, "Lost connection"), 0, "Écriture")
+            self.assertEqual(essais, 1)
+            self.assertIn("connexion", message)
+            self.assertNotIn("Lost", message)
+        refus = ValueError("You are not authorized to add or update entries before 31-12-2026")
+        essais, message = Z.suite_echec(refus, 1, "Annulation")
+        self.assertEqual(essais, 0)
+        self.assertIn("gelée", message)
+        self.assertNotIn("authorized", message)

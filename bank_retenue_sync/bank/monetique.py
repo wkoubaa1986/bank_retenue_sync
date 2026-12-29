@@ -777,7 +777,8 @@ def resume_remises(remises: list, sans_releve: list = (), aujourd_hui=None) -> d
                         else "toutes les remises reçues sont créditées")
         if signaler:
             morceaux.append(f"⚠ {len(signaler)} à signaler" + (f", dont {zitouna} chez Zitouna" if zitouna else ""))
-    bloquees = [r for r in remises if r.get("etat") == ETAT_CREDITEE and
+    bloquees = [r for r in remises if r.get("controle") != A_SIGNALER and not r.get("a_signaler")
+                and r.get("etat") == ETAT_CREDITEE and
                 (r.get("soumise") is False or (not r.get("ecriture") and r.get("comptabilisation")))]
     if bloquees:
         morceaux.append(f"⚠ {len(bloquees)} créditée(s) pas comptabilisée(s)")
@@ -810,7 +811,7 @@ def _depuis_imap(jours: int) -> str:
     return f"{jour.day:02d}-{_MOIS_IMAP[jour.month - 1]}-{jour.year}"
 
 
-def collecter(jours: int = 15) -> dict:
+def collecter(jours: int = 15, *, valider_import=False) -> dict:
     """Lit les courriels de la banque (LECTURE SEULE de la boite) et range chaque remise dans sa fiche, puis
     cherche les paiements de chaque transaction. Idempotent : relire les memes courriels ne change rien.
     -> {messages, pieces, nouvelles: [name], completees: [name], illisibles: [nom de fichier]}
@@ -845,18 +846,26 @@ def collecter(jours: int = 15) -> dict:
                 continue
             out["nouvelles"] += [n for n in bilan["nouvelles"] if n not in out["nouvelles"]]
             out["completees"] += [n for n in bilan["completees"] if n not in out["completees"] + out["nouvelles"]]
+    if valider_import and (out["nouvelles"] or out["completees"]):
+        # Le job possède sa transaction. En cas d'interblocage, la nouvelle
+        # fiche doit encore exister pour recevoir le compteur de l'incident.
+        frappe.db.commit()
     out["alertes_cartes"] = []
     out["rapprochees"] = rapprocher_en_attente(alertes=out["alertes_cartes"])
     return out
 
 
-def collecter_sans_echec(jours: int = 15) -> dict:
+def collecter_sans_echec(jours: int = 15, *, valider_import=False) -> dict:
     """La collecte, pour le passage planifie : une boite injoignable ne doit ni arreter le passage ni
     alerter sept fois par jour — elle est notee, et dite dans le journal des verifications."""
     import frappe
 
+    from bank_retenue_sync.bank.tpe_zitouna import BaseIndisponible
+
     try:
-        return collecter(jours)
+        return collecter(jours, valider_import=valider_import)
+    except BaseIndisponible:
+        raise
     except Exception as e:
         frappe.log_error(title="Cartes BIAT : courriels non lus", message=frappe.get_traceback())
         return {"erreur": str(e)[:200], "nouvelles": [], "completees": [], "illisibles": []}
@@ -973,7 +982,7 @@ def _pris_ailleurs(nom: str) -> set:
         f"select paiement from `tab{DOCTYPE_TRANSACTION}` where ifnull(paiement, '') != '' and parent != %s for update", (nom,))}
 
 
-def rapprocher(nom: str) -> dict:
+def rapprocher(nom: str, *, tentees=None) -> dict:
     """Cherche le paiement de chaque transaction d'une remise et pose le verdict sur la fiche.
     -> {name, controle, a_signaler}"""
     import frappe
@@ -983,25 +992,51 @@ def rapprocher(nom: str) -> dict:
     from bank_retenue_sync.bank import tpe_zitouna
 
     alertes = []
-    frappe.db.savepoint("rapprochement_biat")
     try:
-        resultat = _rapprocher(nom, alertes)
+        frappe.db.savepoint("rapprochement_biat")
+        resultat = _rapprocher(nom, alertes, tentees=tentees)
         # Le commentaire et la notification font partie de la décision des deux banques.
         for doc in alertes:
-            tpe_zitouna.alerter(doc)
+            tpe_zitouna.notifier_incident(doc)
             resultat.setdefault("alertes_cartes", []).append(f"{doc.name} — {doc.a_signaler}")
-    except Exception:
-        frappe.db.rollback(save_point="rapprochement_biat")
+    except tpe_zitouna.BaseIndisponible:
         raise
+    except Exception as exc:
+        if isinstance(exc, tpe_zitouna.TransactionPerdue):
+            perdu, cause = True, exc.__cause__
+        else:
+            perdu, cause = tpe_zitouna.revenir("rapprochement_biat"), exc
+        if not perdu and not tpe_zitouna.panne_passagere(cause):
+            raise
+        frappe.log_error(title=f"Cartes BIAT · rapprochement de {nom}", message=frappe.get_traceback())
+        # Après perte des verrous, ne déduire aucune affectation du calcul en
+        # mémoire. L'incident appartient au rapprochement de la fiche BIAT.
+        if perdu and not frappe.db.exists(DOCTYPE, nom):
+            return {"name": nom, "interrompu": True, "alertes_cartes": [
+                f"Passage BIAT annulé. Fiche {nom} à réimporter avant de reprendre le contrôle."]}
+        doc = frappe.get_doc(DOCTYPE, nom, for_update=True)
+        if doc.banque != BANQUE or doc.controle == BON:
+            return {"name": nom, "interrompu": perdu, "alertes_cartes": [f"Fiche {nom} modifiée. Vérifiez le contrôle."]}
+        essais, motif = tpe_zitouna.suite_echec(cause, doc.get("essais_automatiques"), "Rapprochement")
+        doc.update(dict(controle=A_SIGNALER, essais_automatiques=essais, a_signaler=motif))
+        doc.save(ignore_permissions=True)
+        tpe_zitouna.notifier_incident(doc)
+        if perdu:
+            frappe.db.commit()
+        return {"name": nom, "controle": A_SIGNALER, "a_signaler": [motif], "interrompu": perdu,
+                "alertes_cartes": [f"{nom} — {motif}"]}
     return resultat
 
 
-def _rapprocher(nom, alertes):
+def _rapprocher(nom, alertes, *, tentees=None):
     import frappe
+    from bank_retenue_sync.bank import tpe_zitouna
 
     doc = frappe.get_doc(DOCTYPE, nom, for_update=True)
     if doc.banque != BANQUE:
         frappe.throw("Le relevé monétique concerne uniquement les remises BIAT.")
+    if (doc.get("essais_automatiques") or 0) >= tpe_zitouna.MAX_ESSAIS:
+        return {"name": nom, "controle": doc.controle, "a_signaler": [doc.a_signaler]}
     transactions = [t.as_dict() for t in doc.get("transactions") or []]
     if transactions:
         jours = [t["date_achat"] for t in transactions if t.get("date_achat")] or [doc.date_traitement]
@@ -1028,17 +1063,22 @@ def _rapprocher(nom, alertes):
                     frappe.throw("Un paiement a changé pendant le rapprochement. Relancez le contrôle.")
         pris = _pris_ailleurs(nom)
         if partage and any(cles) and pris:
-            from bank_retenue_sync.bank import tpe_zitouna
-
-            reponses = tpe_zitouna.rendre_a_biat(transactions, paiements, pris, alertes)
+            reponses = tpe_zitouna.rendre_a_biat(transactions, paiements, pris, alertes, tentees=tentees)
         else:
             reponses = rapprocher_transactions(transactions, paiements, pris, deux_terminaux=partage)
         for ligne, reponse in zip(doc.transactions, reponses):
             ligne.paiement_retenu = None
             ligne.update(reponse)
+            if not ligne.paiement_retenu:
+                ligne.reclamation_ecartee = None
             if int(ligne.get("ecart_accepte") or 0) and not ecart_est_accepte(ligne.as_dict()):
                 # le paiement a ete corrige, ou son montant a change : l'ecart accepte n'est plus celui-la
                 ligne.update({"ecart_accepte": 0, "ecart_montant": 0, "ecart_motif": "", "ecart_par": "", "ecart_le": None})
+    doc.essais_automatiques = 0
+    return enregistrer_verdict(doc)
+
+
+def enregistrer_verdict(doc):
     avis = verdict([t.as_dict() for t in doc.get("transactions") or []],
                    [a for a in (doc.get("lecture_anomalies") or "").split("\n") if a.strip()])
     doc.controle = avis["controle"]
@@ -1053,35 +1093,52 @@ def rapprocher_en_attente(jours: int = 45, *, alertes=None) -> int:
     paiement apres le passage de la banque. -> nombre de fiches revues."""
     import frappe
 
-    # Un refus durable attend que l'opérateur ait réellement libéré le paiement.
-    # La ligne BIAT ne réserve jamais elle-même ce paiement pendant l'attente.
+    from bank_retenue_sync.bank import tpe_zitouna as Z
+
+    # Une ligne retenue prolonge le suivi au-delà de 45 jours. Elle n'arrête
+    # jamais la recherche d'un autre paiement de la même remise.
+    compteur = frappe.db.has_column(DOCTYPE, "essais_automatiques")
+    essais = "ifnull(r.essais_automatiques, 0)" if compteur else "0"
+    recent = "r.date_traitement >= %s"
+    if frappe.db.has_column(DOCTYPE_TRANSACTION, "paiement_retenu"):
+        reprise = f"or f.essais_automatiques between 1 and {Z.MAX_ESSAIS - 1}" if compteur else ""
+        retenue = """select 1 from `tabBRS Remise TPE Transaction` t
+                     where t.parent = r.name and ifnull(t.paiement_retenu, '') != ''"""
+        recent = f"""({recent} or exists ({retenue}))
+            and (not exists ({retenue}) or exists (
+                select 1 from `tabBRS Remise TPE Transaction` t
+                left join `tabBRS Remise TPE Transaction` z on z.paiement = t.paiement_retenu
+                left join `tabBRS Remise TPE` f on f.name = z.parent and f.banque = 'Zitouna'
+                where t.parent = r.name and ifnull(t.paiement, '') = ''
+                  and (ifnull(t.paiement_retenu, '') = '' or f.name is null {reprise})
+            ))"""
     noms = frappe.db.sql_list(
-        """select r.name from `tabBRS Remise TPE` r
-           where r.banque = %s and r.controle != %s
-           and (r.date_traitement >= %s or exists (
-               select 1 from `tabBRS Remise TPE Transaction` t
-               where t.parent = r.name and ifnull(t.paiement_retenu, '') != ''
-           ))
-           and not exists (
-               select 1 from `tabBRS Remise TPE Transaction` t
-               join `tabBRS Remise TPE Transaction` z on z.paiement = t.paiement_retenu
-               join `tabBRS Remise TPE` f on f.name = z.parent and f.banque = 'Zitouna'
-               where t.parent = r.name and ifnull(t.paiement_retenu, '') != ''
-           ) order by r.date_traitement, r.name""",
+        f"""select r.name from `tabBRS Remise TPE` r
+            where r.banque = %s and r.controle != %s and {essais} < {Z.MAX_ESSAIS}
+              and ({recent} or {essais} > 0) order by r.date_traitement, r.name""",
         (BANQUE, BON, frappe.utils.add_days(frappe.utils.nowdate(), -jours)))
     revues = 0
+    tentees = set()
+    debut = len(alertes) if alertes is not None else 0
     for nom in noms:
         try:
-            resultat = rapprocher(nom)
+            resultat = rapprocher(nom, tentees=tentees)
+        except Z.BaseIndisponible:
+            raise
         except Exception:
             # rapprocher a déjà annulé les changements propres à cette fiche.
             frappe.log_error(title=f"Cartes BIAT · rapprochement de {nom}", message=frappe.get_traceback())
             if alertes is not None:
                 alertes.append(f"Rapprochement BIAT de {nom} en échec. Consulter le journal des erreurs.")
             continue
+        if resultat.get("interrompu"):
+            if alertes is not None:
+                alertes[debut:] = resultat["alertes_cartes"] + ["Passage BIAT annulé. Autres contrôles reportés."]
+            return 0
         revues += 1
         if alertes is not None:
             alertes.extend(resultat.get("alertes_cartes", []))
+    Z.actualiser_reclamations()
     return revues
 
 
@@ -1562,6 +1619,10 @@ def tableau(limite: int = 40) -> dict:
         par_remise.setdefault(l.parent, []).append(l)
     for r in remises:
         r["transactions"] = par_remise.get(r.name, [])
+        if (r.banque == tpe_zitouna.BANQUE and r.a_signaler and r.statut_ecriture in (0, 1)
+                and frappe.db.has_column(DOCTYPE_TRANSACTION, "reclamation_ecartee")):
+            r["reclamations"] = tpe_zitouna.reclamations(r.name)
+        r["reprise_biat"] = r.banque == BANQUE and (r.get("essais_automatiques") or 0) >= tpe_zitouna.MAX_ESSAIS
         for t in r["transactions"]:
             t["taux"] = taux(t.commission, t.montant)                 # commission annoncee / montant de la transaction
             t["ecart"] = ecart_de(t) if t.etat == MONTANT_DIFFERENT and t.paiement else 0.0

@@ -86,7 +86,13 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   est annulée ou le brouillon retiré. La BIAT reçoit les paiements désignés et les autres sont libérés.
   L’écriture annulée et la fiche portent un commentaire daté et signé. La remise reste à reprendre.
   Si la pièce est déjà pointée ou si l’annulation est refusée, le rapprochement et son écriture restent
-  en place. La fiche BIAT attend la libération du paiement. **Défaire le rapprochement** permet de
+  en place. La transaction BIAT attend la libération du paiement. Le contrôle continue pour les
+  autres transactions de la fiche. Si la demande disparaît ou trouve un autre paiement, le passage
+  ferme l’alerte Zitouna avec un commentaire et remet le compteur à zéro.
+  Dans **Cartes (TPE)**, les responsables peuvent **Écarter la réclamation** en indiquant un motif.
+  Ce choix maintient l’écriture Zitouna. Il ne vaut que pour la ligne BIAT affichée, son autorisation,
+  sa date, son montant, le paiement et l’écriture désignés. Les deux fiches gardent la trace de la décision.
+  Le ticket BIAT reste à vérifier tant qu’il manque un paiement. **Défaire le rapprochement** permet de
   libérer la remise à la main. Après annulation dans le journal, utiliser **Rechoisir les paiements**.
   Dans les deux cas, reconstituer le total exact et valider sur la fiche existante.
 
@@ -96,10 +102,23 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   **Error Log**. À l’ouverture de l’incident et au passage en manuel, les responsables retrouvent
   une notification Desk liée à la fiche, même hors connexion. Le journal des vérifications indique
   les remises concernées. Les bandeaux restent orange jusqu’à la reprise. Un échec de rapprochement
-  sur une fiche BIAT laisse les autres fiches et le passage Zitouna se poursuivre.
-  Synchroniser les deux DocTypes avant la première vérification avec cette version. Le compteur
-  `BRS Remise TPE.essais_automatiques` suit les échecs. `BRS Remise TPE Transaction.paiement_retenu`
-  identifie le paiement bloqué sans le réserver deux fois.
+  sur une fiche BIAT laisse les autres fiches se poursuivre si le retour au point de sauvegarde
+  réussit. Après trois échecs de lecture verrouillante, **Reprendre le contrôle BIAT** relance
+  le rapprochement de cette fiche. Une preuve complète peut alors entraîner une annulation.
+
+  Le passage planifié valide les nouvelles fiches importées avant de chercher les paiements.
+  Si la transaction entière disparaît, le traitement abandonne les résultats annulés et reporte
+  les autres contrôles. Après un rollback complet ou une reconnexion, il consigne l’échec dans
+  **Error Log** et valide l’incident dans une transaction séparée. Le compteur appartient à la remise
+  Zitouna pour une création d’écriture ou un refus d’annulation isolé. Il appartient à la fiche BIAT
+  pour un verrou à la lecture ou la perte de toute la transaction de rapprochement. Si la base reste
+  inaccessible, seul le journal local peut recevoir la trace. Ni le compteur ni les avis en base
+  ne peuvent alors être enregistrés.
+
+  Synchroniser **BRS Remise TPE Transaction** pour disposer du champ `reclamation_ecartee` et du geste
+  associé. Le compteur `BRS Remise TPE.essais_automatiques` suit les échecs. Le champ
+  `BRS Remise TPE Transaction.paiement_retenu` identifie le paiement dès le premier refus, sans le
+  réserver deux fois.
   Le bandeau BIAT compte les encaissements par carte validés sans remise sur le compte d’attente
   (banque inconnue, sans limite d’ancienneté) et sur le compte BIAT directement (depuis J−120).
   Seul le compte d’attente alimente les propositions Zitouna et la comparaison au grand livre.
@@ -109,10 +128,11 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   les pièces à contrôler et refuse tout changement de cette liste. Le serveur refuse de confirmer
   une paire déjà identifiée. Pour une décision illisible, **Effacer la décision** exige les droits
   de gestion et un motif. Le commentaire reste sur la ligne et la référence est reclassée.
-- **Arrêté Zitouna** — Dans **D’où vient l’écart ?**, la dernière capture du jour demandé fait foi.
-  Si elle manque, la première du lendemain sert de base. On retire le net des mouvements datés du
-  lendemain déjà importés lors de cette lecture, sauf si le portail s’arrêtait encore à la veille.
-  À défaut, on ajoute à la dernière capture antérieure le net des mouvements importés après elle
+- **Arrêté Zitouna** — Dans **D’où vient l’écart ?**, la première capture du lendemain sert de base.
+  On retire le net des mouvements déjà importés lors de cette lecture et datés après l’arrêté,
+  y compris ceux du lundi visibles le week-end. Si cette capture manque, on prend la dernière du
+  jour demandé et on ajoute les mouvements datés de ce jour importés après elle.
+  Si les deux jours manquent, on ajoute à la dernière capture antérieure le net des mouvements importés après elle
   jusqu’à la fin du jour demandé. Les heures de création dans Frappe servent à comparer les imports
   et les captures. Une date d’opération postérieure à la capture est signalée. L’écran indique
   la méthode et la correction. Les estimations restent à vérifier sur le relevé et ne sont jamais archivées.

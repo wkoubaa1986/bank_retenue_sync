@@ -389,14 +389,14 @@ class TestAnnulationCarte(TestCase):
                 patch.object(solde, "_flux_arrete", return_value={"mouvements": 2, "net": -150}) as flux:
             db.sql.side_effect = [[(date(2026, 12, 1), fin)], [(0, 150)], [(0, 0)]] * 3
             db.get_all.return_value = []
-            exact = solde.decomposition_ecart(fin)
-            self.assertEqual(exact["ecart"], 200)
-            self.assertEqual(exact["source_solde"]["ancre"], "jour")
-            self.assertNotIn("solde_calcule", exact["source_solde"])
-            flux.assert_not_called()
+            jour = solde.decomposition_ecart(fin)
+            self.assertEqual(jour["ecart"], 50)
+            self.assertEqual(jour["source_solde"]["ancre"], "jour")
+            self.assertEqual(jour["source_solde"]["solde_calcule"], 350)
+            flux.assert_called_once_with(ancre, fin, "jour")
             ancre.date_solde = date(2026, 12, 30)
             estime = solde.decomposition_ecart(fin)
-            flux.assert_called_once_with(ancre, fin, False)
+            flux.assert_called_with(ancre, fin, "imports")
             erp.assert_called_with(fin)
             self.assertEqual(estime["source_solde"]["solde_calcule"], 350)
             self.assertEqual(estime["source_solde"]["date_capture"], "2026-12-30")
@@ -456,8 +456,13 @@ class TestAnnulationCarte(TestCase):
             self.assertEqual(solde.solde_derive(fin)["mouvements_ajoutes"], 0)
             capture("midi", "2026-12-31 12:00:00", 800)
             capture("soir", "2026-12-31 17:00:00", 1100)
-            self.assertEqual(solde.dernier_solde(fin).name, "soir")
-            self.assertIsNone(solde.solde_derive(fin))
+            base.execute("insert into `tabBRS Bank Movement` values ('Zitouna','2027-01-04','2027-01-01 04:00:00',80,0)")
+            estime = solde.solde_derive(fin)
+            self.assertEqual((estime["capture"], estime["solde_calcule"]), ("veille incluse", 1020))
+            base.execute("delete from `tabBRS Solde Bancaire` where date_solde > '2026-12-31'")
+            estime = solde.solde_derive(fin)
+            self.assertEqual((estime["ancre"], estime["capture"], estime["mouvements_ajoutes"], estime["solde_calcule"]),
+                             ("jour", "soir", 2, 999))
 
     def test_api_au_jour_demande_et_non_au_solde_brut_du_lendemain(self):
         import inspect

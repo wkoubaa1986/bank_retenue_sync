@@ -472,6 +472,31 @@ def defaire_remise_zitouna(remise: str, ecriture: str, statut: int) -> dict:
     return {"cle": doc.mouvement}
 
 
+@frappe.whitelist(methods=["POST"])
+def ecarter_reclamation_biat(remise: str, ecriture: str, biat: str, ligne: str, identite: str, motif: str) -> dict:
+    """Conserver l'écriture Zitouna et tracer la décision sur les deux remises."""
+    _guard(write=True)
+    frappe.only_for(("System Manager", "Accounts Manager"))
+    from bank_retenue_sync.bank import tpe_zitouna
+
+    return tpe_zitouna.ecarter_reclamation(remise, ecriture, biat, ligne, identite, motif)
+
+
+@frappe.whitelist(methods=["POST"])
+def reprendre_controle_biat(remise: str) -> dict:
+    """Un responsable peut relancer une fiche arrêtée après trois échecs techniques."""
+    _guard(write=True)
+    frappe.only_for(("System Manager", "Accounts Manager"))
+    from bank_retenue_sync.bank import monetique as M, tpe_zitouna
+
+    doc = frappe.get_doc(M.DOCTYPE, remise, for_update=True)
+    if doc.banque != M.BANQUE or (doc.get("essais_automatiques") or 0) < tpe_zitouna.MAX_ESSAIS:
+        frappe.throw(_("Le contrôle de cette remise n’est plus suspendu. Actualisez les cartes."))
+    doc.db_set("essais_automatiques", 0)
+    doc.add_comment("Info", _("Reprise manuelle du rapprochement BIAT après trois échecs."))
+    return M.rapprocher(remise)
+
+
 @frappe.whitelist()
 def biat_cartes_relire() -> dict:
     """Relit les courriels de la banque (lecture seule de la boite), range les remises nouvelles, recherche
