@@ -381,11 +381,15 @@ class FacturationMensuelle {
       <th class="num">Impôt dû</th><th>Source</th>${enteteCmp}</tr></thead>`;
 
     // --- hypothèses -----------------------------------------------------------------
+    const rs = e.retenues || { lignes: [], total: 0 };
+    const charges = d.donnees?.charges || {};
+    const basesLues = new Set(rs.lignes.filter(l => charges[l.cle] && l.source === "exacte")
+      .map(l => l.cle + "_base"));
     const champs = [
       ["salaires_bruts", "Masse salariale brute (DT)"], ["taux_irpp", "IRPP, % du brut"],
       ["taux_css", "C.S.S, % du brut"], ["loyer_base", "Loyer mensuel déclaré (DT)"],
       ["honoraires_base", "Honoraires du comptable (DT)"], ["report", "Report TVA mois précédent (DT)"],
-    ];
+    ].filter(([cle]) => !basesLues.has(cle));
     const hypotheses = `<div class="fm-decl-hyp">
       <div style="flex-basis:100%;font-size:12px;color:var(--text-muted);">
         <b>Hypothèses</b> — ce qu’ERPNext ne connaît pas${h.origine
@@ -398,7 +402,6 @@ class FacturationMensuelle {
     </div>`;
 
     // --- retenues + TFP / FOPROLOS ----------------------------------------------------
-    const rs = e.retenues || { lignes: [], total: 0 };
     const retenues = `<div class="fm-scroll"><table class="fm-tbl">${tete}<tbody>
       ${rs.lignes.map((l) => ligne(l, l.cle)).join("")}
       <tr class="total"><td>Total retenues à la source</td><td></td><td></td><td class="num">${nb(rs.total)}</td><td></td>${ecart("retenues_total")}</tr>

@@ -7,6 +7,8 @@ LE CYCLE VOULU PAR L'UTILISATEUR (identique pour les deux flux)
    note d'honoraire -> `Compte de decouvert bancaire - A&S`.
 2. Au virement emis du meme montant, cette ecriture est **annulee puis supprimee**, et une
    NOUVELLE est creee creditant la banque, portant la reference bancaire du virement.
+   Pour le comptable reconnu au libellé, le virement peut aussi régler le brut ou reprendre
+   les retenues des notes déjà payées. La règle active fixe le taux et le début des reprises.
 
 L'etape 1 est donc TRANSITOIRE. C'est ce qui explique que les factures Aramex ET les notes
 d'honoraire reelles creditent toutes Zitouna : on n'observe jamais que l'etat final.
@@ -44,6 +46,7 @@ import frappe
 from frappe.utils import flt, getdate
 
 from bank_retenue_sync.expenses import journal
+from bank_retenue_sync.tej import recurrentes
 
 BANK_ACCOUNT = "STE430127B - Zitouna - A&S"
 
@@ -116,6 +119,61 @@ def pieces_en_attente(cyc: dict, company: str = None) -> list:
     return out
 
 
+def notes_honoraires(debut, fin) -> list:
+    """Une ligne par note, dans l'ordre comptable. Le découvert peut être net OU brut.
+
+    Même lecture pour le règlement et la déclaration. Une note en attente, même soumise,
+    n'est pas une retenue à rattraper. Conserver les brouillons pour le seul appariement.
+    """
+    from bank_retenue_sync.bank import biat
+
+    return frappe.db.sql(
+        """SELECT je.name, je.posting_date, je.docstatus, je.total_debit AS total,
+                  SUM(CASE WHEN a.account = %(tva)s THEN a.debit ELSE 0 END) AS tva,
+                  SUM(CASE WHEN a.account = %(rs)s THEN a.credit ELSE 0 END) AS passee,
+                  SUM(CASE WHEN a.account = %(attente)s THEN a.credit ELSE 0 END) AS attente,
+                  SUM(CASE WHEN a.account IN %(banques)s THEN a.credit ELSE 0 END) AS banque
+           FROM `tabJournal Entry` je JOIN `tabJournal Entry Account` a ON a.parent = je.name
+           WHERE je.company = %(company)s AND je.docstatus < 2 AND je.posting_date BETWEEN %(debut)s AND %(fin)s
+             AND (LOWER(je.cheque_no) LIKE %(motif)s OR LOWER(je.user_remark) LIKE %(motif)s)
+           GROUP BY je.name, je.posting_date, je.docstatus, je.total_debit
+           HAVING SUM(CASE WHEN a.account = %(charge)s THEN a.debit ELSE 0 END) > 0
+           ORDER BY je.posting_date, je.name""",
+        {"debut": debut, "fin": fin, "company": journal._company_of(journal.HONORAIRE_CHARGE_ACCOUNT),
+         "charge": journal.HONORAIRE_CHARGE_ACCOUNT,
+         "motif": "%honoraire%", "tva": journal.HONORAIRE_TVA_ACCOUNT, "rs": journal.HONORAIRE_RS_ACCOUNT,
+         "attente": journal.HONORAIRE_CREDIT_ACCOUNT, "banques": (BANK_ACCOUNT, biat.compte())}, as_dict=True)
+
+
+def _decision_honoraire(facture, mouvement, regle, notes):
+    """Sur la note courante et les seules notes antérieures déjà payées. Pur."""
+    if not reference_sans_suffixe(mouvement.get("reference")):
+        return {"accepte": False, "raison": "Référence manquante, impossible de tracer le règlement."}
+    note = next((n for n in notes if n["name"] == facture["name"]), None)
+    if (not note or flt(note["attente"], 3) != facture["montant"]
+            or flt(note["total"], 3) != round(facture["montant"] + flt(note["passee"], 3), 3)):
+        return {"accepte": False, "raison": "Total ou contrepartie de la note à vérifier."}
+    taux = regle.get("taux")
+    calcul = recurrentes.honoraire(note["total"], note["tva"], taux=taux)
+    if not 0 < calcul["taux"] < 100:
+        return {"accepte": False, "raison": "Taux de retenue des honoraires à vérifier."}
+    # Sans date de départ, ne pas déduire d'arriérés historiques.
+    depuis = getdate(regle["arrieres_depuis"]) if regle.get("arrieres_depuis") else None
+    date_note = getdate(note["posting_date"])
+    precedentes = [
+        {"due": recurrentes.honoraire(n["total"], n["tva"], taux=taux)["retenue"], "passee": n["passee"]}
+        for n in notes
+        if depuis and depuis <= getdate(n["posting_date"]) < date_note
+        and n["docstatus"] == 1 and not n["attente"] and n["banque"] > 0
+    ]
+    vire = flt(mouvement["debit"], 3)
+    decision = recurrentes.retenue_du_virement(
+        calcul["total"], calcul["retenue"], vire, recurrentes.arrieres(precedentes))
+    if decision["accepte"] and not 0 < vire <= calcul["total"]:
+        return {"accepte": False, "raison": "Virement hors du montant de la note."}
+    return dict(decision, total=calcul["total"], tva=calcul["tva"], vire=vire, attente=facture["montant"])
+
+
 def reference_sans_suffixe(reference) -> str:
     """« FT26349000409028\\TN1 » (BIAT) -> « FT26349000409028 » ; une reference Zitouna est rendue telle quelle
     (casse comprise). Pur."""
@@ -124,7 +182,7 @@ def reference_sans_suffixe(reference) -> str:
 
 
 def virements_emis(movements: list) -> list:
-    """Debits bancaires susceptibles d'etre un virement emis (le libelle ne nomme personne). Une COMMISSION de
+    """Debits bancaires susceptibles d'etre un virement emis. Une COMMISSION de
     virement (« COM VIR … », « Com TVA Virement REF … ») n'en est jamais un : elle porte « VIR » elle aussi."""
     out = []
     for m in movements or []:
@@ -138,22 +196,38 @@ def virements_emis(movements: list) -> list:
 
 
 def apparier(factures: list, mouvements: list, consommes: set = None,
-             cle: str = "aramex") -> tuple:
-    """(paires, diagnostics). Une paire = {facture, mouvement}.
+             cle: str = "aramex", regles=(), notes=()) -> tuple:
+    """(paires, diagnostics). Une paire = {facture, mouvement, decision?}.
 
-    Le montant etant le seul critere, on n'apparie QUE si la reponse est unique des deux cotes :
+    Le libellé du comptable désigne une note, même en cas de rattrapage. Sinon seul
+    le montant fait foi. On n'apparie QUE si la reponse est unique des deux cotes :
     une facture qui voit deux virements possibles, ou un virement que deux factures revendiquent,
     ne produit rien. Mieux vaut un rapprochement manquant qu'une ecriture detruite a tort.
     """
     consommes = {str(r).strip().upper() for r in (consommes or set())}
-    candidats = [m for m in virements_emis(mouvements)
-                 if reference_sans_suffixe(m.get("reference")).upper() not in consommes]
+    # Des frais juridiques portent aussi « honoraire » au découvert. Le virement
+    # nommé du comptable est réservé aux notes portant sa charge, même pour les rivales.
+    noms_notes = {n["name"] for n in notes}
+
+    def correspond(piece, mouvement, comptable):
+        if comptable:
+            return piece["name"] in noms_notes
+        return abs(flt(mouvement["debit"], 3) - piece["montant"]) <= TOLERANCE
+
+    candidats = []
+    for m in virements_emis(mouvements):
+        if reference_sans_suffixe(m.get("reference")).upper() in consommes:
+            continue
+        regle = recurrentes.regle_du_virement(m.get("operation"), regles) if regles else None
+        comptable = regle if regle and regle["nature"] == recurrentes.HONORAIRES else None
+        if not comptable or cle == "honoraire":
+            candidats.append((m, comptable))
     paires, diag = [], []
 
     for f in factures:
         possibles = [
-            m for m in candidats
-            if abs(flt(m["debit"], 3) - f["montant"]) <= TOLERANCE
+            (m, comptable) for m, comptable in candidats
+            if correspond(f, m, comptable)
             and 0 <= (getdate(m["date"]) - getdate(f["posting_date"])).days <= DELAI_MAX_JOURS
         ]
         if not possibles:
@@ -163,23 +237,31 @@ def apparier(factures: list, mouvements: list, consommes: set = None,
                                    % f["posting_date"]})
             continue
         if len(possibles) > 1:
+            type_vir = "possibles" if any(r for _, r in possibles) else "du meme montant"
+            refs = ", ".join(m.get("reference") or "?" for m, _ in possibles[:4])
             diag.append({"flux": "reglement_%s" % cle, "je": f["name"], "montant": f["montant"],
                          "status": "ambigu",
-                         "raison": "%d virements du meme montant : %s — non tranche"
-                                   % (len(possibles), ", ".join(m.get("reference") or "?"
-                                                                for m in possibles[:4]))})
+                         "raison": f"{len(possibles)} virements {type_vir} : {refs} — non tranche"})
             continue
-        m = possibles[0]
+        m, comptable = possibles[0]
         # Le virement ne doit pas non plus etre revendique par une autre facture.
         rivales = [g for g in factures
-                   if g["name"] != f["name"] and abs(g["montant"] - flt(m["debit"], 3)) <= TOLERANCE]
+                   if g["name"] != f["name"] and correspond(g, m, comptable)]
         if rivales:
             diag.append({"flux": "reglement_%s" % cle, "je": f["name"], "montant": f["montant"],
                          "status": "ambigu",
                          "raison": "le virement %s solderait aussi %s — non tranche"
                                    % (m.get("reference"), ", ".join(g["name"] for g in rivales))})
             continue
-        paires.append({"facture": f, "mouvement": m})
+        paire = {"facture": f, "mouvement": m}
+        if comptable:
+            decision = _decision_honoraire(f, m, comptable, notes)
+            if not decision["accepte"]:
+                diag.append({"flux": "reglement_honoraire", "je": f["name"], "montant": f["montant"],
+                             "status": "en attente", "raison": decision["raison"]})
+                continue
+            paire["decision"] = decision
+        paires.append(paire)
     return paires, diag
 
 
@@ -228,11 +310,13 @@ def _remarque_reglee(ancienne: str, reference: str) -> str:
     return ("%s | Réf de paiement : %s" % (ancienne, reference)).strip(" |")
 
 
-def lignes_de_reglement(lignes_anciennes, montant: float, cyc: dict, compte_banque: str = None) -> list:
+def lignes_de_reglement(lignes_anciennes, montant: float, cyc: dict, compte_banque: str = None,
+                        decision: dict = None) -> list:
     """Les lignes de l'ecriture RECREEE sur la banque, a partir de celles de l'anticipee.
 
-    SEULE LA CONTREPARTIE CHANGE : le compte d'attente devient la banque. Tout le reste de
-    l'ecriture est repris a l'identique — la charge, la TVA, ET LES AUTRES CREDITS.
+    Le compte d'attente devient la banque. Une décision de retenue sur honoraires
+    remplace aussi le crédit de retenue par la différence entre le total et le viré.
+    Sinon conserver la charge, la TVA ET LES AUTRES CREDITS.
 
     ⚠️ NE PAS SE CONTENTER DES DEBITS. Une note d'honoraire porte une RETENUE A LA SOURCE, qui
     est un CREDIT : la laisser tomber desequilibre l'ecriture recreee du montant exact de la
@@ -254,18 +338,36 @@ def lignes_de_reglement(lignes_anciennes, montant: float, cyc: dict, compte_banq
             return False
         return not cyc.get("party") or _valeur(a, "party") == cyc["party"]
 
-    out = [{"account": compte_banque or BANK_ACCOUNT, "credit": flt(montant, 3)}]
+    montant = flt(montant, 3)
+    out = [{"account": compte_banque or BANK_ACCOUNT, "credit": montant}]
+    attente = 0.0
     for a in lignes_anciennes or []:
         debit = flt(_valeur(a, "debit_in_account_currency"), 3)
         credit = flt(_valeur(a, "credit_in_account_currency"), 3)
         if debit > 0:
             out.append({"account": _valeur(a, "account"), "debit": debit,
                         "cost_center": _valeur(a, "cost_center")})
-        elif credit > 0 and not _est_la_dette(a):
+        elif _est_la_dette(a):
+            attente += credit
+        elif decision and _valeur(a, "account") == journal.HONORAIRE_RS_ACCOUNT:
+            continue
+        elif credit > 0:
             out.append({"account": _valeur(a, "account"), "credit": credit,
                         "cost_center": _valeur(a, "cost_center"),
                         "party_type": _valeur(a, "party_type") or None,
                         "party": _valeur(a, "party") or None})
+    if decision:
+        # Revérifier la pièce relue avant toute annulation. Aucun autre crédit ne peut
+        # être absorbé dans la retenue. Au millime près, la banque fait foi.
+        total = round(sum(l.get("debit", 0) for l in out), 3)
+        tva = round(sum(l.get("debit", 0) for l in out if l["account"] == journal.HONORAIRE_TVA_ACCOUNT), 3)
+        if (cyc["cle"] != "honoraire" or not decision["accepte"]
+                or round(attente, 3) != decision["attente"] or montant != decision["vire"]
+                or total != decision["total"] or tva != decision["tva"]
+                or not 0 < montant <= total or any(l.get("credit") for l in out[1:])):
+            raise ValueError("La note ou le virement a changé, vérifiez le règlement.")
+        if total > montant:
+            out.append({"account": journal.HONORAIRE_RS_ACCOUNT, "credit": round(total - montant, 3)})
     return out
 
 
@@ -359,20 +461,22 @@ def _transferer_traite(ordre, mouvement, source, banque, numero):
 
 
 def regler(facture: dict, mouvement: dict, insert: bool = True,
-           cle: str = "aramex") -> dict:
+           cle: str = "aramex", decision: dict = None) -> dict:
     """Remplace l'ecriture sur Crediteurs par son equivalent sur la banque.
 
     La date de comptabilisation de l'ancienne est REPRISE telle quelle : c'est l'invariant.
     """
-    ancienne = frappe.get_doc("Journal Entry", facture["name"])
+    ancienne = frappe.get_doc("Journal Entry", facture["name"], for_update=bool(decision and insert))
     if liee_aux_achats(ancienne):
         raise ValueError("Une écriture liée à une facture d’achat ne peut pas être remplacée.")
     reference = reference_sans_suffixe(mouvement.get("reference"))
     company = ancienne.company
-    montant = facture["montant"]
+    montant = flt(mouvement["debit"], 3) if decision else facture["montant"]
+    if decision and (ancienne.docstatus == 2 or getdate(ancienne.posting_date) != getdate(facture["posting_date"])):
+        raise ValueError("La note a changé, vérifiez le règlement.")
 
     lignes = lignes_de_reglement(ancienne.accounts, montant, cycle(cle),
-                                 compte_banque=mouvement.get("compte_banque"))
+                                 compte_banque=mouvement.get("compte_banque"), decision=decision)
 
     nouvelle = journal.build_journal_entry(
         company, ancienne.posting_date, lignes,
@@ -414,6 +518,7 @@ def process_reglements(movements: list, insert: bool = True, consommes: set = No
     out = []
     if consommes is None:
         consommes = references_deja_utilisees()
+    regles = recurrentes.regles()
     for cyc in CYCLES:
         if not cyc.get("auto", True):
             continue          # rapproche par un ordre de paiement, jamais par le seul montant
@@ -424,12 +529,24 @@ def process_reglements(movements: list, insert: bool = True, consommes: set = No
             out.append({"flux": "reglement_%s" % cyc["cle"], "status": "rien a faire",
                         "raison": "aucune %s ouverte sur %s" % (cyc["libelle"], cyc["compte"])})
             continue
-        paires, diag = apparier(pieces, movements, consommes=consommes, cle=cyc["cle"])
+        notes = []
+        if cyc["cle"] == "honoraire" and any(r["nature"] == recurrentes.HONORAIRES for r in regles):
+            dates = [getdate(p["posting_date"]) for p in pieces]
+            debuts = [getdate(r["arrieres_depuis"]) for r in regles
+                      if r["nature"] == recurrentes.HONORAIRES and r.get("arrieres_depuis")]
+            notes = notes_honoraires(min(dates + debuts), max(dates))
+        paires, diag = apparier(pieces, movements, consommes=consommes, cle=cyc["cle"],
+                                regles=regles, notes=notes)
         out += diag
         for p in paires:
+            proteger = insert and "decision" in p
+            if proteger:
+                frappe.db.savepoint("reglement_honoraire")
             try:
-                out.append(regler(p["facture"], p["mouvement"], insert=insert, cle=cyc["cle"]))
+                out.append(regler(**p, insert=insert, cle=cyc["cle"]))
             except Exception as e:
+                if proteger:
+                    frappe.db.rollback(save_point="reglement_honoraire")
                 out.append({"flux": "reglement_%s" % cyc["cle"], "je": p["facture"]["name"],
                             "status": "error", "error": str(e)[:160]})
     return out

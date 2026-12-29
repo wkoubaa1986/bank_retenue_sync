@@ -1,15 +1,21 @@
 """Reglement des dettes fournisseur : compte d'attente -> banque au virement emis.
 
-Le rapprochement se fait sur le SEUL montant (le releve abrege le virement emis en
-« VIR TN AUTRE BQ », sans nom de beneficiaire). Ces tests portent donc surtout sur ses REFUS :
+Le rapprochement se fait sur le montant sauf si le libellé désigne le comptable.
+Ces tests portent donc surtout sur ses REFUS :
 une ecriture est annulee et supprimee, un faux positif detruirait une piece comptable.
 """
 from __future__ import annotations
 
 import unittest
 from datetime import date
+from unittest.mock import Mock, patch
 
 from bank_retenue_sync.expenses import reglement as AR
+
+
+def setUpModule():
+    # Sans site, flt(v, 3) renvoie zéro s'il ne peut pas lire le mode d'arrondi.
+    unittest.enterModuleContext(patch.object(AR.frappe, "get_system_settings", return_value=None))
 
 
 def _facture(name, montant, jour=31, mois=7):
@@ -112,11 +118,11 @@ class TestReferencesDejaUtilisees(unittest.TestCase):
     rivales ne la voit plus."""
 
     def test_extraction_des_references_dans_les_libelles(self):
-        from unittest.mock import patch
         remarks = [("Fac ARAMEX au 30-06-2026 | Réf de paiement :FT26189PFRLK",),
                    ("Note d'honoraire comptable 2026-05 | Réf de paiement : ft26210ftjjh",),
                    ("Facture sans reglement",)]
-        with patch.object(AR.frappe.db, "sql", return_value=remarks):
+        with patch.object(AR.frappe, "db", Mock()) as db:
+            db.sql.return_value = remarks
             refs = AR.references_deja_utilisees()
         self.assertEqual(refs, {"FT26189PFRLK", "FT26210FTJJH"})
 
@@ -179,7 +185,9 @@ class TestCycleAnticipe(unittest.TestCase):
                "compte_attente": "Compte de découvert bancaire - A&S",
                "compte_charge": "Salaire - A&S"}
         anticipee = dict(row, compte_banque=row["compte_attente"])
-        lignes = engine.build_lines(anticipee, 1700.0)
+        with patch.object(AR.frappe, "db", Mock()) as db:
+            db.get_value.return_value = None
+            lignes = engine.build_lines(anticipee, 1700.0)
         self.assertEqual(lignes[0]["account"], "Compte de découvert bancaire - A&S")
         self.assertEqual(lignes[0]["credit"], 1700.0)
 
@@ -280,6 +288,134 @@ class TestReconstructionDesLignes(unittest.TestCase):
                      for d in self.HONORAIRE]
         lignes = self._lignes(anciennes, 231.86)
         self.assertEqual(round(sum(l.get("credit") or 0 for l in lignes), 3), 239.0)
+
+
+class TestReglementHonoraire(unittest.TestCase):
+    REGLE = {"nature": "Honoraires", "motif_virement": "Cabinet TEST", "taux": 3,
+             "arrieres_depuis": "2026-10-01"}
+    OP = "VIREMENT TN MM BQ CÁBINET-TEST"
+
+    def setUp(self):
+        self.note = dict(name="JV-12", posting_date=date(2026, 12, 22), docstatus=1,
+                         total=239, tva=38, attente=239, passee=0, banque=0)
+        self.oct = dict(self.note, name="JV-10", posting_date=date(2026, 10, 20), banque=239, attente=0)
+        self.nov = dict(self.oct, name="JV-11", posting_date=date(2026, 11, 19))
+        self.facture = dict(self.note, montant=239)
+        self.vir = _vir(217.58, 29, 12, operation=self.OP)
+        self.anciennes = [dict(l) for l in TestReconstructionDesLignes.HONORAIRE]
+
+    def apparier(self, mouvements=None, pieces=None, notes=None, **kw):
+        return AR.apparier(pieces or [self.facture], mouvements or [self.vir], cle="honoraire",
+                           regles=[self.REGLE], notes=notes or [self.oct, self.nov, self.note], **kw)
+
+    def test_quatre_reglements_avec_ou_sans_retenue_sur_la_piece_initiale(self):
+        for rs in (0, 7.14):
+            self.note.update(attente=239 - rs, passee=rs)
+            self.facture.update(montant=239 - rs)
+            self.anciennes[-1]["credit_in_account_currency"] = 239 - rs
+            self.anciennes[-2]["credit_in_account_currency"] = rs
+            for vire, retenue, repris in ((231.86, 7.14, 0), (239, 0, 0), (224.72, 14.28, 1),
+                                           (217.58, 21.42, 2)):
+                with self.subTest(rs=rs, vire=vire):
+                    [paire], diag = self.apparier([dict(self.vir, debit=vire)])
+                    self.assertFalse(diag)
+                    self.assertEqual(paire["decision"]["notes_reprises"], repris)
+                    lignes = AR.lignes_de_reglement(self.anciennes, vire, AR.cycle("honoraire"),
+                                                    decision=paire["decision"])
+                    self.assertEqual([l["credit"] for l in lignes if "credit" in l],
+                                     [vire, retenue] if retenue else [vire])
+                    self.assertEqual({l["account"]: l["debit"] for l in lignes if "debit" in l},
+                                     {AR.journal.HONORAIRE_CHARGE_ACCOUNT: 201, AR.journal.HONORAIRE_TVA_ACCOUNT: 38})
+                    self.assertEqual(round(sum(l.get("credit", 0) for l in lignes), 3), 239)
+                    if retenue:
+                        self.assertEqual(lignes[-1]["account"], AR.journal.HONORAIRE_RS_ACCOUNT)
+
+    def test_paiement_entier_puis_rattrapage_le_mois_suivant_puis_dette_eteinte(self):
+        [p], _ = self.apparier([dict(self.vir, debit=239)], notes=[self.note])
+        self.assertEqual(p["decision"]["non_prelevee"], 7.14)
+        payee = dict(self.note, banque=239, attente=0)
+        janvier = dict(self.note, name="JV-01", posting_date=date(2027, 1, 21))
+        v = dict(self.vir, date=date(2027, 1, 29), debit=224.72)
+        [p], _ = self.apparier([v], [dict(janvier, montant=239)], [payee, janvier])
+        self.assertEqual(p["decision"]["retenue"], 14.28)
+        janvier.update(banque=224.72, attente=0, passee=14.28)
+        fevrier = dict(self.note, name="JV-02", posting_date=date(2027, 2, 20))
+        paires, [d] = self.apparier([dict(v, date=date(2027, 2, 25))], [dict(fevrier, montant=239)],
+                                   [payee, janvier, fevrier])
+        self.assertFalse(paires)
+        self.assertEqual(d["status"], "en attente")
+        self.assertIn("14.280", d["raison"])
+
+    def test_arrieres_limites_aux_notes_payees_dans_la_periode(self):
+        for exclue in (dict(self.oct, posting_date=date(2026, 9, 30)), dict(self.oct, docstatus=0),
+                       dict(self.oct, attente=239, banque=0), dict(self.oct, passee=7.14, banque=231.86)):
+            paires, [d] = self.apparier(notes=[exclue, self.nov, self.note])
+            self.assertFalse(paires)
+            self.assertIn("ni un rattrapage", d["raison"])
+
+    def test_sans_date_de_reprise_ou_sans_reference(self):
+        with patch.dict(self.REGLE, arrieres_depuis=None):
+            self.assertFalse(self.apparier()[0])
+            self.assertTrue(self.apparier([dict(self.vir, debit=231.86)])[0])
+        paires, [d] = self.apparier([dict(self.vir, reference="")])
+        self.assertFalse(paires)
+        self.assertEqual(d["status"], "en attente")
+        self.assertIn("Référence", d["raison"])
+
+    def test_la_note_ou_le_montant_modifie_depuis_la_lecture_ne_bascule_pas(self):
+        [p], _ = self.apparier()
+        anciennes = self.anciennes[:2] + [dict(self.anciennes[-1], credit_in_account_currency=239)]
+        for lignes, montant in [(anciennes, 231.86), (self.anciennes, 217.58),
+                                (anciennes + [dict(account="Autre", credit_in_account_currency=3)], 217.58)]:
+            with self.assertRaises(ValueError):
+                AR.lignes_de_reglement(lignes, montant, AR.cycle("honoraire"), decision=p["decision"])
+
+    def test_deux_notes_ou_deux_virements_meme_de_montants_differents(self):
+        autre = dict(self.nov, attente=231.86, banque=0, passee=7.14)
+        paires, diag = self.apparier(pieces=[dict(autre, montant=231.86), self.facture], notes=[autre, self.note])
+        self.assertFalse(paires)
+        self.assertEqual([d["status"] for d in diag], ["ambigu", "ambigu"])
+        for concurrent in (dict(self.vir, debit=231.86), _vir(239, 28, 12)):
+            paires, [d] = self.apparier([self.vir, concurrent])
+            self.assertFalse(paires)
+            self.assertEqual(d["status"], "ambigu")
+
+    def test_les_honoraires_juridiques_au_decouvert_ne_sont_pas_la_note_du_comptable(self):
+        autre = dict(self.facture, name="AUTRE", montant=217.58)
+        [paire], [d] = self.apparier(pieces=[autre, self.facture])
+        self.assertEqual((paire["facture"]["name"], d["je"]), ("JV-12", "AUTRE"))
+        self.assertFalse(AR.apparier([autre], [self.vir], regles=[self.REGLE])[0])
+
+    def test_libelle_inconnu_ou_regle_absente_montant_exact_seulement(self):
+        autre = dict(self.vir, operation="VIR TN AUTRE BQ")
+        self.assertFalse(self.apparier([autre])[0])
+        [paire], _ = self.apparier([dict(autre, debit=239)])
+        self.assertNotIn("decision", paire)
+        self.assertFalse(AR.apparier([self.facture], [self.vir], cle="honoraire")[0])
+        self.assertFalse(self.apparier(consommes={self.vir["reference"]})[0])
+        self.assertFalse(self.apparier([dict(self.vir, operation="COM " + self.OP)])[0])
+        self.assertFalse(self.apparier([dict(self.vir, date=date(2026, 12, 21))])[0])
+
+    def test_refus_sans_annulation_et_rollback_si_insertion_impossible(self):
+        with patch.object(AR.recurrentes, "regles", return_value=[self.REGLE]), \
+                patch.object(AR, "pieces_en_attente", return_value=[self.facture]), \
+                patch.object(AR, "notes_honoraires", return_value=[self.oct, self.nov, self.note]), \
+                patch.object(AR, "frappe") as f, patch.object(AR, "_fichiers_de", return_value=[]), \
+                patch.object(AR.journal, "build_journal_entry") as construire:
+            [d] = AR.process_reglements([dict(self.vir, debit=230)], consommes=set(), only="honoraire")
+            self.assertIn("9.000", d["raison"])
+            f.get_doc.assert_not_called()
+            ancienne = f.get_doc.return_value
+            ancienne.posting_date, ancienne.docstatus = self.note["posting_date"], 1
+            ancienne.user_remark = "Facture n° 54/26"
+            ancienne.accounts = self.anciennes[:2] + [dict(self.anciennes[-1], credit_in_account_currency=239)]
+            construire.return_value.insert.side_effect = ValueError("Échec")
+            [d] = AR.process_reglements([self.vir], consommes=set(), only="honoraire")
+            self.assertEqual(d["status"], "error")
+            f.db.rollback.assert_called_once_with(save_point="reglement_honoraire")
+            self.assertEqual(construire.call_args.args[2][0]["credit"], 217.58)
+            self.assertIn("Facture n° 54/26", construire.call_args.kwargs["remark"])
+            self.assertEqual(construire.call_args.args[1], self.note["posting_date"])
 
 
 class TestCyclesParOrdreDePaiement(unittest.TestCase):

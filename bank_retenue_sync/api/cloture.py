@@ -162,6 +162,35 @@ def get_factures(mois=None) -> dict:
     return M_factures.liste(mois)
 
 
+def _retenues_recurrentes(debut, fin):
+    """Les données du mois seulement. Aucun identifiant de bénéficiaire ne sort vers l'écran."""
+    from bank_retenue_sync.expenses import reglement
+    from bank_retenue_sync.tej import recurrentes
+
+    regles = recurrentes.regles()
+    sources = {}
+    if any(r["nature"] == recurrentes.LOYER for r in regles):
+        # La borne de création des certificats n'est pas une borne comptable.
+        mouvements = frappe.get_all(
+            "BRS Bank Movement",
+            filters={"date": ["<=", fin], "statut": "Identifie", "ignore_manuel": 0,
+                     "debit": [">", 0], "document_type": "Journal Entry"},
+            fields=["date", "debit", "operation"], order_by="date desc, creation desc")
+        for m in reglement.virements_emis(mouvements):
+            regle = recurrentes.regle_du_virement(m["operation"], regles)
+            if regle and regle["nature"] == recurrentes.LOYER:
+                sources["loyer"] = {"vire": m["debit"], "date": str(m["date"]), "taux": regle.get("taux")}
+                break
+
+    hon = next((r for r in regles if r["nature"] == recurrentes.HONORAIRES), None)
+    if hon:
+        notes = [n for n in reglement.notes_honoraires(debut, fin) if n["docstatus"] == 1 and n["total"] > 0]
+        sources["honoraires"] = {"taux": hon.get("taux"),
+                                 "notes": [{"name": n["name"], "total": n["total"], "tva": n["tva"]}
+                                           for n in notes]}
+    return sources
+
+
 @frappe.whitelist()
 def get_declaration(mois=None, hypotheses=None) -> dict:
     """L'estimation de la déclaration mensuelle du mois, ligne par ligne, avec ses sources.
@@ -190,12 +219,15 @@ def get_declaration(mois=None, hypotheses=None) -> dict:
            WHERE gl.is_cancelled = 0 AND gl.account = %s AND gl.posting_date BETWEEN %s AND %s
            GROUP BY gl.voucher_no, je.user_remark""",
         (M_charges.COMPTE_RAS_ACHAT, f["periode"]["debut"], f["periode"]["fin"]), as_dict=True)
-    honoraires = [r for r in retenues if "honorair" in (r.remarque or "").lower()]
+    sources = _retenues_recurrentes(f["periode"]["debut"], f["periode"]["fin"])
+    noms_notes = {n["name"] for n in sources.get("honoraires", {}).get("notes", [])}
+    honoraires = [r for r in retenues if r.voucher_no in noms_notes or "honorair" in (r.remarque or "").lower()]
     marche_retenue = sum(r.credit for r in retenues if r not in honoraires)
     donnees = {
         "ventes": {"taux": t.get("taux") or [], "base_exoneree": t.get("base_exoneree"), "nombre": t.get("nombre"),
                    "total_base": t.get("total_base"), "total_tva": t.get("total_tva")},
         "charges": {"tva_achats": (blocs.get("achats") or {}).get("totaux", {}).get("tva"),
+                    **sources,
                     "tva_depenses": (blocs.get("depenses") or {}).get("totaux", {}).get("tva"),
                     "marche_retenue": marche_retenue,
                     "honoraires_retenue": sum(r.credit for r in honoraires) if honoraires else None,

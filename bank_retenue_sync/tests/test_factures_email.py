@@ -208,6 +208,7 @@ def _centre_de_cout(origine):
     return get_value
 
 
+@patch("bank_retenue_sync.tej.recurrentes.regle", new=lambda nature: None)
 class TestNoteHonoraireSansRetenue(unittest.TestCase):
     """Note 09-2026 (recue le 21/10/2026) : pas de retenue a la source, net = TTC = 239. La ligne RS
     a 0 faisait refuser l'ecriture par ERPNext ; l'erreur etait avalee, le virement de 239 restait

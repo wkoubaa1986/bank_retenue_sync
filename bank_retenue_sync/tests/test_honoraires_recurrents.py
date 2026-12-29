@@ -1,0 +1,62 @@
+"""Lecture et comptabilisation d’une note, hors site et sans appel externe."""
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+from bank_retenue_sync.ai import invoice_extract
+from bank_retenue_sync.expenses import journal as J
+
+
+class TestNote(unittest.TestCase):
+    def ecriture(self, taux=3, **champs):
+        extraction = dict(invoice_date="2026-12-22", invoice_no="054/26", total_ht=200,
+                          total_tva=38, timbre_fiscal=1, total_ttc=239, net_a_payer=239)
+        extraction.update(champs)
+        regle = {"taux": taux} if taux is not None else None
+        with patch.object(J, "frappe") as f, patch.object(J.recurrentes, "regle", return_value=regle):
+            je = J.create_honoraire_journal_entry(extraction, insert=False)
+            self.assertIs(je, f.new_doc.return_value)
+            je.insert.assert_not_called()
+            lignes = [args[1] for args, _ in je.append.call_args_list]
+            return je, {l["account"]: l["credit_in_account_currency"] or -l["debit_in_account_currency"]
+                        for l in lignes}
+
+    def test_numero_lu_sans_perdre_le_zero_ni_la_barre(self):
+        client = Mock()
+        rep = client.chat.completions.create.return_value
+        rep.choices = [Mock()]
+        rep.choices[0].message.content = json.dumps({"invoice_no": "054/26"})
+        with patch.object(invoice_extract, "_get_client_model_temp", return_value=(client, "test", 0)), \
+                patch.object(invoice_extract, "pdf_to_text", return_value="Note n° 054/26"):
+            self.assertEqual(invoice_extract.extract_honoraire(b"")["invoice_no"], "054/26")
+        self.assertIn("invoice_no", client.chat.completions.create.call_args.kwargs["messages"][0]["content"])
+
+    def test_retenue_absente_sur_la_note(self):
+        je, lignes = self.ecriture()
+        self.assertEqual(lignes, {J.HONORAIRE_CHARGE_ACCOUNT: -201, J.HONORAIRE_TVA_ACCOUNT: -38,
+                                  J.HONORAIRE_RS_ACCOUNT: 7.14, J.HONORAIRE_CREDIT_ACCOUNT: 231.86})
+        self.assertEqual(je.cheque_no, "Note d'honoraire comptable 11-2026")
+        self.assertEqual(je.user_remark, "Note d'honoraire comptable 2026-11 | Facture n° 054/26")
+
+    def test_retenue_differente_signalee_et_taux_regle(self):
+        je, lignes = self.ecriture(taux=4, retenue_source=7.14, net_a_payer=231.86)
+        self.assertEqual(lignes[J.HONORAIRE_RS_ACCOUNT], 9.52)
+        self.assertEqual(lignes[J.HONORAIRE_CREDIT_ACCOUNT], 229.48)
+        self.assertIn("indiquée 7.140", je.user_remark)
+        self.assertIn("calculée 9.520", je.user_remark)
+
+    def test_nouvelle_note_sans_numero_lisible(self):
+        je, lignes = self.ecriture(invoice_no=None, total_ht=250, total_tva=47.5, total_ttc=298.5,
+                                   retenue_source=8.925, net_a_payer=289.575)
+        self.assertEqual(lignes[J.HONORAIRE_RS_ACCOUNT], 8.925)
+        self.assertEqual(je.user_remark, "Note d'honoraire comptable 2026-11")
+
+    def test_pas_de_regle_comportement_initial(self):
+        je, lignes = self.ecriture(taux=None)
+        self.assertNotIn(J.HONORAIRE_RS_ACCOUNT, lignes)
+        self.assertEqual(lignes[J.HONORAIRE_CREDIT_ACCOUNT], 239)
+        self.assertEqual(je.user_remark, "Note d'honoraire comptable 2026-11")
+
+    def test_un_ttc_incoherent_ne_devient_pas_une_ecriture_equilibree(self):
+        with self.assertRaises(J.UnbalancedEntry):
+            self.ecriture(total_ttc=230)

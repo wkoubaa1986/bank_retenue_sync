@@ -151,17 +151,19 @@ def extract_invoice(pdf_bytes: bytes, extra_hint: str = None) -> dict:
 _HONORAIRE_SYSTEM = (
     "Tu extrais les donnees d'une NOTE D'HONORAIRE (facture d'un cabinet comptable, contexte "
     "tunisien). Reponds STRICTEMENT en JSON (aucun texte hors JSON) avec ces cles : "
+    "invoice_no (chaine, numero imprime de la note sans prefixe, ex. 54/26, conserver les zeros "
+    "et la barre oblique, null si absent ou illisible, ne jamais deduire de la periode), "
     "invoice_date (YYYY-MM-DD, date de la note), total_ht (number), total_tva (number), "
     "timbre_fiscal (number, droit de timbre), total_ttc (number, Total Facture TTC), "
     "retenue_source (number : R/S retenue a la source, souvent 3%), "
     "net_a_payer (number : NET A PAYER apres retenue). "
-    "Montants a point decimal, sans separateur de milliers. Valeur absente -> 0. "
+    "Montants a point decimal, sans separateur de milliers. Montant absent -> 0. "
     "Coherence : total_ht + total_tva + timbre_fiscal == total_ttc, et total_ttc - retenue_source == net_a_payer."
 )
 
 
 def extract_honoraire(pdf_bytes: bytes) -> dict:
-    """Note d'honoraire PDF -> dict {invoice_date, total_ht, total_tva, timbre_fiscal,
+    """Note d'honoraire PDF -> dict {invoice_no, invoice_date, total_ht, total_tva, timbre_fiscal,
     total_ttc, retenue_source, net_a_payer, _balanced, _model}. Fait UN appel OpenAI."""
     client, model, temperature = _get_client_model_temp()
     text = pdf_to_text(pdf_bytes)

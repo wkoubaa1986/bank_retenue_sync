@@ -11,13 +11,15 @@ Trois natures de ligne, affichées comme telles :
     de factures, retenue 1 % sur les achats). Septembre 2026 : TVA 19 % identique au dinar près.
   · APPROCHÉE : la base la porte, mais pas découpée comme le comptable (TVA récupérable : il
     isole les immobilisations, nous non ; TCL : il ajoute les retardataires).
-  · HYPOTHÈSE : ERPNext ne la connaît pas (masse salariale brute, IRPP, CSS, loyer, honoraires,
-    report de TVA). On part de la dernière déclaration connue, et l'écran laisse corriger.
+  · HYPOTHÈSE : ERPNext ne la connaît pas (masse salariale brute, IRPP, CSS, report de TVA,
+    loyer ou honoraires sans justificatif). L'écran laisse corriger la dernière valeur connue.
 
 ⚠️ TOUT ICI EST PUR : ni frappe, ni base. `estimer` reçoit des nombres déjà lus et rend le
 formulaire ; les lectures vivent dans `api.cloture.get_declaration`.
 """
 from __future__ import annotations
+
+from bank_retenue_sync.tej import recurrentes
 
 PRECISION = 3
 
@@ -109,6 +111,40 @@ def _ligne(cle, libelle, base, taux, montant, source, note="") -> dict:
             "montant": _arr(montant), "source": source, "note": note}
 
 
+def _loyer(charges, hyp):
+    dernier = charges.get("loyer") or {}
+    # Le local est payé par bimestre. Répartir le virement avant l'arrondi au millime.
+    calcul = recurrentes.loyer(_arr(dernier.get("vire")) / 2, dernier.get("taux"))
+    if calcul["base"]:
+        return _ligne("loyer", "Loyer", calcul["base"], calcul["taux"], calcul["retenue"], "exacte",
+                      f"virement du {dernier['date']} réparti sur deux mois, retenue prise en charge")
+    base = _arr(hyp.get("loyer_base"))
+    return _ligne("loyer", "Loyer", base, TAUX["loyer"], base * TAUX["loyer"] / 100, "hypothese",
+                  "loyer mensuel déclaré, payé avec la déclaration (compte Taxe Loyer)")
+
+
+def _honoraires(charges, hyp):
+    # Le crédit de retenue peut inclure plusieurs mois ou être nul. Le mois de
+    # comptabilisation porte uniquement la retenue due sur ses propres notes.
+    source = charges.get("honoraires")
+    if source and source["notes"]:
+        notes = [recurrentes.honoraire(n["total"], n["tva"], taux=source.get("taux"))
+                 for n in source["notes"]]
+        return _ligne("honoraires", "Honoraire", sum(n["assiette"] for n in notes), notes[0]["taux"],
+                      sum(n["retenue"] for n in notes), "exacte",
+                      "notes comptabilisées dans le mois, hors rattrapages des mois précédents")
+    # Ancien calcul tant que la règle n'est pas activée.
+    lu = charges.get("honoraires_retenue") if source is None else None
+    base = _arr(_arr(lu) * 100.0 / TAUX["honoraires"]) if lu is not None else _arr(hyp.get("honoraires_base"))
+    note = "aucune note d'honoraires payée dans le mois : dernière déclaration reprise"
+    if source is not None:
+        note = "aucune note du mois lisible, base estimée"
+    elif lu is not None:
+        note = "note d'honoraires du comptable payée dans le mois"
+    return _ligne("honoraires", "Honoraire", base, TAUX["honoraires"], base * TAUX["honoraires"] / 100,
+                  "exacte" if lu is not None else "hypothese", note)
+
+
 def estimer(donnees: dict, hyp: dict) -> dict:
     """Le formulaire estimé. Fonction pure.
 
@@ -117,6 +153,7 @@ def estimer(donnees: dict, hyp: dict) -> dict:
       charges  : {tva_achats, tva_depenses, marche_retenue (le 1 % effectivement retenu sur les
                   achats du mois, lu au compte de retenue), honoraires_retenue (le 3 % retenu sur
                   la note du comptable, None si aucune note n'a été payée dans le mois),
+                  loyer: {vire, date, taux}, honoraires: {notes: [{total, tva}], taux} si activés,
                   retards: [{mois, nombre, tva, retenue}] — les charges d'un mois antérieur
                   RATTACHÉES au dossier de ce mois : le comptable les reçoit avec lui, donc leur
                   TVA et leur retenue se déclarent avec lui}
@@ -128,14 +165,10 @@ def estimer(donnees: dict, hyp: dict) -> dict:
     """
     v, c = donnees.get("ventes") or {}, donnees.get("charges") or {}
     brut = _arr(hyp.get("salaires_bruts"))
-    honoraires_lus = c.get("honoraires_retenue")
 
     # --- retenues à la source -------------------------------------------------------------
     irpp = _arr(brut * _arr(hyp.get("taux_irpp")) / 100.0)
     css = _arr(brut * _arr(hyp.get("taux_css")) / 100.0)
-    loyer_base = _arr(hyp.get("loyer_base"))
-    honoraires_base = _arr(_arr(honoraires_lus) * 100.0 / TAUX["honoraires"]) if honoraires_lus is not None \
-        else _arr(hyp.get("honoraires_base"))
     retards = [r for r in (c.get("retards") or ()) if r.get("tva") or r.get("retenue")]
     marche_retenue = _arr(_arr(c.get("marche_retenue")) + sum(_arr(r.get("retenue")) for r in retards))
     marche_base = _arr(marche_retenue * 100.0 / TAUX["marche"])
@@ -144,13 +177,8 @@ def estimer(donnees: dict, hyp: dict) -> dict:
                "poids de l'IRPP sur la masse brute, repris de la dernière déclaration"),
         _ligne("css", "C.S.S", brut, TAUX["css"], css, "hypothese",
                "poids observé sur la dernière déclaration"),
-        _ligne("loyer", "Loyer", loyer_base, TAUX["loyer"], loyer_base * TAUX["loyer"] / 100, "hypothese",
-               "loyer mensuel déclaré, payé avec la déclaration (compte Taxe Loyer)"),
-        _ligne("honoraires", "Honoraire", honoraires_base, TAUX["honoraires"],
-               honoraires_base * TAUX["honoraires"] / 100,
-               "exacte" if honoraires_lus is not None else "hypothese",
-               "note d'honoraires du comptable payée dans le mois" if honoraires_lus is not None
-               else "aucune note d'honoraires payée dans le mois : dernière déclaration reprise"),
+        _loyer(c, hyp),
+        _honoraires(c, hyp),
         _ligne("marche", "Marché P.M", marche_base, TAUX["marche"], marche_retenue, "exacte",
                "le 1 % retenu sur les achats et dépenses du mois (compte de retenue d'achat)"),
     ]
