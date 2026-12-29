@@ -374,7 +374,7 @@ def autorisations_de(reference) -> set:
         propre = re.sub(r"[^A-Z0-9]", "", morceau)
         if len(propre) >= 4 and re.search(r"\d", propre):
             out.add(propre.lstrip("0"))
-    return out
+    return out - {""}
 
 
 def _jours(a, b) -> int | None:
@@ -976,7 +976,27 @@ def rapprocher(nom: str) -> dict:
     -> {name, controle, a_signaler}"""
     import frappe
 
-    doc = frappe.get_doc(DOCTYPE, nom)
+    # La collecte peut intercepter une erreur puis valider le reste du passage.
+    # Ne jamais laisser une remise défaite sans avoir sauvegardé la décision BIAT.
+    from bank_retenue_sync.bank import tpe_zitouna
+
+    alertes = []
+    frappe.db.savepoint("rapprochement_biat")
+    try:
+        resultat = _rapprocher(nom, alertes)
+    except Exception:
+        frappe.db.rollback(save_point="rapprochement_biat")
+        raise
+    # Un rollback au point de sauvegarde ne retire pas un message temps réel déjà en file.
+    for doc in alertes:
+        tpe_zitouna.alerter(doc)
+    return resultat
+
+
+def _rapprocher(nom, alertes):
+    import frappe
+
+    doc = frappe.get_doc(DOCTYPE, nom, for_update=True)
     if doc.banque != BANQUE:
         frappe.throw("Le relevé monétique concerne uniquement les remises BIAT.")
     transactions = [t.as_dict() for t in doc.get("transactions") or []]
@@ -991,7 +1011,13 @@ def rapprocher(nom: str) -> dict:
         cles = {autorisation_de(t.get("autorisation")) for t in transactions}
         verrouiller_paiements([p["name"] for p in paiements if (p["carte"] and not partage)
                                or cles.intersection(autorisations_de(p.get("reference")))])
-        reponses = rapprocher_transactions(transactions, paiements, _pris_ailleurs(nom), deux_terminaux=partage)
+        pris = _pris_ailleurs(nom)
+        if partage and any(cles) and pris:
+            from bank_retenue_sync.bank import tpe_zitouna
+
+            reponses = tpe_zitouna.rendre_a_biat(transactions, paiements, pris, alertes)
+        else:
+            reponses = rapprocher_transactions(transactions, paiements, pris, deux_terminaux=partage)
         for ligne, reponse in zip(doc.transactions, reponses):
             ligne.update(reponse)
             if int(ligne.get("ecart_accepte") or 0) and not ecart_est_accepte(ligne.as_dict()):
@@ -1411,30 +1437,30 @@ def annuler_ecart(remise: str, ligne: str) -> dict:
 
 
 def paiements_sans_releve(attente=None) -> list:
-    """Cartes libres dans les deux banques. Sans compte configuré, garder le suivi historique BIAT."""
+    """Cartes libres sur le compte d'attente et cartes encore imputées directement à la BIAT."""
     import frappe
+
+    from bank_retenue_sync.bank import biat, tpe_zitouna
+    from bank_retenue_sync.encaissement.pending import COMPANY
 
     attente = attente or compte_attente()
     aujourd_hui = frappe.utils.getdate()
-    if attente:
-        from bank_retenue_sync.bank import tpe_zitouna
-
-        return [dict(p, compte=attente, date=str(p.date), jours=(aujourd_hui - _en_date(p.date)).days)
-                for p in tpe_zitouna.paiements_libres(attente)]
-    debut = frappe.db.sql(f"select min(date_achat) from `tab{DOCTYPE_TRANSACTION}`")[0][0]
-    if not debut:
-        return []
-    debut = max(debut, frappe.utils.getdate(_debut_suivi()))
+    libres = [dict(p, banque="inconnue", compte=attente, date=str(p.date), jours=(aujourd_hui - _en_date(p.date)).days)
+              for p in tpe_zitouna.paiements_libres(attente)]
+    compte = biat.compte()
+    if compte == attente:
+        return libres
+    debut = frappe.utils.getdate(_debut_suivi())
     lignes = frappe.db.sql(
         f"""select p.name, p.reference_no as reference, p.paid_amount as montant, p.posting_date as date,
                    ifnull(p.party_name, p.party) as client, p.mode_of_payment as mode, p.paid_to as compte
             from `tabPayment Entry` p
             where p.docstatus = 1 and p.payment_type = 'Receive' and p.posting_date between %s and %s
-              and p.mode_of_payment like 'Carte%%'
+              and p.mode_of_payment like 'Carte%%' and p.company = %s and p.paid_to = %s
               and not exists (select 1 from `tab{DOCTYPE_TRANSACTION}` t where t.paiement = p.name)
-            order by p.posting_date""", (debut, aujourd_hui), as_dict=True)
-    return [{"name": p.name, "date": str(p.date), "client": p.client, "montant": _m(p.montant), "reference": p.reference,
-             "compte": p.compte, "jours": (aujourd_hui - p.date).days} for p in lignes if _est_carte(p.mode)]
+            order by p.posting_date""", (debut, aujourd_hui, COMPANY, compte), as_dict=True)
+    return libres + [dict(p, banque=BANQUE, date=str(p.date), montant=_m(p.montant),
+                          jours=(aujourd_hui - _en_date(p.date)).days) for p in lignes if _est_carte(p.mode)]
 
 
 def ventiler_attente(libres, affectes, solde):
@@ -1470,6 +1496,7 @@ def tableau(limite: int = 40) -> dict:
         "Journal Entry", filters={"name": ["in", ecritures]}, fields=["name", "docstatus"])} if ecritures else {}
     for r in toutes:
         r["soumise"] = etats.get(r.get("ecriture")) == 1
+        r["statut_ecriture"] = etats.get(r.get("ecriture"))
         if r.etat == ETAT_CREDITEE and r.get("ecriture") and not r.soumise:
             r.comptabilisation = ("Écriture en brouillon" if etats.get(r.ecriture) == 0
                                   else "Écriture annulée ou absente")
@@ -1500,12 +1527,13 @@ def tableau(limite: int = 40) -> dict:
         r["taux_annonce"] = taux(_m(r.commission) + _m(r.tva), r.brut)
         r["taux_commission"] = taux(r.commission, r.brut)
     attente = compte_attente()
-    libres = paiements_sans_releve(attente)
+    sans_releve = paiements_sans_releve(attente)
+    libres = [p for p in sans_releve if p["banque"] == "inconnue"]
     propositions = []
     affectes = []
     solde = None
     if attente:
-        connues = {r.mouvement for r in toutes if r.banque == tpe_zitouna.BANQUE}
+        connues = {r.mouvement: r for r in toutes if r.banque == tpe_zitouna.BANQUE}
         propositions = tpe_zitouna.a_rapprocher(tpe_zitouna._mouvements(), connues, libres)
         affectes = frappe.db.sql(
             """select distinct p.name, p.received_amount as montant, r.banque
@@ -1515,9 +1543,9 @@ def tableau(limite: int = 40) -> dict:
             (attente, ETAT_CREDITEE), as_dict=True)
         solde = _m(frappe.db.sql("select ifnull(sum(debit - credit), 0) from `tabGL Entry` where account = %s and is_cancelled = 0",
                                  (attente,))[0][0])
-    return {"pret": True, "remises": remises, "sans_releve": libres,
+    return {"pret": True, "remises": remises, "sans_releve": sans_releve,
             "suite": limite + 40 if len(remises) < len(toutes) else None,
-            "resume": resume_remises(toutes, libres, frappe.utils.getdate()), "propositions": propositions,
+            "resume": resume_remises(toutes, sans_releve, frappe.utils.getdate()), "propositions": propositions,
             "attente": ventiler_attente(libres, affectes, solde),
             "compte_attente": attente, "solde_attente": solde,
             "comptes_ecart": comptes_ecart() if frappe.db.has_column(DOCTYPE_TRANSACTION, "ecart_accepte") else None}
@@ -1533,5 +1561,4 @@ def resume() -> dict:
                                 fields=["name", "etat", "controle", "net", "brut"]
                                 + (["ecriture", "comptabilisation"] if frappe.db.has_column(DOCTYPE, "ecriture") else []),
                                 limit_page_length=0)
-    # Un paiement sans remise n'a pas encore de banque connue. Il figure au tableau commun.
-    return resume_remises(remises)
+    return resume_remises(remises, paiements_sans_releve(), frappe.utils.getdate())

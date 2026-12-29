@@ -131,7 +131,8 @@ def fiches():
     if not M.pret():
         return {}
     rows = frappe.db.sql(
-        """select r.name, r.mouvement, r.remise, r.brut, r.frais_preleves, r.ecriture, j.docstatus
+        """select r.name, r.mouvement, r.remise, r.brut, r.frais_preleves, r.ecriture, j.docstatus,
+                  r.controle, r.a_signaler, r.nombre
            from `tabBRS Remise TPE` r left join `tabJournal Entry` j on j.name = r.ecriture
            where r.banque = %s""", (BANQUE,), as_dict=True)
     return {r.mouvement: r for r in rows}
@@ -170,8 +171,9 @@ def _attendus_biat(paiements):
     for p in paiements:
         for t in transactions:
             ecart = M._jours(t.date_achat, p["date"]) or 0
-            if (ecart <= 4 * M.FENETRE_PAIEMENT
-                    and M.autorisation_de(t.autorisation) in M.autorisations_de(p["reference"])):
+            autorisation = M.autorisation_de(t.autorisation)
+            if (autorisation and ecart <= 4 * M.FENETRE_PAIEMENT
+                    and autorisation in M.autorisations_de(p["reference"])):
                 reserves.add(p["name"])
             elif ecart <= M.FENETRE_PAIEMENT and millimes(t.montant) == millimes(p["montant"]):
                 douteux.add(p["name"])
@@ -190,11 +192,22 @@ def _attendus_biat(paiements):
 
 
 def a_rapprocher(mouvements, connues, libres):
-    lignes = [dict(m, traite=m["cle"] in connues) for m in mouvements]
+    lignes, reprises = [], {}
+    for m in mouvements:
+        fiche = connues.get(m["cle"])
+        if (fiche and fiche.get("controle") == M.A_SIGNALER and not fiche.get("ecriture")
+                and not fiche.get("nombre") and m.get("document_name") in (None, "", fiche["name"])):
+            reprises[m["cle"]] = fiche
+            lignes.append(dict(m, document_name=None))
+        else:
+            lignes.append(dict(m, traite=bool(fiche)))
     reserves, douteux = _attendus_biat(libres) if libres else (set(), set())
     propositions = proposer(lignes, libres, reserves)
     for r in propositions:
-        if douteux.intersection(r["choix"]):
+        if fiche := reprises.get(r["cle"]):
+            # Une décision humaine est nécessaire même si la somme est de nouveau unique.
+            r.update(reprise=fiche["name"], raison=fiche.get("a_signaler") or "À reprendre.", choix=[])
+        elif douteux.intersection(r["choix"]):
             r.update(raison="Un paiement peut aussi correspondre à un relevé BIAT incomplet.", choix=[])
     return propositions
 
@@ -204,7 +217,8 @@ def _controler(r, pieces, attente):
     m = frappe.db.get_value(registry.DOCTYPE, r["cle"],
                             ["banque", "operation", "credit", "date", "reference", "document_name",
                              "ignore_manuel", "lien_manuel"], as_dict=True, for_update=True)
-    if (not m or not rules.is_remise_tpe(m) or m.ignore_manuel or m.lien_manuel or m.document_name
+    if (not m or not rules.is_remise_tpe(m) or m.ignore_manuel or m.lien_manuel
+            or (m.document_name and m.document_name != r.get("reprise"))
             or m.date != r["date"] or _ref(m) != r["reference"] or millimes(m.credit) != millimes(r["brut"])):
         return False
     par_nom = {p["name"]: p for p in pieces}
@@ -226,6 +240,20 @@ def _frais(commission, brut):
             "taux_frais": M.taux(commission, brut), "net": M._m(M._m(brut) - (commission or 0))}
 
 
+def _fiche(r):
+    if r.get("reprise"):
+        doc = frappe.get_doc(M.DOCTYPE, r["reprise"], for_update=True)
+        if (doc.banque != BANQUE or doc.mouvement != r["cle"] or doc.ecriture or doc.transactions
+                or doc.controle != M.A_SIGNALER or millimes(doc.brut) != millimes(r["brut"])):
+            frappe.throw("La remise a changé. Actualisez les cartes.")
+        return doc
+    doc = frappe.new_doc(M.DOCTYPE)
+    doc.update(dict(banque=BANQUE, remise=r["reference"], mouvement=r["cle"], date_traitement=r["date"],
+                    date_credit=r["date"], etat=M.ETAT_CREDITEE, brut=r["brut"], montant_credite=r["brut"],
+                    **_frais(r["commission"], r["brut"])))
+    return doc
+
+
 def _enregistrer(r, pieces, attente, manuel):
     """Une seule transaction SQL avec l'appelant. Le nom de fiche est aussi la clé de rejeu de la pièce."""
     from bank_retenue_sync.expenses import fees, journal
@@ -233,10 +261,9 @@ def _enregistrer(r, pieces, attente, manuel):
     nom = M.nom_remise(r["date"], None, r["reference"], BANQUE)
     if frappe.db.exists("Journal Entry", {"cheque_no": nom, "docstatus": ["<", 2]}):
         frappe.throw("Une écriture existe déjà pour cette remise. Vérifiez son rattachement.")
-    doc = frappe.new_doc(M.DOCTYPE)
-    doc.update(dict(banque=BANQUE, remise=r["reference"], mouvement=r["cle"], date_traitement=r["date"],
-                    date_credit=r["date"], etat=M.ETAT_CREDITEE, controle=M.BON, nombre=len(pieces),
-                    brut=r["brut"], montant_credite=r["brut"], **_frais(r["commission"], r["brut"])))
+    doc = _fiche(r)
+    doc.update(dict(controle=M.BON, nombre=len(pieces), a_signaler="", comptabilisation="",
+                    **_frais(r["commission"], r["brut"])))
     origine = "Choix manuel" if manuel else "Somme unique"
     lignes = [{"account": BANK_ACCOUNT, "debit": r["brut"]}]
     for p in pieces:
@@ -244,7 +271,10 @@ def _enregistrer(r, pieces, attente, manuel):
                                     "montant": p["montant"], "montant_erp": p["montant"], "etat": M.TROUVE_MONTANT,
                                     "remarque": origine + " sans relevé monétique. Date et montant de la caisse."})
         lignes.append({"account": attente, "credit": p["montant"]})
-    doc.insert(ignore_permissions=True)
+    if r.get("reprise"):
+        doc.save(ignore_permissions=True)
+    else:
+        doc.insert(ignore_permissions=True)
     jour = fees.date_ecriture(r["date"])
     detail = f"{doc.name} — {origine} sans relevé monétique. Commission à part dans les frais Zitouna."
     detail += "\nPaiements dans l’ordre des lignes : " + ", ".join(p["name"] for p in pieces)
@@ -254,6 +284,113 @@ def _enregistrer(r, pieces, attente, manuel):
         je.submit()
     frappe.db.set_value(M.DOCTYPE, doc.name, "ecriture", je.name)
     return {"remise": doc.name, "je": je.name, "soumise": je.docstatus == 1}
+
+
+def alerter(doc):
+    """Un avis Desk à l'ouverture de l'incident. La fiche reste visible hors connexion."""
+    from bank_retenue_sync.bank.cartes import _destinataires
+    from frappe.realtime import get_user_room
+
+    try:
+        for user in _destinataires():
+            frappe.publish_realtime("msgprint", {
+                "title": "Remise Zitouna à vérifier", "indicator": "orange",
+                "message": frappe.utils.escape_html(f"{doc.name} — {doc.a_signaler}"),
+            }, room=get_user_room(user), after_commit=True)
+    except Exception:
+        frappe.log_error(title="Cartes Zitouna · alerte Desk indisponible", message=frappe.get_traceback())
+
+
+def _reclasser(mouvements):
+    from bank_retenue_sync.bank import classify
+
+    contexte = classify.LinkContext(remises_tpe=fiches())
+    registry.apply_classifications([classify.classify_one(m, contexte) for m in mouvements])
+
+
+def _verifier_ecriture(doc, je):
+    """Ne pas annuler une pièce étrangère ou modifiée, même si son nom a été lié à la fiche."""
+    attente = M.compte_attente()
+    attendus = [(BANK_ACCOUNT, millimes(doc.brut), 0)]
+    attendus.extend((attente, 0, millimes(t.montant)) for t in doc.transactions)
+    comptes = [(l.account, millimes(l.debit_in_account_currency), millimes(l.credit_in_account_currency))
+               for l in je.accounts]
+    if (not attente or je.company != COMPANY or je.cheque_no != doc.name or not doc.transactions
+            or not (je.user_remark or "").startswith(doc.name + " — ")
+            or Counter(comptes) != Counter(attendus)):
+        frappe.throw("L’écriture ne correspond plus à la remise. Contrôlez-la en comptabilité.")
+
+
+def defaire(nom, ecriture, *, statut_attendu=None, reclames=()):
+    """Annuler la pièce entière. Aucun sous-total ne représente le crédit bancaire."""
+    doc = frappe.get_doc(M.DOCTYPE, nom, for_update=True)
+    if (doc.banque != BANQUE or not ecriture or doc.ecriture != ecriture
+            or not set(reclames).issubset({t.paiement for t in doc.transactions})):
+        frappe.throw("La remise a changé. Actualisez les cartes.")
+    m = frappe.db.get_value(registry.DOCTYPE, doc.mouvement,
+                            ["banque", "operation", "credit", "date", "reference", "document_name",
+                             "ignore_manuel", "lien_manuel"], as_dict=True, for_update=True)
+    if (not m or not rules.is_remise_tpe(m) or m.ignore_manuel or m.lien_manuel
+            or m.document_name not in (None, "", nom, ecriture)
+            or millimes(m.credit) != millimes(doc.brut) or _ref(m) != doc.remise):
+        frappe.throw("Le crédit Zitouna a changé. Vérifiez son rattachement.")
+    je = frappe.get_doc("Journal Entry", ecriture, for_update=True)
+    if statut_attendu is not None and je.docstatus != statut_attendu:
+        frappe.throw("L’état de l’écriture a changé. Actualisez les cartes.")
+    if je.docstatus != 2:
+        _verifier_ecriture(doc, je)
+    raison = ("Le relevé BIAT réclame par autorisation " + ", ".join(sorted(reclames)) + "."
+              if reclames else "Rapprochement défait à la main.")
+    etat = "Brouillon retiré" if je.docstatus == 0 else "Écriture annulée"
+    raison += f" {etat} ({ecriture}). Tous les paiements sont libérés. Rechoisissez la remise complète."
+    doc.set("transactions", [])
+    doc.update(dict(nombre=0, ecriture=None, controle=M.A_SIGNALER, a_signaler=raison, comptabilisation=etat))
+    doc.save(ignore_permissions=True)
+    # Le mouvement a un lien dynamique vers l'écriture. Le déplacer sur la fiche
+    # avant de retirer la pièce, dans la même transaction.
+    _reclasser([dict(m, cle=doc.mouvement)])
+    if je.docstatus == 1:
+        je.cancel()
+    elif je.docstatus == 0:
+        frappe.delete_doc("Journal Entry", ecriture)
+    return doc
+
+
+def rendre_a_biat(transactions, paiements, pris, alertes):
+    """Simuler le rapprochement BIAT en incluant les déductions Zitouna, sous verrou des paiements."""
+    affectations = frappe.db.sql(
+        """select t.paiement, r.name, r.ecriture from `tabBRS Remise TPE Transaction` t
+           join `tabBRS Remise TPE` r on r.name = t.parent where r.banque = %s
+           and ifnull(t.paiement, '') != '' order by r.name for update""", (BANQUE,), as_dict=True)
+    par_paiement = {a.paiement: a for a in affectations}
+    # Avec deux terminaux, seule une autorisation non ambiguë donne un paiement.
+    reponses = M.rapprocher_transactions(transactions, paiements, pris - par_paiement.keys(), deux_terminaux=True)
+    demandes = defaultdict(set)
+    for reponse in reponses:
+        p = reponse["paiement"]
+        if p in par_paiement:
+            a = par_paiement[p]
+            demandes[a.name, a.ecriture].add(p)
+    for (nom, je), noms in demandes.items():
+        frappe.db.savepoint("retour_biat")
+        try:
+            alertes.append(defaire(nom, je, reclames=noms))
+        except Exception as exc:
+            # Une clôture peut interdire l'annulation. Le paiement reste pris jusqu'à sa résolution.
+            frappe.db.rollback(save_point="retour_biat")
+            doc = frappe.get_doc(M.DOCTYPE, nom, for_update=True)
+            raison = "Autorisation BIAT, annulation impossible. " + frappe.utils.strip_html(str(exc))[:300]
+            if doc.a_signaler != raison:
+                doc.update(dict(controle=M.A_SIGNALER, a_signaler=raison))
+                doc.save(ignore_permissions=True)
+                alertes.append(doc)
+            for reponse in reponses:
+                if reponse["paiement"] in noms:
+                    reponse.update(etat=M.INTROUVABLE, paiement=None, client="", montant_erp=0,
+                                   remarque=f"Paiement retenu par la remise Zitouna {nom}. {raison}")
+    # Ne pas refaire la recherche en masquant les paiements encore chez Zitouna.
+    # Deux tickets de même autorisation doivent rester ambigus.
+    return reponses
 
 
 def traiter(cle=None, paiements=None):
@@ -276,6 +413,7 @@ def traiter(cle=None, paiements=None):
             if commission != M._m(fiche.frais_preleves):
                 frappe.db.set_value(M.DOCTYPE, fiche.name, _frais(commission, fiche.brut))
     propositions = a_rapprocher(mouvements, connues, paiements_libres(attente))
+    modifies = set()
     for r in propositions:
         if cle is not None and r["cle"] != cle:
             continue
@@ -283,16 +421,25 @@ def traiter(cle=None, paiements=None):
         if not pieces or not _controler(r, pieces, attente):
             out["a_verifier"] += 1
             continue
-        out["ecritures"].append(_enregistrer(r, pieces, attente, cle is not None))
+        frappe.db.savepoint("remise_zitouna")
+        try:
+            resultat = _enregistrer(r, pieces, attente, cle is not None)
+        except Exception as exc:
+            frappe.db.rollback(save_point="remise_zitouna")
+            if cle is not None:
+                raise
+            # La fiche d'incident ne réserve rien et désactive la répétition automatique.
+            raison = "Écriture refusée. " + frappe.utils.strip_html(str(exc))[:300]
+            doc = _fiche(r)
+            doc.update(dict(controle=M.A_SIGNALER, nombre=0, a_signaler=raison, comptabilisation=raison))
+            doc.insert(ignore_permissions=True)
+            alerter(doc)
+            out["a_verifier"] += 1
+        else:
+            out["ecritures"].append(resultat)
+        modifies.add(r["cle"])
     if cle is not None and not out["ecritures"]:
         frappe.throw("Sélection invalide ou remise déjà traitée. Actualisez les cartes et vérifiez le total.")
-    if out["ecritures"]:
-        # Ne toucher qu'aux crédits de cette transaction, toujours sans commit.
-        from bank_retenue_sync.bank import classify
-
-        creees = {e["remise"] for e in out["ecritures"]}
-        contexte = classify.LinkContext(remises_tpe=fiches())
-        registry.apply_classifications([
-            classify.classify_one(m, contexte) for m in mouvements
-            if contexte.remises_tpe.get(m["cle"], {}).get("name") in creees])
+    if modifies:
+        _reclasser([m for m in mouvements if m["cle"] in modifies])
     return out

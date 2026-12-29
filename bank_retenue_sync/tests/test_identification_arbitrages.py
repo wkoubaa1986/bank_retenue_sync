@@ -36,7 +36,7 @@ class TestArbitrageCarte(unittest.TestCase):
         self.enterContext(patch.object(API, "_", str))
         self.enterContext(patch.object(frappe, "throw", side_effect=ValueError))
         self.droits = self.enterContext(patch.object(frappe, "has_permission", return_value=True))
-        self.enterContext(patch.object(frappe.utils, "now_datetime", side_effect=["T1", "T2", "T3"]))
+        self.enterContext(patch.object(frappe.utils, "now_datetime", side_effect=[f"T{i}" for i in range(1, 10)]))
         self.docs = {}
         for cle, sens in (("D", "Debit"), ("C", "Credit")):
             doc = frappe._dict(name=cle, cle=cle, sens=sens, date=date(2026, 12, 31), reference="FTTEST",
@@ -53,6 +53,8 @@ class TestArbitrageCarte(unittest.TestCase):
         self.enterContext(patch.object(API.registry, "registry_as_movements", return_value=[]))
         self.ctx = C.LinkContext(je_par_reference={"FTTEST": ["JE"]}, je_sens_banque={"JE": (0, 379)})
         self.enterContext(patch.object(C, "build_context", return_value=self.ctx))
+        self.lire_pieces = API._contexte_confirmation
+        self.apercu = self.enterContext(patch.object(API, "_contexte_confirmation", return_value=self.ctx))
         self.arbitrer = inspect.unwrap(API.arbitrer_annulation_cb)
 
     def ecrire(self, dt, k, champ, valeur=None, **kw):
@@ -65,7 +67,7 @@ class TestArbitrageCarte(unittest.TestCase):
             self.docs[k][champ] = valeur
 
     def test_confirmer_separer_et_reformer_sans_toucher_aux_pieces(self):
-        self.arbitrer("D", "C", "confirmer", "  Retour  <confirmé> ")
+        self.arbitrer("D", "C", "confirmer", "  Retour  <confirmé> ", pieces_vues='["JE"]')
         self.droits.assert_called_with(API.DOCTYPE, "write")
         self.assertEqual([appel.args[1] for appel in self.ouvrir.call_args_list], ["C", "D"])
         for appel in self.ouvrir.call_args_list:
@@ -82,7 +84,7 @@ class TestArbitrageCarte(unittest.TestCase):
         self.assertTrue(all(not d.groupe for d in self.docs.values()))
         self.assertEqual(self.docs["C"].statut, C.STATUT_A_VERIFIER)
         self.assertEqual(self.docs["D"].document_name, "JE")
-        self.arbitrer("D", "C", "confirmer", "Relevé vérifié", "T2")
+        self.arbitrer("D", "C", "confirmer", "Relevé vérifié", "T2", pieces_vues=["JE"])
         for doc in self.docs.values():
             self.assertEqual(doc.groupe, R.GROUPE_ANNULATION_CB + "D")
             self.assertEqual(doc.add_comment.call_count, 3)
@@ -97,6 +99,62 @@ class TestArbitrageCarte(unittest.TestCase):
                     self.arbitrer("D", "C", "separer", "Erreur de paire")
         self.db.set_value.assert_not_called()
 
+    def test_refus_piece_apparue_disparue_ou_remplacee_meme_sans_reclassement(self):
+        self.db.get_all.return_value = list(self.docs.values())
+        self.docs["D"].statut = C.STATUT_A_VERIFIER
+        API._contreparties_cb([self.docs["D"]], "Zitouna")
+        choix, = self.docs["D"].choix_cb
+        self.assertEqual(choix["pieces"], ["JE"])
+        for actuel in ([], ["JE", "NOUVELLE"], ["AUTRE"]):
+            self.ctx.je_par_reference["FTTEST"] = actuel
+            with self.assertRaises(ValueError):
+                self.arbitrer("D", "C", "confirmer", "Retour confirmé", pieces_vues=choix["pieces"])
+            self.assertIn("Cette paire a changé", frappe.throw.call_args.args[0])
+        for vues in ([], "[]", None, "illisible"):
+            with self.assertRaises(ValueError):
+                self.arbitrer("D", "C", "confirmer", "Retour confirmé", pieces_vues=vues)
+        self.db.set_value.assert_not_called()
+
+    def test_piece_saisie_apres_le_dernier_mouvement_est_relue_au_clic(self):
+        from bank_retenue_sync.expenses import lookup
+
+        self.apercu.side_effect = self.lire_pieces
+        self.docs["D"].statut = C.STATUT_A_VERIFIER
+        self.db.get_all.return_value = list(self.docs.values())
+        with patch.object(API.registry, "liens_manuels", return_value={}), \
+                patch.object(lookup, "cheque_no_index", return_value={}), \
+                patch.object(lookup, "journal_entries_by_bank_reference", side_effect=[{}, {"FTTEST": ["NOUVELLE"]}]) as lire, \
+                patch.object(lookup, "sens_bancaire_des_ecritures", return_value={"NOUVELLE": (0, 379)}), \
+                patch.object(lookup, "payment_entries_by_bank_reference", return_value={}), \
+                patch.object(lookup, "payment_entries_bancaires", return_value=[]):
+            API._contreparties_cb([self.docs["D"]], "Zitouna")
+            choix, = self.docs["D"].choix_cb
+            self.assertEqual(choix["pieces"], [])
+            with self.assertRaises(ValueError):
+                self.arbitrer("D", "C", "confirmer", "Contrôle de la paire", pieces_vues=choix["pieces"])
+            self.assertEqual(lire.call_count, 2)
+            lire.assert_called_with({"FTTEST"})
+            self.db.set_value.assert_not_called()
+
+    def test_reunir_le_credit_avec_le_second_debit_libre(self):
+        autre = self.docs["D2"] = frappe._dict(self.docs["D"], name="D2", cle="D2", groupe=None,
+                                                 operation="REGLEMENT CB SECONDE TENTATIVE")
+        autre.as_dict = lambda: {k: v for k, v in autre.items() if not callable(v)}
+        self.arbitrer("D", "C", "separer", "Mauvais débit")
+        self.db.get_all.return_value = list(self.docs.values())
+        API._contreparties_cb([self.docs["C"]], "Zitouna")
+        self.assertEqual([x["cle"] for x in self.docs["C"].choix_cb], ["D", "D2"])
+        autre.groupe = "autre engagement"
+        with self.assertRaises(ValueError):
+            self.arbitrer("C", "D2", "confirmer", "Le second débit", "T1", ["JE"], "")
+        autre.groupe = None
+        self.arbitrer("C", "D2", "confirmer", "Le second débit", "T1", ["JE"], "")
+        self.assertEqual(autre.groupe, R.GROUPE_ANNULATION_CB + "D2")
+        self.assertEqual(self.docs["C"].groupe, autre.groupe)
+        self.assertFalse(self.docs["D"].groupe)
+        paires = C.apparier_annulations_carte(list(self.docs.values()))
+        self.assertEqual(set(paires), {"C", "D2"})
+
     def test_biat_reclasse_uniquement_les_deux_lignes_sans_passage_bancaire(self):
         from bank_retenue_sync.bank import biat
 
@@ -105,10 +163,11 @@ class TestArbitrageCarte(unittest.TestCase):
         with patch.object(biat, "charger_contexte", return_value={}), \
                 patch.object(API.registry, "liens_manuels", return_value={}), \
                 patch.object(biat, "passage") as passage:
-            self.arbitrer("D", "C", "confirmer", "Retour confirmé")
+            self.arbitrer("D", "C", "confirmer", "Retour confirmé", pieces_vues=["JE"])
             self.assertTrue(all(d.statut == C.STATUT_IDENTIFIE for d in self.docs.values()))
             self.arbitrer("C", "D", "separer", "Deux opérations", "T1")
             self.assertTrue(all(not d.groupe for d in self.docs.values()))
+            self.assertIn("séparé", self.docs["D"].raison)
             passage.assert_not_called()
 
     def test_doc_type_non_synchronise_aucune_ecriture_partielle(self):

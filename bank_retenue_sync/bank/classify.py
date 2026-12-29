@@ -1059,7 +1059,7 @@ def apparier_annulations_carte(movements: list, rules=None) -> dict:
         if not ((debit > 0 and not credit) or (credit > 0 and not debit)):
             continue
         choix = registry.arbitrage_cb(m)
-        if choix and choix["decision"] == "separer":
+        if choix and choix["decision"] != "confirmer":
             continue
         # Une confirmation réserve ces deux clés l'une à l'autre, même si
         # l'import suivant apporte un débit antérieur de même référence.
@@ -1296,6 +1296,11 @@ def classify_one(m: dict, context: LinkContext, rules=None, autre_cb=None) -> Cl
         reference=(m.get("reference") or "").strip(), debit=debit, credit=credit)
 
     rule = R.find_rule(m, rules)
+    if c.arbitrage_cb and c.arbitrage_cb["decision"] == "invalide":
+        if rule:
+            c.categorie, c.regle = rule.categorie, rule.key
+        c.raison = "Décision de carte illisible. Vérifier les deux mouvements avant rapprochement."
+        return c
     if autre_cb is not None:
         c.categorie, c.regle, c.action = rule.categorie, rule.key, rule.action
         return _resoudre_annulation_carte(c, m, autre_cb, context)
@@ -1361,7 +1366,9 @@ def classify_one(m: dict, context: LinkContext, rules=None, autre_cb=None) -> Cl
             c.raison = "Remise Zitouna avec une pièce existante à contrôler avant rapprochement."
         if fiche:
             c.document_type, c.document_name = "BRS Remise TPE", fiche["name"]
-            if (fiche.get("docstatus") in (0, 1) and fiche.get("ecriture")
+            if fiche.get("a_signaler"):
+                c.raison = "Remise Zitouna à vérifier. " + fiche["a_signaler"]
+            elif (fiche.get("docstatus") in (0, 1) and fiche.get("ecriture")
                     and round(fiche["brut"], 3) == credit):
                 c.document_type, c.document_name = "Journal Entry", fiche["ecriture"]
                 c.statut = STATUT_IDENTIFIE if fiche["docstatus"] else STATUT_IDENTIFIE_BROUILLON
@@ -1592,6 +1599,7 @@ def apparier_restants(classifications: list, context: LinkContext) -> int:
                  "sens": "Debit" if c.debit else "Credit"}
                 for c in classifications
                 if c.statut in (STATUT_ORPHELIN, STATUT_A_VERIFIER)
+                and (c.arbitrage_cb or {}).get("decision") != "invalide"
                 and not c.document_name and not c.groupe and c.regle != R.REGLE_CREDIT_CB]
 
     def _rattacher(cle, piece):

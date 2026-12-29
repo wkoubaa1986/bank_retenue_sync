@@ -179,27 +179,86 @@ def get_data(date_from=None, date_to=None, statut=None, categorie=None, sens=Non
                        "montant": flt(sum(abs(flt(e.ecart, 3)) for e in hors_seuil), 3)}}
 
 
+def _contexte_confirmation(lignes, banque):
+    """Les mêmes index à l'affichage et au clic, y compris les pièces postérieures au dernier relevé."""
+    if banque == "BIAT":
+        from bank_retenue_sync.bank import biat
+
+        contexte = biat.charger_contexte(lignes)
+        biat.contexte_cartes(lignes, contexte)
+        return contexte["contexte_cb"]
+    from bank_retenue_sync.expenses import lookup
+
+    refs = {m["reference"] for m in lignes}
+    cheques = lookup.cheque_no_index()
+    journaux = C._sans_ecritures_de_frais(lookup.journal_entries_by_bank_reference(refs), cheques)
+    return C.LinkContext(
+        liens_manuels=C.liens_manuels_enrichis(registry.liens_manuels()),
+        cheque_no_index=cheques, je_par_reference=journaux,
+        je_sens_banque=lookup.sens_bancaire_des_ecritures({n for noms in journaux.values() for n in noms}),
+        pe_par_reference=lookup.payment_entries_by_bank_reference(refs),
+        pe_bancaires=lookup.payment_entries_bancaires())
+
+
+def _pieces_cb(lignes, contexte):
+    return sorted({nom for m in lignes for _, nom in C._pieces_carte(m, contexte)})
+
+
 def _contreparties_cb(rows, banque):
-    """L'autre ligne peut être hors page, hors période ou masquée par un filtre de sens."""
-    groupes = {r.groupe for r in rows if (r.groupe or "").startswith(R.GROUPE_ANNULATION_CB)}
-    cles = {}
-    if groupes:
-        for r in frappe.db.get_all(DOCTYPE, filters={"banque": banque, "groupe": ["in", list(groupes)]},
-                                   fields=["name", "groupe"], limit_page_length=0):
-            cles.setdefault(r.groupe, set()).add(r.name)
+    """Chercher aussi hors page. Après séparation, le crédit permet de désigner un autre débit libre."""
+    cartes = []
     for r in rows:
-        choix = registry.arbitrage_cb(r)
-        if choix:
-            r.arbitrage_cb = choix
-            r.autre_cb = choix["autre"]
-        elif r.groupe in groupes:
-            autres = cles.get(r.groupe, set()) - {r.cle}
-            if len(autres) == 1:
-                r.autre_cb = autres.pop()
+        r.arbitrage_cb = registry.arbitrage_cb(r)
+        if ((r.groupe or "").startswith(R.GROUPE_ANNULATION_CB) or r.arbitrage_cb) and not r.ignore_manuel:
+            cartes.append(r)
+    if not cartes:
+        return
+    filtres = {"reference": ["in", list({r.reference for r in cartes})]}
+    groupes = {r.groupe for r in cartes if r.groupe}
+    if groupes:
+        filtres["groupe"] = ["in", list(groupes)]
+    lignes = frappe.db.get_all(
+        DOCTYPE, filters={"banque": banque}, or_filters=filtres,
+        fields=["name as cle", "date", "reference", "operation", "debit", "credit", "groupe",
+                "regle", "ignore_manuel", "banque"] + registry.champs_arbitrage_cb(),
+        order_by="date, name", limit_page_length=0)
+    contexte = None
+    for r in cartes:
+        decision = (r.arbitrage_cb or {}).get("decision")
+        if decision == "invalide":
+            continue
+        if decision != "separer":
+            autres = [m for m in lignes if m.groupe == r.groupe and m.cle != r.cle and not m.ignore_manuel]
+            if not r.groupe or len(autres) != 1:
+                continue
+            r.autre_cb = autres[0].cle
+            if r.statut != C.STATUT_A_VERIFIER:
+                continue
+        else:
+            autres = []
+            for m in lignes:
+                ancien = registry.arbitrage_cb(m) or {}
+                if (m.cle == r.cle or m.groupe or m.ignore_manuel or m.regle == ordres.REGLE_TRAITE
+                        or ancien.get("decision") not in (None, "separer")):
+                    continue
+                if not r.credit and (m.cle != r.arbitrage_cb["autre"] or ancien.get("autre") != r.cle):
+                    continue
+                if C.apparier_annulations_carte([dict(x, banque=banque, arbitrage_cb=None) for x in (r, m)]):
+                    autres.append(m)
+        for m in autres:
+            if contexte is None:
+                contexte = _contexte_confirmation(lignes, banque)
+            r.autre_cb = r.autre_cb or m.cle
+            r.setdefault("choix_cb", []).append({
+                "cle": m.cle, "date": m.date, "operation": m.operation,
+                "precedent": (registry.arbitrage_cb(m) or {}).get("le", ""),
+                "pieces": _pieces_cb([r, m], contexte),
+            })
 
 
 @frappe.whitelist(methods=["POST"])
-def arbitrer_annulation_cb(cle: str, autre: str, decision: str, motif: str, precedent: str = "") -> dict:
+def arbitrer_annulation_cb(cle: str, autre: str, decision: str, motif: str, precedent: str = "",
+                           pieces_vues=None, precedent_autre=None) -> dict:
     """Arbitrage réversible sur les deux lignes, sans écriture comptable ni import."""
     _guard(write=True)
     if not registry.champs_arbitrage_cb():
@@ -219,37 +278,50 @@ def arbitrer_annulation_cb(cle: str, autre: str, decision: str, motif: str, prec
     banque = registry.filtre_banque(docs[0].banque)["banque"]
     groupe = R.GROUPE_ANNULATION_CB + next(d.name for d in docs if flt(d.debit))
     quand = str(frappe.utils.now_datetime())
+    perime = _("Cette paire a changé. Actualisez le relevé avant de décider.")
+    source = next(d for d in docs if d.name == cle)
+    initial = registry.arbitrage_cb(source) or {}
+    separe = initial.get("decision") == "separer"
+    changer = separe and initial["autre"] != autre
+    if changer and (not source.credit or precedent_autre is None):
+        frappe.throw(perime)
     for doc, ligne in zip(docs, lignes):
         jumelle = autre if doc.name == cle else cle
         ancien = registry.arbitrage_cb(doc) or {}
-        attendu = "" if ancien.get("decision") == "separer" else groupe
+        version = precedent if doc.name == cle or precedent_autre is None else precedent_autre
         if (doc.ignore_manuel or doc.regle == ordres.REGLE_TRAITE
-                or ancien.get("le", "") != precedent or ancien.get("autre", jumelle) != jumelle
-                or (doc.groupe or "") != attendu or (decision == "separer" and not attendu)):
-            frappe.throw(_("Cette paire a changé. Actualisez le relevé avant de décider."))
+                or ancien.get("le", "") != version or ancien.get("decision") == "invalide"
+                or (doc.groupe or "") != ("" if separe else groupe)
+                or (separe and (decision != "confirmer" or ancien.get("decision") == "confirmer"))
+                or (not changer and ancien.get("autre", jumelle) != jumelle)):
+            frappe.throw(perime)
         ligne["arbitrage_cb"] = dict(autre=jumelle, decision=decision, motif=motif,
                                      par=frappe.session.user, le=quand)
 
     # Recalculer avant toute écriture. Aucun passage bancaire ni commit intermédiaire.
-    if banque == "BIAT":
+    if decision == "confirmer":
+        if isinstance(pieces_vues, str):
+            try:
+                pieces_vues = json.loads(pieces_vues)
+            except ValueError:
+                frappe.throw(perime)
+        contexte = _contexte_confirmation(lignes, banque)
+        pieces = _pieces_cb(lignes, contexte)
+        if pieces_vues != pieces:
+            frappe.throw(perime)
+        for ligne in lignes:
+            ligne["arbitrage_cb"]["pieces"] = pieces
+        classements = [C.classify_one(m, contexte, autre_cb=lignes[1 - i]) for i, m in enumerate(lignes)]
+    elif banque == "BIAT":
         from bank_retenue_sync.bank import biat
 
         contexte_biat = biat.charger_contexte(lignes)
         biat.contexte_cartes(lignes, contexte_biat)
-        contexte = contexte_biat["contexte_cb"]
+        classements = [biat.classer_ligne(m, contexte_biat) for m in lignes]
     else:
         registre = {m["cle"]: m for m in registry.registry_as_movements()}
         registre.update({m["cle"]: m for m in lignes})
-        mouvements = list(registre.values())
-        contexte = C.build_context(mouvements)
-    if decision == "confirmer":
-        pieces = sorted({nom for m in lignes for _, nom in C._pieces_carte(m, contexte)})
-        for ligne in lignes:
-            ligne["arbitrage_cb"]["pieces"] = pieces
-    if banque == "BIAT":
-        classements = [biat.classer_ligne(m, contexte_biat) for m in lignes]
-    else:
-        classements = [c for c in C.classify(mouvements, contexte) if c.cle in (cle, autre)]
+        classements = [c for c in C.classify(list(registre.values())) if c.cle in (cle, autre)]
     action = _("Annulation de carte confirmée") if decision == "confirmer" else _("Lignes de carte séparées")
     for doc, ligne in zip(docs, lignes):
         choix = ligne["arbitrage_cb"]
@@ -338,10 +410,26 @@ def choisir_remise_zitouna(cle, paiements) -> dict:
     from bank_retenue_sync.bank import tpe_zitouna
 
     if isinstance(paiements, str):
-        paiements = frappe.parse_json(paiements)
+        try:
+            paiements = json.loads(paiements)
+        except ValueError:
+            frappe.throw(_("Sélection de paiements illisible. Actualisez les cartes et recommencez."))
     if not isinstance(cle, str) or not cle or not isinstance(paiements, list) or not paiements:
         frappe.throw(_("Sélectionnez une remise et ses paiements."))
     return tpe_zitouna.traiter(cle, paiements)["ecritures"][0]
+
+
+@frappe.whitelist(methods=["POST"])
+def defaire_remise_zitouna(remise: str, ecriture: str, statut: int) -> dict:
+    """Rendre tous les paiements disponibles. Aucune reprise automatique de cette remise."""
+    _guard(write=True)
+    frappe.only_for(("System Manager", "Accounts Manager"))
+    from bank_retenue_sync.bank import tpe_zitouna
+
+    if not remise or not ecriture or str(statut) not in ("0", "1", "2"):
+        frappe.throw(_("Désignez la remise et son écriture."))
+    doc = tpe_zitouna.defaire(remise, ecriture, statut_attendu=int(statut))
+    return {"cle": doc.mouvement}
 
 
 @frappe.whitelist()
@@ -1730,7 +1818,7 @@ def get_solde(date_max=None, capture=False, banque=None) -> dict:
 
     from bank_retenue_sync.bank import ecarts as E
 
-    dernier = S.dernier_solde()
+    dernier = S.dernier_solde(date_max)
     if dernier:
         # L'ecart est recalcule ici, et non repris du releve : le solde ERPNext bouge a chaque
         # ecriture, alors que le releve est fige a sa date de capture.

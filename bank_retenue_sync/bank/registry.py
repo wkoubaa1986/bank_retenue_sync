@@ -72,9 +72,20 @@ def champs_arbitrage_cb():
 def arbitrage_cb(m):
     """Décision posée sur cette ligne et sa jumelle, indépendante du rattachement à une pièce."""
     valeur = m.get("arbitrage_cb")
-    if not valeur:
+    if valeur is None or valeur == "":
         return None
-    return json.loads(valeur) if isinstance(valeur, str) else valeur
+    try:
+        choix = json.loads(valeur) if isinstance(valeur, str) else valeur
+    except (ValueError, RecursionError):
+        choix = None
+    if (isinstance(choix, dict) and isinstance(choix.get("autre"), str) and choix["autre"]
+            and choix.get("decision") in ("confirmer", "separer")
+            and all(isinstance(choix.get(champ, ""), str) for champ in ("le", "par", "motif"))
+            and (choix["decision"] == "separer" or (
+                isinstance(choix.get("pieces"), list) and all(isinstance(n, str) and n for n in choix["pieces"])))):
+        return choix
+    # Une décision illisible ne vaut jamais permission de reformer la paire.
+    return {"decision": "invalide"}
 
 
 def _montant_cle(valeur):

@@ -119,6 +119,13 @@ class Sommes(TestCase):
         self.assertFalse(r["choix"])
         self.assertIn("Plusieurs", r["raison"])
 
+    def test_paiements_proposes_dans_deux_blocs_total_revalide(self):
+        a, b = Z.proposer([credit(), credit("C2", 234, "FT-B", 29)], LIBRES)
+        self.assertEqual(len(Z.selection(a, ["A", "B"])), 2)
+        self.assertEqual({p.name for p in b["candidats"]}, {"A", "B", "C"})
+        self.assertFalse(Z.selection(b, ["A", "B"]))
+        self.assertEqual(Z.selection(b, ["C"]), [LIBRES[2]])
+
     def test_deux_remises_en_concurrence_meme_si_une_est_ambigue(self):
         for bruts in ([310, 310], [310, 141]):
             for libres in (LIBRES, LIBRES + [paiement("D", 310)]):
@@ -244,13 +251,20 @@ class Suivi(TestCase):
         r = {"etat": M.ETAT_CREDITEE, "ecriture": "JE", "soumise": False}
         self.assertEqual(M.resume_remises([r])["non_comptabilisees"], 1)
 
-    def test_bandeau_biat_sans_attribution_des_cartes_non_rapprochees(self):
+    def test_bandeau_biat_compte_les_cartes_libres_des_deux_comptes(self):
+        from bank_retenue_sync.bank import biat
+
         db = Mock()
         db.get_all.return_value = []
+        db.sql.return_value = [frappe._dict(paiement("P", 10, 10), mode="Carte", compte="BIAT")]
         with patch.object(frappe, "db", db), patch.object(M, "_debut_suivi", return_value="2026-10-01"), \
-                patch.object(M, "paiements_sans_releve", return_value=LIBRES) as libres:
-            self.assertEqual(M.resume()["sans_releve"]["nb"], 0)
-            libres.assert_not_called()
+                patch.object(M, "compte_attente", return_value="Attente"), patch.object(biat, "compte", return_value="BIAT"), \
+                patch.object(Z, "paiements_libres", return_value=LIBRES), \
+                patch.object(frappe.utils, "getdate", side_effect=lambda *v: date.fromisoformat(v[0]) if v else date(2026, 12, 29)):
+            self.assertEqual([p["banque"] for p in M.paiements_sans_releve()], ["inconnue"] * 3 + ["BIAT"])
+            bilan = M.resume()
+            self.assertEqual(bilan["sans_releve"], dict(nb=4, montant=554, en_retard=1))
+            self.assertIn("4 paiement(s) par carte pas encore", bilan["phrase"])
             self.assertEqual(db.get_all.call_args.kwargs["filters"]["banque"], "BIAT")
 
     def test_choix_explicite_autorise_seulement(self):
@@ -259,7 +273,11 @@ class Suivi(TestCase):
 
         choisir = inspect.unwrap(api.choisir_remise_zitouna)
         with patch.object(api, "_guard") as garde, patch.object(frappe, "only_for") as roles, \
-                patch.object(frappe, "throw", side_effect=ValueError), patch.object(Z, "traiter") as traiter:
+                patch.object(frappe, "throw", side_effect=ValueError), patch.object(Z, "traiter") as traiter, \
+                patch.object(api, "_", str):
+            with self.assertRaises(ValueError):
+                choisir("C", "ACC-PAY")
+            self.assertRegex(frappe.throw.call_args.args[0], "Sélection.*illisible")
             for cle, paiements in ((None, ["A"]), ("", ["A"]), ("C", []), ("C", '{}')):
                 with self.assertRaises(ValueError):
                     choisir(cle, paiements)
@@ -285,3 +303,163 @@ class Suivi(TestCase):
             creer.assert_not_called()
             db.set_value.assert_called_once_with(M.DOCTYPE, "F", {"commission": 4.651, "frais_preleves": 4.651,
                                                                   "net": 305.349, "taux_frais": 1.5})
+
+
+class Reprise(TestCase):
+    def setUp(self):
+        self.db = self.enterContext(patch.object(frappe, "db", Mock()))
+        self.enterContext(patch.object(frappe, "throw", side_effect=ValueError))
+        self.enterContext(patch.object(M, "compte_attente", return_value="Attente"))
+        self.alerte = self.enterContext(patch.object(Z, "alerter"))
+        self.reclasse = self.enterContext(patch.object(Z, "_reclasser"))
+        self.enterContext(patch.object(frappe, "get_doc", side_effect=lambda dt, *a, **k:
+                                       self.je if dt == "Journal Entry" else self.fiche))
+        self.db.exists.return_value = False
+
+    def remise(self, pieces, statut=1):
+        total = sum(p.montant for p in pieces)
+        self.db.get_value.return_value = frappe._dict(credit(brut=total), document_name="JE")
+        self.fiche = frappe._dict(name="F", banque="Zitouna", mouvement="C", remise="FT-A", ecriture="JE",
+                                  nombre=len(pieces), brut=total, save=Mock(), controle=M.BON,
+                                  transactions=[frappe._dict(paiement=p.name, montant=p.montant) for p in pieces])
+        self.fiche.set = self.fiche.__setitem__
+        self.fiche.append = lambda k, v: self.fiche[k].append(v)
+        self.je = frappe._dict(name="JE", company=Z.COMPANY, docstatus=statut, cancel=Mock(), cheque_no="F",
+                               user_remark="F — Somme unique sans relevé monétique.",
+                               accounts=[frappe._dict(account=Z.BANK_ACCOUNT, debit_in_account_currency=total)]
+                               + [frappe._dict(account="Attente", credit_in_account_currency=p.montant) for p in pieces])
+        self.db.sql.return_value = [frappe._dict(paiement=p.name, name="F", ecriture="JE") for p in pieces]
+
+    def test_autorisation_avant_ou_apres_remise_simple_ou_groupee(self):
+        a, b = LIBRES[0], frappe._dict(LIBRES[1], reference="777777")
+        t = frappe._dict(date_achat=a.date, autorisation="0123456", montant=a.montant)
+        for pieces in ([a], [a, b]):
+            m = credit(brut=sum(p.montant for p in pieces))
+            with patch.object(self.db, "sql", side_effect=[[t], []]):
+                r, = Z.a_rapprocher([m], {}, pieces)
+                self.assertFalse(r["choix"])
+                self.assertFalse(Z.selection(r, [p.name for p in pieces]))
+            self.assertEqual(Z.proposer([m], pieces)[0]["choix"], [p.name for p in pieces])
+            self.remise(pieces)
+            alertes = []
+            reponse, = Z.rendre_a_biat([t], pieces, {p.name for p in pieces}, alertes)
+            self.je.cancel.assert_called_once()
+            self.assertEqual(alertes, [self.fiche])
+            self.assertIn("BIAT", self.fiche.a_signaler)
+            self.assertFalse(self.fiche.transactions)
+            self.assertEqual(self.fiche.controle, M.A_SIGNALER)
+            self.assertEqual(reponse["paiement"], a.name)
+
+    def test_pas_de_reprise_par_montant_ou_autorisation_ambigue(self):
+        self.remise(LIBRES[:1])
+        alertes = []
+        for ref, candidats in [("999999", LIBRES), ("123456", LIBRES + [paiement("X", 169)]),
+                               ("0000", [dict(LIBRES[0], reference="0000")])]:
+            t = dict(autorisation=ref, date_achat=LIBRES[0].date, montant=169)
+            reponse, = Z.rendre_a_biat([t], candidats, {"A"}, alertes)
+            self.assertIsNone(reponse["paiement"])
+        self.je.cancel.assert_not_called()
+        self.assertFalse(alertes)
+
+    def test_annulation_impossible_conserve_les_paiements_et_signale_une_fois(self):
+        self.remise(LIBRES[:1])
+        self.je.cheque_no = "une autre remise"
+        alertes = []
+        for _ in range(2):
+            reponse, = Z.rendre_a_biat([dict(autorisation="123456", montant=169)], LIBRES, {"A"}, alertes)
+            self.assertIsNone(reponse["paiement"])
+        self.je.cancel.assert_not_called()
+        self.assertEqual(alertes, [self.fiche])
+        self.assertIn("impossible", self.fiche.a_signaler)
+        self.assertEqual(self.fiche.transactions[0].paiement, "A")
+
+    def test_releve_biat_tardif_repris_par_le_passage_normal(self):
+        self.remise(LIBRES[:2])
+        a = LIBRES[0]
+        t = frappe._dict(montant=a.montant, autorisation="123456", date_achat=a.date)
+        t.as_dict = lambda: dict(t)
+        biat = frappe._dict(name="BIAT", banque=M.BANQUE, transactions=[t], flags=frappe._dict(), save=Mock())
+        self.db.exists.return_value = True
+        ouvrir = frappe.get_doc.side_effect
+        frappe.get_doc.side_effect = lambda dt, nom, **kw: biat if nom == "BIAT" else ouvrir(dt, nom, **kw)
+        with patch.object(M, "_paiements", return_value=[dict(a, carte=True)]), \
+                patch.object(M, "verrouiller_paiements"), patch.object(M, "_pris_ailleurs", return_value={"A", "B"}):
+            bilan = M.rapprocher("BIAT")
+        biat.save.assert_called_once()
+        self.assertEqual(bilan["controle"], M.BON)
+        self.assertEqual(t.paiement, "A")
+        self.assertFalse(self.fiche.transactions)
+        self.je.cancel.assert_called_once()
+        self.alerte.assert_called_once_with(self.fiche)
+
+    def test_defaire_puis_rechoisir_apres_annulation(self):
+        self.remise(LIBRES[:2], statut=2)
+        with self.assertRaises(ValueError):
+            Z.defaire("F", "JE-périmée")
+        with self.assertRaises(ValueError):
+            Z.defaire("F", "JE", statut_attendu=1)
+        self.assertEqual(Z.defaire("F", "JE", statut_attendu=2).mouvement, "C")
+        self.je.cancel.assert_not_called()
+        self.alerte.assert_not_called()
+        with patch.object(Z, "_attendus_biat", return_value=(set(), set())):
+            r, = Z.a_rapprocher([dict(credit(), document_name="F")], {"C": self.fiche}, LIBRES)
+        self.assertFalse(r["choix"])
+        self.assertEqual(r["reprise"], "F")
+        nouvelle = frappe._dict(name="JE2", docstatus=1, insert=Mock(), submit=Mock())
+        with patch.object(journal, "build_journal_entry", return_value=nouvelle), \
+                patch.object(journal, "_auto_submit_enabled", return_value=True), patch.object(fees, "date_ecriture"):
+            out = Z._enregistrer(r, Z.selection(r, ["A", "B"]), "Attente", True)
+        self.assertEqual(out, dict(remise="F", je="JE2", soumise=True))
+        self.assertEqual(self.fiche.controle, M.BON)
+        self.assertEqual(len(self.fiche.transactions), 2)
+        self.assertFalse(self.fiche.a_signaler)
+
+    def test_geste_reserve_aux_responsables_et_retrait_du_brouillon(self):
+        import inspect
+        from bank_retenue_sync.api import mouvements as api
+
+        self.remise(LIBRES[:2], statut=0)
+        defaire = inspect.unwrap(api.defaire_remise_zitouna)
+        with patch.object(api, "_guard") as garde, patch.object(frappe, "only_for") as roles, \
+                patch.object(frappe, "delete_doc") as retrait:
+            roles.side_effect = frappe.PermissionError
+            with self.assertRaises(frappe.PermissionError):
+                defaire("F", "JE", 0)
+            retrait.assert_not_called()
+            garde.assert_called_once_with(write=True)
+            roles.assert_called_once_with(("System Manager", "Accounts Manager"))
+            roles.side_effect = None
+            self.assertEqual(defaire("F", "JE", "0"), {"cle": "C"})
+            retrait.assert_called_once_with("Journal Entry", "JE")
+            self.je.cancel.assert_not_called()
+
+    def test_erreur_en_sauvant_la_biat_annule_la_reprise_sans_alerte(self):
+        def echec(nom, alertes):
+            alertes.append("F")
+            raise ValueError("Échec")
+
+        with patch.object(M, "_rapprocher", side_effect=echec), self.assertRaises(ValueError):
+            M.rapprocher("BIAT")
+        self.db.rollback.assert_called_once_with(save_point="rapprochement_biat")
+        self.alerte.assert_not_called()
+
+    def test_refus_isole_meme_entre_deux_reussites_sans_repetition(self):
+        lignes = [credit("A", 169), credit("B", 141, "FT-B"), credit("C", 234, "FT-C", 29)]
+        incident = frappe._dict(name="F", insert=Mock())
+        self.db.exists.return_value = True
+        with patch.object(Z, "_mouvements", return_value=lignes), patch.object(Z, "fiches", return_value={}) as fiches, \
+                patch.object(Z, "paiements_libres", return_value=LIBRES), patch.object(Z, "_controler", return_value=True), \
+                patch.object(Z, "_attendus_biat", return_value=(set(), set())), patch.object(frappe, "new_doc", return_value=incident), \
+                patch.object(Z, "_enregistrer", side_effect=[{"remise": "A"}, ValueError("Période gelée"), {"remise": "C"}]) as creer:
+            out = Z.traiter()
+            self.assertEqual(out, dict(ecritures=[{"remise": "A"}, {"remise": "C"}], a_verifier=1))
+            self.db.rollback.assert_called_once_with(save_point="remise_zitouna")
+            incident.insert.assert_called_once()
+            self.assertIn("Période gelée", incident.a_signaler)
+            self.assertFalse(incident.transactions)
+            fiches.return_value = {"A": dict(ecriture="JA"), "B": incident, "C": dict(ecriture="JC")}
+            lignes[:] = [lignes[1]]
+            self.assertEqual(Z.traiter(), dict(ecritures=[], a_verifier=1))
+            self.assertEqual(creer.call_count, 3)
+            self.alerte.assert_called_once()
+            self.db.commit.assert_not_called()

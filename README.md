@@ -79,9 +79,24 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   solution laissent la remise à vérifier. Dans **Cartes (TPE)**, les responsables peuvent désigner les paiements.
   Le serveur vérifie de nouveau le total et la disponibilité avant de créer l’écriture. Une fois les deux
   terminaux en service, le seul montant ne suffit plus à attribuer un paiement à la BIAT.
-  Sans relevé détaillé, le rapprochement Zitouna reste une déduction. L’écran présente la commission pour
-  la remise entière et conserve « Banque inconnue » pour les paiements encore sans remise. Il compare le
-  total non crédité au solde du grand livre et signale les différences, notamment les brouillons.
+  La caisse ne demande pas le terminal. Même tardive, une autorisation BIAT sans ambiguïté prime sur
+  la somme Zitouna. L’écriture entière est annulée (brouillon retiré), la BIAT reçoit les paiements
+  qu’elle désigne et les autres sont libérés. La remise Zitouna reste à vérifier. Si l’annulation
+  échoue, elle garde ses paiements et la BIAT indique le blocage. **Défaire le rapprochement** permet
+  aussi de libérer la remise à la main. Après annulation dans le journal, utiliser **Rechoisir les
+  paiements**. Dans les deux cas, reconstituer le total exact et valider sur la fiche existante.
+  Un refus d’écriture automatique laisse passer les autres remises. La raison reste sur la fiche
+  et un avis Desk avertit les responsables connectés. La reprise est manuelle.
+  Le bandeau BIAT compte les encaissements par carte validés sans remise sur le compte d’attente
+  (banque inconnue, sans limite d’ancienneté) et sur le compte BIAT directement (depuis J−120).
+  Seul le compte d’attente alimente les propositions Zitouna et la comparaison au grand livre.
+  Les cartes sans relevé de plus de sept jours déclenchent le signal orange.
+- **Annulations de paiements par carte** — une paire déjà identifiée peut être séparée. Le crédit
+  séparé permet de choisir le bon débit de même banque, référence et montant. La confirmation affiche
+  les pièces à contrôler et refuse tout changement de cette liste. Dans **D’où vient l’écart ?**,
+  faute de capture au jour demandé, le solde estimé ajoute au dernier solde connu les mouvements
+  postérieurs à sa dernière opération jusqu’à l’arrêté inclus. Un mouvement inscrit tardivement
+  le jour de cette dernière opération peut manquer. Aucune estimation n’est archivée.
 - **Cartes : comptabilité (« option A », 17/11/2026)** — un paiement REÇU par carte va au compte d'attente
   « Cartes à encaisser - A&S » (réglage « Compte d'attente des cartes », créé par le patch
   `cartes_compte_attente`) : `monetique.diriger_paiement_carte`, branché sur `Payment Entry.before_validate`,

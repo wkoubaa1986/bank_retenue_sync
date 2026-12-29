@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname,
   "../bank_retenue_sync/page/identification_bancaire/identification_bancaire.js"), "utf8");
 const appels = [];
-let dialogue;
+let dialogue, ferme = 0, recharge = 0, refus = false;
 const frappe = {
   pages: { "identification-bancaire": {} },
   utils: { escape_html: (s) => String(s).replaceAll("<", "&lt;").replaceAll(">", "&gt;") },
@@ -15,10 +15,11 @@ const frappe = {
   ui: { Dialog: class {
     constructor(opts) { dialogue = opts; }
     show() {}
-    hide() {}
+    hide() { ferme++; }
   } },
   call: async (appel) => {
     appels.push(appel);
+    if (refus) throw { status: 417 };
     return { message: { decomposition: {
       postes: [{ libelle: "Sorties", effet: 379 }],
       lignes: [{ date: "2026-12-31", sens: "Debit", montant: 379, raison: "Retour le 02/01 <écart de date>" }],
@@ -29,16 +30,18 @@ const Page = vm.runInNewContext(source + "\nIdentificationBancaire", {
   frappe, __: (t) => t, flt: Number, format_number: String,
 });
 const page = Object.create(Page.prototype);
-page.load = page._load_solde = page._load_solde_biat = () => {};
+page.load = () => { recharge++; };
+page._load_solde = page._load_solde_biat = () => {};
 
 async function verifier(banque) {
   page._banque = () => banque;
   const r = { cle: "D", autre_cb: "C", reference: "FTTEST", sens: "Debit", montant: 379,
+    choix_cb: [{ cle: "C", date: "2026-12-28", operation: "REGLEMENT CB", precedent: "", pieces: ["<JE>"] }],
     groupe: "annulation-cb-D", statut: "A verifier", raison: "Vérifier <JE>" };
   page._data = { rows: [r] };
   for (const statut of ["A verifier", "Identifie"]) {
     const html = page._actions_cell({ ...r, statut });
-    assert.match(html, /data-decision="confirmer"/);
+    assert.equal(html.includes('data-decision="confirmer"'), statut === "A verifier");
     assert.match(html, /data-decision="separer"/);
     assert.doesNotMatch(html, /data-sans-piece|data-rattacher|data-ignorer/);
   }
@@ -52,15 +55,23 @@ async function verifier(banque) {
   const a = appels.at(-1);
   assert.match(a.method, /\.arbitrer_annulation_cb$/);
   assert.equal(a.type, "POST");
-  assert.deepEqual({ ...a.args }, { cle: "D", autre: "C", decision: "confirmer", motif: "Retour confirmé", precedent: "" });
+  assert.deepEqual({ ...a.args }, { cle: "D", autre: "C", decision: "confirmer", motif: "Retour confirmé",
+    precedent: "", precedent_autre: "", pieces_vues: '["<JE>"]' });
+  refus = true;
+  const avant = [ferme, recharge];
+  page._arbitrer_cb("D", "confirmer");
+  await dialogue.primary_action({ motif: "Refus simulé" });
+  assert.deepEqual([ferme, recharge], avant.map((v) => v + 1));
+  refus = false;
 
-  r.arbitrage_cb = { decision: "confirmer", le: "T1", par: "test", motif: "<motif>" };
+  r.arbitrage_cb = { decision: "confirmer", le: "2026-12-28 17:00:00.123456", par: "test", motif: "<motif>" };
   r.statut = "Identifie";
   assert.match(page._raison_cell(r), /&lt;motif&gt;/);
+  assert.doesNotMatch(page._raison_cell(r), /123456/);
   assert.doesNotMatch(page._actions_cell(r), /data-decision="confirmer"/);
   page._arbitrer_cb("D", "separer");
   await dialogue.primary_action({ motif: "Deux opérations" });
-  assert.equal(appels.at(-1).args.precedent, "T1");
+  assert.equal(appels.at(-1).args.precedent, r.arbitrage_cb.le);
   assert.equal(appels.at(-1).args.decision, "separer");
 
   r.groupe = null;
@@ -70,6 +81,14 @@ async function verifier(banque) {
   assert.match(separe, /data-decision="confirmer"/);
   assert.doesNotMatch(separe, /data-decision="separer"/);
   if (banque === "Zitouna") assert.match(separe, /data-sans-piece/);
+  r.sens = "Credit";
+  r.choix_cb.push({ cle: "D2", date: "2026-12-27", operation: "AUTRE ESSAI", precedent: "", pieces: [] });
+  assert.match(page._actions_cell(r), /data-autre="D2"/);
+  page._arbitrer_cb("D", "confirmer", "D2");
+  assert.match(dialogue.fields[0].options, /AUTRE ESSAI/);
+  await dialogue.primary_action({ motif: "Deuxième débit" });
+  assert.equal(appels.at(-1).args.autre, "D2");
+  assert.equal(appels.at(-1).args.pieces_vues, "[]");
 }
 
 (async () => {
@@ -79,5 +98,15 @@ async function verifier(banque) {
   assert.equal(appels.at(-1).args.date_max, "2026-12-31");
   assert.match(dialogue.fields[0].options, /Retour le 02\/01 &lt;écart de date&gt;/);
   assert.match(dialogue.fields[0].options, /Sans relevé à cette date/);
+  page._filters = () => ({});
+  page._solde = { decomposition: { postes: [{}], ecart: 11,
+    source_solde: { date_comparaison: "2026-12-31", date_capture: "2026-12-29", solde_capture: 100,
+      solde_calcule: 150, erpnext: 139, net_ajoute: 50, mouvements_ajoutes: 3, operations_incluses_jusqu_au: "2026-12-28" }
+  } };
+  await page._decomposer_ecart();
+  const html = dialogue.fields[0].options;
+  for (const texte of ["Écart estimé", "2026-12-31", "2026-12-29", "3 mouvement", "2026-12-28", "150 DT"]) {
+    assert.ok(html.includes(texte));
+  }
   console.log("Annulation, séparation et motif de l’écart à la date d’arrêté OK");
 })();

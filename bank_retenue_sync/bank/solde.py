@@ -270,10 +270,19 @@ def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
          "banque": bq_in, "erpnext": erp_in, "montant": manque_in, "effet": -manque_in},
     ]
 
-    ecart_actuel = None
+    ecart_actuel, source = None, None
     dernier = dernier_solde(date_max)
     if dernier:
-        ecart_actuel = flt(flt(dernier.solde_banque, 3) - solde_erpnext(dernier.date_solde), 3)
+        if date_max and getdate(dernier.date_solde) != fin:
+            source = solde_derive(fin, ancre=dernier)
+        else:
+            source = {"capture": dernier.name, "date_capture": _jour_capture(dernier),
+                      "solde_capture": flt(dernier.solde_banque, 3)}
+        if source:
+            jour = fin if date_max else dernier.date_solde
+            source["date_comparaison"] = str(jour)
+            source["erpnext"] = solde_erpnext(jour)
+            ecart_actuel = flt(source.get("solde_calcule", source["solde_capture"]) - source["erpnext"], 3)
 
     effet = flt(sum(p["effet"] for p in postes), 3)
     # Ce que les deux postes n'expliquent pas : ecritures ERPNext anterieures au registre, ou
@@ -310,7 +319,7 @@ def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
                 "montant_document", "ecart"],
         order_by="abs(ecart) desc", limit_page_length=limite)
 
-    return {"ecart": ecart_actuel, "periode": [str(debut), str(fin)], "postes": postes,
+    return {"ecart": ecart_actuel, "source_solde": source, "periode": [str(debut), str(fin)], "postes": postes,
             "effet_attendu": effet, "inexplique": inexplique,
             "lignes": lignes, "ecarts": ecarts}
 
@@ -464,19 +473,28 @@ def archiver_solde(fichier: str, image: bytes, lu: dict, details: dict = None,
             "fichier": fichier}
 
 
+def _jour_capture(releve):
+    return str(getdate(releve.get("capture_datetime") or releve.date_solde))
+
+
 def dernier_solde(date_max=None):
-    """Dernier relevé archivé, limité au jour exact en cas d'arrêté."""
+    """Dernier solde connu à la date d'arrêté. Exclure les captures et opérations postérieures."""
     filtres = {"banque": BANQUE}
+    options = {}
     if date_max:
-        filtres["date_solde"] = getdate(date_max)
+        fin = getdate(date_max)
+        filtres["date_solde"] = ["<=", fin]
+        # Les anciennes captures n'ont pas toutes cette date d'opération.
+        options["or_filters"] = [["derniere_operation", "is", "not set"], ["derniere_operation", "<=", fin]]
+        filtres["capture_datetime"] = ["<", frappe.utils.add_days(fin, 1)]
     rows = frappe.db.get_all(
         DOCTYPE_SOLDE, filters=filtres, limit_page_length=1, order_by="date_solde desc, creation desc",
         fields=["name", "date_solde", "solde_banque", "solde_erpnext", "ecart", "type_solde",
-                "concordance", "compte", "derniere_operation", "capture_datetime"])
+                "concordance", "compte", "derniere_operation", "capture_datetime"], **options)
     return rows[0] if rows else None
 
 
-def solde_derive(date_max=None) -> dict | None:
+def solde_derive(date_max=None, *, ancre=None) -> dict | None:
     """Solde CALCULE quand la capture n'est pas disponible : derniere capture reelle + net du
     registre depuis sa derniere operation.
 
@@ -499,18 +517,22 @@ def solde_derive(date_max=None) -> dict | None:
     """
     from frappe.utils import add_days
 
-    ancre = dernier_solde()
+    ancre = ancre or dernier_solde(date_max)
     if not ancre:
         return None
     coupure = ancre.get("derniere_operation") or ancre.get("date_solde")
-    if not coupure:
+    if not coupure or (date_max and getdate(coupure) > getdate(date_max)):
         return None
     f = flux_registre(date_min=add_days(getdate(coupure), 1), date_max=date_max)
-    dernier_mvt = frappe.db.get_all(DOCTYPE_MOUVEMENT, filters={"banque": BANQUE}, limit_page_length=1,
+    filtres = {"banque": BANQUE}
+    if date_max:
+        filtres["date"] = ["<=", getdate(date_max)]
+    dernier_mvt = frappe.db.get_all(DOCTYPE_MOUVEMENT, filters=filtres, limit_page_length=1,
                                     order_by="date desc", fields=["date"])
     return {
         "solde_calcule": flt(flt(ancre.solde_banque) + f["net"], 3),
         "capture": ancre.name,
+        "date_capture": _jour_capture(ancre),
         "solde_capture": flt(ancre.solde_banque, 3),
         "operations_incluses_jusqu_au": str(getdate(coupure)),
         "ancre": "derniere_operation" if ancre.get("derniere_operation") else "date_solde",

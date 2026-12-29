@@ -366,6 +366,59 @@ class TestAnnulationCarte(TestCase):
                     for texte in ("02/01/2027", "écart de date", "rien à saisir"):
                         self.assertIn(texte, bilan["lignes"][0]["raison"])
 
+    def test_decision_abimee_ne_s_apparie_pas_et_ne_bloque_pas_le_lot(self):
+        for valeur in ("{", "null", "[]", {}, {"autre": "C", "decision": "confirmer"},
+                       {"autre": "C", "decision": "separer", "le": 123},
+                       {"autre": "C", "decision": "confirmer", "pieces": "JE"}):
+            debit = dict(self.debit, cle="D", arbitrage_cb=valeur)
+            credit = dict(self.credit, cle="C", arbitrage_cb=valeur)
+            self.assertFalse(C.apparier_annulations_carte([debit, credit]))
+            for c in C.classify([debit, credit], C.LinkContext()):
+                self.assertEqual(c.statut, C.STATUT_A_VERIFIER)
+                self.assertIn("illisible", c.raison)
+            c = biat.classer_ligne(dict(debit, banque="BIAT"), {})
+            self.assertEqual(c["statut"], C.STATUT_A_VERIFIER)
+            self.assertIn("illisible", c["raison"])
+
+    def test_capture_exacte_ou_recalcul_jusqu_a_la_date_de_l_arrete(self):
+        fin = date(2026, 12, 31)
+        ancre = frappe._dict(name="S", solde_banque=500, date_solde=fin, derniere_operation=date(2026, 12, 28))
+        with patch.object(frappe, "db", Mock()) as db, patch.object(solde, "dernier_solde", return_value=ancre) as lire, \
+                patch.object(solde, "solde_erpnext", return_value=300) as erp, \
+                patch.object(solde, "flux_registre", return_value={"mouvements": 2, "net": -150}) as flux:
+            db.sql.side_effect = [[(date(2026, 12, 1), fin)], [(0, 150)], [(0, 0)]] * 3
+            db.get_all.return_value = []
+            exact = solde.decomposition_ecart(fin)
+            self.assertEqual(exact["ecart"], 200)
+            self.assertNotIn("solde_calcule", exact["source_solde"])
+            flux.assert_not_called()
+            ancre.date_solde = date(2026, 12, 30)
+            estime = solde.decomposition_ecart(fin)
+            flux.assert_called_once_with(date_min=date(2026, 12, 29), date_max=fin)
+            erp.assert_called_with(fin)
+            self.assertEqual(estime["source_solde"]["solde_calcule"], 350)
+            self.assertEqual(estime["source_solde"]["date_capture"], "2026-12-30")
+            self.assertEqual((estime["ecart"], estime["inexplique"]), (50, -200))
+            lire.return_value = None
+            sans = solde.decomposition_ecart(fin)
+            self.assertIsNone(sans["ecart"])
+            self.assertIsNone(sans["inexplique"])
+
+    def test_derniere_capture_bornee_et_ancienne_sans_date_operation(self):
+        fin = date(2026, 12, 31)
+        ancre = frappe._dict(name="S", solde_banque=123, date_solde=date(2026, 12, 30))
+        with patch.object(frappe, "db", Mock()) as db:
+            db.get_all.side_effect = [[ancre], [], []]
+            estime = solde.solde_derive(fin)
+            filtre = db.get_all.call_args_list[0].kwargs["filters"]
+            self.assertEqual(filtre["date_solde"], ["<=", fin])
+            self.assertEqual(filtre["capture_datetime"], ["<", date(2027, 1, 1)])
+            self.assertEqual(db.get_all.call_args.kwargs["filters"]["date"], ["<=", fin])
+            self.assertEqual(estime["ancre"], "date_solde")
+            self.assertEqual(estime["solde_calcule"], 123)
+            ancre.derniere_operation = date(2027, 1, 2)
+            self.assertIsNone(solde.solde_derive(fin, ancre=ancre))
+
     def test_les_banques_ne_partagent_ni_paire_ni_piece(self):
         debit = dict(self.debit, banque="BIAT", cle="b1")
         credit = dict(self.credit, banque="BIAT", cle="b2")

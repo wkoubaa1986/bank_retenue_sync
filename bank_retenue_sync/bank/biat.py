@@ -179,13 +179,16 @@ def classer_ligne(ligne: dict, contexte: dict) -> dict:
            "groupe": None, "statut": STATUT_A_VERIFIER, "raison": "", "document_type": None,
            "document_name": None, "montant_document": 0.0, "ecart": 0.0}
     autre = (contexte.get("annulations_cb") or {}).get(out["cle"])
-    if ligne.get("arbitrage_cb"):
-        out["arbitrage_cb"] = registry.arbitrage_cb(ligne)
-    if autre or (sens == "Credit" and rules.is_reglement_cb(ligne)):
+    if choix := registry.arbitrage_cb(ligne):
+        out["arbitrage_cb"] = choix
+    if autre or (rules.is_reglement_cb(ligne) and (sens == "Credit" or out.get("arbitrage_cb"))):
         from bank_retenue_sync.bank import classify as C
 
         ctx = contexte.get("contexte_cb") or C.LinkContext()
         carte = C.classify_one(dict(ligne, banque=BANQUE, cle=out["cle"]), ctx, autre_cb=autre)
+        if sens == "Debit" and not autre and not carte.document_name and out["arbitrage_cb"]["decision"] == "separer":
+            carte.statut = STATUT_A_VERIFIER
+            carte.raison = "Débit de carte séparé du crédit. Vérifiez la dépense et sa référence sur le compte BIAT."
         return {k: getattr(carte, k) for k in out}
     tpe = (contexte.get("tpe") or {}).get(out["cle"])
     if tpe:

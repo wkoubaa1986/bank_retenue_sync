@@ -254,7 +254,7 @@ class IdentificationBancaire {
       this._rattacher($(e.currentTarget).attr("data-rattacher"))
     );
     this.$root.on("click", "[data-arbitrer-cb]", (e) =>
-      this._arbitrer_cb(e.currentTarget.dataset.arbitrerCb, e.currentTarget.dataset.decision)
+      this._arbitrer_cb(e.currentTarget.dataset.arbitrerCb, e.currentTarget.dataset.decision, e.currentTarget.dataset.autre)
     );
     this.$root.on("click", "[data-detacher]", (e) =>
       this._detacher($(e.currentTarget).attr("data-detacher"), e.currentTarget.hasAttribute("data-traite"))
@@ -1178,16 +1178,25 @@ class IdentificationBancaire {
         <div style="margin:6px 0">${montants}</div>
         ${frais(r)}
         ${compta(r)}
+        ${choisir && r.banque === "Zitouna" && r.ecriture && r.statut_ecriture != null
+          ? `<button type="button" class="btn btn-default btn-sm" data-defaire-tpe="${esc(r.name)}">
+              ${r.statut_ecriture === 2 ? "Rechoisir les paiements" : "Défaire le rapprochement"}</button>` : ""}
         ${r.a_signaler ? `<div class="small" style="color:${ROUGE};white-space:pre-line">${esc(r.a_signaler)}</div>` : ""}
         ${(r.transactions || []).map((t) => transaction(t, r)).join("")}
         <div class="small" style="margin-top:6px">${pieces}</div>
       </details>`;
     };
-    const sans = (m.sans_releve || []).map((p) => `<div style="padding:6px 0;border-top:1px solid var(--border-color)">
+    const sans = ["inconnue", "BIAT"].map((banque) => {
+      const paiements = (m.sans_releve || []).filter((p) => (p.banque || "inconnue") === banque);
+      if (!paiements.length) return "";
+      return `<details data-banque-tpe="${banque}" style="padding:10px 0;margin-bottom:10px">
+        <summary style="cursor:pointer"><b>${paiements.length} paiement(s) en attente de remise</b> · ${banque === "BIAT" ? "BIAT" : "banque inconnue"}</summary>
+        ${paiements.map((p) => `<div style="padding:6px 0;border-top:1px solid var(--border-color)">
         <b>${nb(p.montant)}</b> · ${jour(p.date)} · <a href="/app/payment-entry/${encodeURIComponent(p.name)}" target="_blank">${esc(p.client || p.name)}</a>
         <div class="text-muted small">Encaissé en caisse · ${esc(p.name)} · ${esc(p.reference || "—")}</div>
         ${p.jours > 7 ? `<div class="small" style="color:${ROUGE}">⚠ ${__("saisi il y a {0} jours et toujours absent des relevés de la banque : à vérifier", [p.jours])}</div>` : ""}
-      </div>`).join("");
+      </div>`).join("")}</details>`;
+    }).join("");
     const lu = m.collecte
       ? `<div class="small" style="margin-bottom:8px;color:${m.collecte.erreur ? ROUGE : VERT}">${m.collecte.erreur
           ? "✖ " + __("Courriels non lus : {0}", [esc(m.collecte.erreur)])
@@ -1195,13 +1204,14 @@ class IdentificationBancaire {
       : "";
     const propositions = m.propositions || [];
     const choisir = frappe.user.has_role("System Manager") || frappe.user.has_role("Accounts Manager");
+    const reprises = propositions.map((r) => r.reprise).filter(Boolean);
     const proposition = (r, i) => {
       const editable = choisir && !r.bloquee && r.candidats.length;
       const candidats = r.candidats.map((p, index) => `<label style="display:block;padding:9px 0;border-top:1px solid var(--border-color)">
         ${editable ? `<input type="checkbox" value="${index}" ${r.choix.includes(p.name) ? "checked" : ""}>` : ""}
         <b>${nb(p.montant)} DT</b> · ${jour(p.date)} · ${esc(p.client || p.name)}
         <div class="small text-muted">${esc(p.name)} · ${esc(p.reference || "—")}</div></label>`).join("");
-      return `<details data-banque-tpe="Zitouna" data-proposition="${i}" data-remise-carte="${esc(r.cle)}"
+      return `<details data-banque-tpe="Zitouna" data-proposition="${i}" data-remise-carte="${esc(r.reprise || r.cle)}" data-mouvement-tpe="${esc(r.cle)}"
         style="border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;margin-bottom:10px">
         <summary style="cursor:pointer"><b>Zitouna · ${nb(r.brut)} DT</b> · ${jour(r.date)}
           <div>${pastille(r.choix.length ? "Somme unique" : "À vérifier", ORANGE)} ${esc(r.reference)}</div>
@@ -1236,9 +1246,8 @@ class IdentificationBancaire {
         </select>
       </label>
       ${propositions.map(proposition).join("")}
-      ${sans ? `<details data-banque-tpe="inconnue" style="padding:10px 0;margin-bottom:10px">
-        <summary style="cursor:pointer"><b>${m.sans_releve.length} paiement(s) en attente de remise</b> · banque inconnue</summary>${sans}</details>` : ""}
-      ${(m.remises || []).map(remise).join("")}
+      ${sans}
+      ${(m.remises || []).filter((r) => !reprises.includes(r.name)).map(remise).join("")}
       <p class="text-muted" data-vide>Aucune remise ni paiement dans cette sélection.</p>
       ${m.suite ? '<button class="btn btn-default btn-sm" data-suite-tpe>Voir les remises précédentes</button>' : ""}
     </div>`);
@@ -1251,6 +1260,27 @@ class IdentificationBancaire {
       d.$body.find("[data-vide]").toggle(!$visibles.length);
     }).trigger("change");
     d.$body.find("[data-suite-tpe]").on("click", () => this._cartes_biat(false, null, m.suite, $filtre.val()));
+    const actualiserCartes = (cle = null) => {
+      this.load();
+      this._load_solde();
+      this._load_solde_biat();
+      this._cartes_biat(false, cle, limite, $filtre.val());
+    };
+    d.$body.find("[data-defaire-tpe]").on("click", (e) => {
+      const r = m.remises.find((x) => x.name === e.currentTarget.dataset.defaireTpe);
+      const effet = r.statut_ecriture === 2 ? __("L’écriture est déjà annulée.")
+        : r.soumise ? __("L’écriture entière sera annulée.") : __("Le brouillon sera supprimé.");
+      frappe.confirm(`${esc(r.name)} · ${nb(r.brut)} DT · ${esc(r.ecriture)}<br>${effet}
+        Libérer les ${r.nombre} paiement(s) et reprendre cette remise manuellement ?`, async () => {
+        let cle;
+        try {
+          const appel = await frappe.call({ method: this._m("defaire_remise_zitouna"), type: "POST", freeze: true,
+            args: { remise: r.name, ecriture: r.ecriture, statut: r.statut_ecriture } });
+          cle = appel.message.cle;
+        } catch { /* Frappe affiche le refus du serveur. */ }
+        actualiserCartes(cle);
+      });
+    });
     d.$body.find("[data-proposition]").each((_, el) => {
       const r = propositions[el.dataset.proposition], $bloc = $(el);
       const selection = () => $bloc.find("input:checked").toArray().map((c) => r.candidats[c.value]);
@@ -1265,12 +1295,12 @@ class IdentificationBancaire {
         const noms = selection().map((p) => p.name);
         frappe.confirm(__("Rapprocher {0} paiement(s) de la remise Zitouna {1} et créer l’écriture de {2} DT ? Elle sera soumise si la soumission automatique est activée.",
           [noms.length, esc(r.reference), nb(r.brut)]), async () => {
-          const appel = await frappe.call({ method: this._m("choisir_remise_zitouna"), type: "POST", freeze: true,
-            args: { cle: r.cle, paiements: JSON.stringify(noms) } });
-          frappe.show_alert({ message: appel.message.soumise ? __("Écriture soumise") : __("Écriture créée en brouillon"), indicator: "green" });
-          this.load();
-          this._load_solde();
-          this._cartes_biat(false, null, limite, $filtre.val());
+          try {
+            const appel = await frappe.call({ method: this._m("choisir_remise_zitouna"), type: "POST", freeze: true,
+              args: { cle: r.cle, paiements: JSON.stringify(noms) } });
+            frappe.show_alert({ message: appel.message.soumise ? __("Écriture soumise") : __("Écriture créée en brouillon"), indicator: "green" });
+          } catch { /* Frappe affiche le refus du serveur. */ }
+          actualiserCartes();
         });
       });
     });
@@ -1315,6 +1345,7 @@ class IdentificationBancaire {
     if (relire) {
       // Le relevé BIAT vient d'être reclassé avec les remises nouvelles : le tableau et le bandeau suivent.
       this.load();
+      this._load_solde();
       this._load_solde_biat();
     }
   }
@@ -1558,6 +1589,19 @@ class IdentificationBancaire {
           d.periode[1]
         )}`
       : "";
+    const source = d.source_solde;
+    const estime = source && source.solde_calcule != null;
+    const jour = (v) => esc(frappe.datetime.str_to_user(v));
+    const origine = !source ? __("Aucune capture disponible à cette date ou avant.")
+      : estime ? `<b>Solde estimé au ${jour(source.date_comparaison)}</b> · ${nb(source.solde_calcule)} DT.
+          Capture du ${jour(source.date_capture)} (${nb(source.solde_capture)} DT),
+          puis ${source.mouvements_ajoutes} mouvement(s) du registre après le ${jour(source.operations_incluses_jusqu_au)}
+          (${signe(source.net_ajoute)} DT). Solde ERPNext au même jour · ${nb(source.erpnext)} DT.
+          ${source.ancre === "date_solde" ? "Dernière opération inconnue, calcul depuis la date du solde." : ""}
+          ${source.registre_asof ? "Dernier mouvement enregistré le " + jour(source.registre_asof) + "." : ""}
+          À confirmer sur le relevé bancaire.`
+      : `Solde bancaire de la capture du ${jour(source.date_capture)} · ${nb(source.solde_capture)} DT.
+          Solde ERPNext au ${jour(source.date_comparaison)} · ${nb(source.erpnext)} DT.`;
 
     new frappe.ui.Dialog({
       title: __("D'où vient l'écart ?"),
@@ -1570,13 +1614,14 @@ class IdentificationBancaire {
           <p style="color:var(--text-muted)">Comparaison des flux réellement enregistrés de part
           et d'autre, ${esc(per)}. L'<b>effet</b> indique de combien l'écart bougera une fois le
           poste comptabilisé.</p>
+          <p>${origine}</p>
           <table class="table table-bordered" style="font-size:12px">
             <thead><tr><th>Poste</th><th style="text-align:right">Banque</th>
               <th style="text-align:right">ERPNext</th><th style="text-align:right">Manque</th>
               <th style="text-align:right">Effet sur l'écart</th></tr></thead>
             <tbody>${postes}</tbody>
             <tfoot>
-              <tr><th colspan="4">Écart constaté</th>
+              <tr><th colspan="4">${estime ? "Écart estimé" : "Écart constaté"}</th>
                   <th style="text-align:right">${d.ecart == null ? __("Sans relevé à cette date") : nb(d.ecart)}</th></tr>
               <tr><th colspan="4">Effet attendu des postes ci-dessus</th>
                   <th style="text-align:right">${signe(d.effet_attendu)}</th></tr>
@@ -2018,7 +2063,7 @@ class IdentificationBancaire {
       ? `<span style="color:var(--text-muted)">${esc(r.document_type)}</span>${doc_badge}`
       : "";
     const groupe = ib_carte_annulee(r)
-      ? `<div><span class="indicator-pill ${r.statut === "Identifie" ? "green" : "orange"}">${__("Paiement annulé")}</span></div>`
+      ? `<div style="display:flex;margin-top:6px"><span class="indicator-pill ${r.statut === "Identifie" ? "green" : "orange"}">${__("Paiement annulé")}</span></div>`
       : r.groupe
       ? `<div class="ib-groupe" data-groupe="${esc(r.groupe)}">${esc(r.groupe)}</div>`
       : "";
@@ -2057,8 +2102,10 @@ class IdentificationBancaire {
     const texte = r.raison || r.ignore_motif || "";
     if (r.arbitrage_cb) {
       const a = r.arbitrage_cb;
+      if (a.decision === "invalide") return esc(texte);
       const choix = a.decision === "separer" ? __("Lignes séparées") : __("Annulation confirmée");
-      return `${esc(texte)}<div class="text-muted">${choix} · ${esc(a.par)} · ${esc(a.le)}<br>${esc(a.motif)}</div>`;
+      const date = a.le ? frappe.datetime.str_to_user(a.le.split(".")[0]) : "";
+      return `${esc(texte)}<div class="text-muted">${choix} · ${esc(a.par || "")} · ${esc(date)}<br>${esc(a.motif || "")}</div>`;
     }
     if (!/impay/i.test(texte)) return esc(texte);
     // « … : chèque 4000608 de CFP (3800.982) revenu impayé, … » → tête + détail
@@ -2112,8 +2159,13 @@ class IdentificationBancaire {
     const b = [];
     if (!r.ignore_manuel && r.autre_cb) {
       const decision = (r.arbitrage_cb || {}).decision;
-      if (decision !== "confirmer" || r.statut === "A verifier") {
-        b.push(`<button data-arbitrer-cb="${esc(r.cle)}" data-decision="confirmer">${__("Confirmer l’annulation")}</button>`);
+      if (decision === "separer" || r.statut === "A verifier") {
+        for (const choix of r.choix_cb || []) {
+          const libelle = r.choix_cb.length > 1
+            ? `Réunir avec le débit du ${frappe.datetime.str_to_user(choix.date)} · ${choix.cle}`
+            : __("Confirmer l’annulation");
+          b.push(`<button data-arbitrer-cb="${esc(r.cle)}" data-decision="confirmer" data-autre="${esc(choix.cle)}">${esc(libelle)}</button>`);
+        }
       }
       if (decision !== "separer") {
         b.push(`<button data-arbitrer-cb="${esc(r.cle)}" data-decision="separer">${__("Séparer les lignes")}</button>`);
@@ -2400,10 +2452,12 @@ class IdentificationBancaire {
     );
   }
 
-  _arbitrer_cb(cle, decision) {
+  _arbitrer_cb(cle, decision, autre) {
     const ligne = this._data.rows.find((r) => r.cle === cle);
     if (!ligne || !ligne.autre_cb) return;
     const confirmer = decision === "confirmer";
+    const choix = (ligne.choix_cb || []).find((c) => c.cle === (autre || ligne.autre_cb));
+    if (confirmer && !choix) return;
     const esc = frappe.utils.escape_html;
     const titre = confirmer ? __("Confirmer l’annulation") : __("Séparer les lignes");
     const effet = confirmer
@@ -2413,19 +2467,24 @@ class IdentificationBancaire {
       title: titre,
       fields: [
         { fieldtype: "HTML", options: `<p><b>${esc(ligne.reference)} · ${this._money(ligne.montant)}</b></p>
+          ${confirmer ? `<p>Autre ligne du ${esc(frappe.datetime.str_to_user(choix.date))} · ${esc(choix.operation)} · ${esc(choix.cle)}</p>
+            <p>Pièces à contrôler séparément · <b>${esc(choix.pieces.join(", ") || "Aucune")}</b></p>` : ""}
           <p>${esc(ligne.raison || "")}</p><p>${effet} ${__("Aucune écriture ni aucun lien ne sera modifié.")}</p>` },
         { fieldname: "motif", fieldtype: "Small Text", label: __("Motif de la décision"), reqd: 1 },
       ],
       primary_action_label: titre,
       primary_action: async ({ motif }) => {
-        await frappe.call({
-          method: this._m("arbitrer_annulation_cb"), type: "POST", freeze: true,
-          args: { cle, autre: ligne.autre_cb, decision, motif, precedent: (ligne.arbitrage_cb || {}).le || "" },
+        const args = { cle, autre: ligne.autre_cb, decision, motif, precedent: (ligne.arbitrage_cb || {}).le || "" };
+        if (confirmer) Object.assign(args, {
+          autre: choix.cle, precedent_autre: choix.precedent, pieces_vues: JSON.stringify(choix.pieces),
         });
         d.hide();
-        this.load();
-        if (this._autre_banque()) this._load_solde_biat();
-        else this._load_solde();
+        try {
+          await frappe.call({ method: this._m("arbitrer_annulation_cb"), type: "POST", freeze: true, args });
+        } catch { /* Frappe affiche déjà le motif du refus, notamment en HTTP 417. */ }
+        await this.load();
+        if (this._autre_banque()) await this._load_solde_biat();
+        else await this._load_solde();
       },
     });
     d.show();
