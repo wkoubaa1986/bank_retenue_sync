@@ -431,4 +431,7 @@ DONNEES = {'2025': {'stock_initial': [{'item_code': 'Acc001-A', 'qty': 46.0, 'va
                               {'vers': 'OsI-3000GPD', 'valeur': 1940.168},
                               {'vers': 'OsI-Bi-800 GPD', 'valeur': 2703.176},
                               {'vers': 'S-D', 'valeur': 1.105},
-                              {'vers': 'TD-3/4', 'valeur': 6.697}]}}
+                              {'vers': 'TD-3/4', 'valeur': 6.697},
+                              {'inventaire': 'MAT-RECO-2026-00146', 'choix': 'ecart'},
+                              {'inventaire': 'MAT-RECO-2026-00196', 'choix': 'ecart'},
+                              {'inventaire': 'MAT-RECO-2026-00008', 'choix': 'ecart'}]}}
