@@ -532,7 +532,9 @@ class BilanAnnuel {
         <span class="text-muted">${ba_esc(l.nom)}</span></td>${q(l.qty_initiale)}${q(l.qty_entree)}
         <td class="${ba_nul(l.qty_transfo) ? "zero" : ""}">${ba_nul(l.qty_transfo) ? "–" : (l.qty_transfo > 0 ? "+ " : "− ") + ba_qte(Math.abs(l.qty_transfo))}</td>${q(l.qty_sortie)}
         ${q(l.qty_finale, l.qty_finale < 0 ? "alerte" : "")}
-        <td class="${l.cout_moyen == null ? "alerte" : ""}">${l.cout_moyen == null ? __("sans valeur") : ba_dt(l.cout_moyen)}</td>
+        ${l.cout_moyen != null ? `<td>${ba_dt(l.cout_moyen)}</td>`
+          : (l.alertes || []).includes("sans_valeur") ? `<td class="alerte">${__("sans valeur")}</td>`
+          : `<td class="zero" title="${__("Plus rien en stock : tout a été transformé en un autre article, la valeur est passée à cet article.")}">–</td>`}
         ${ba_td(l.valeur_initiale)}${ba_td(l.valeur_entree)}${ba_td(l.cout_sorties)}${ba_td(l.valeur_finale)}</tr>`).join("")
         || `<tr><td colspan="11" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table></div>
       ${ls.length > vues.length ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="plus">
