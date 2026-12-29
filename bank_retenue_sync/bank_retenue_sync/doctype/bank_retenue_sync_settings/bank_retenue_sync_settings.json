@@ -70,6 +70,8 @@
   "tej_emis_type_operation",
   "column_break_tej_emis",
   "tej_emis_operation",
+  "section_retenues_recurrentes",
+  "retenues_recurrentes",
   "section_rapprochement_client",
   "tolerance_ecart_montant",
   "column_break_rapprochement",
@@ -529,6 +531,19 @@
    "options": "Montants égaux ou supérieurs à 1.000 D y compris la TVA au titre des acquisitions des marchandises, matériel équipements et de services, auprès des personnes physiques et des peronnes morales soumis à l'IS au taux de 15%\nMontants égaux ou supérieurs à 1.000 D y compris la TVA au titre des acquisitions des marchandises, matériel équipements et de services, auprès des personnes physiques et des peronnes morales soumis à l'IS au taux autres que 15% et 10%\nMontants égaux ou supérieurs à 1.000 D y compris la TVA au titre des acquisitions des marchandises, matériel équipements et de services auprès des personnes physiques bénéficiant de la déduction de 2/3 et des peronnes morales soumis à l'IS au taux de 10%"
   },
   {
+   "fieldname": "section_retenues_recurrentes",
+   "fieldtype": "Section Break",
+   "label": "Retenues récurrentes : loyer, honoraires",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "retenues_recurrentes",
+   "fieldtype": "Table",
+   "label": "Retenues récurrentes",
+   "options": "BRS Retenue Recurrente",
+   "description": "Dès que le virement est identifié à la banque, le certificat est préparé dans la file TEJ, calculé sur le montant réellement viré (loyer) ou sur la note (honoraires). Rien ne part sur le portail sans le geste d’émission."
+  },
+  {
    "fieldname": "section_rapprochement_client",
    "fieldtype": "Section Break",
    "label": "Rapprochement client",
@@ -716,7 +731,7 @@
  ],
  "issingle": 1,
  "links": [],
- "modified": "2026-12-26 14:40:00.000000",
+ "modified": "2026-12-29 22:30:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "Bank Retenue Sync Settings",

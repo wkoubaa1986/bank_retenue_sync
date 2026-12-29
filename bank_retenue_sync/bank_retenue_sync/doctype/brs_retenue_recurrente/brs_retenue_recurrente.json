@@ -1,0 +1,141 @@
+{
+ "actions": [],
+ "creation": "2026-12-29 22:30:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "nature",
+  "actif",
+  "motif_virement",
+  "beneficiaire_nom",
+  "identifiant",
+  "type_identifiant",
+  "column_break_calcul",
+  "taux",
+  "prise_en_charge",
+  "saisie_tej",
+  "depuis",
+  "arrieres_depuis",
+  "section_tej",
+  "tej_type_operation",
+  "tej_operation"
+ ],
+ "fields": [
+  {
+   "fieldname": "nature",
+   "fieldtype": "Select",
+   "label": "Nature",
+   "options": "Loyer\nHonoraires",
+   "reqd": 1,
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "actif",
+   "fieldtype": "Check",
+   "label": "Actif",
+   "default": "1",
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "motif_virement",
+   "fieldtype": "Data",
+   "label": "Texte du virement à la banque",
+   "in_list_view": 1,
+   "columns": 2,
+   "description": "Un morceau du libellé bancaire qui désigne ce virement, par exemple le nom du bénéficiaire tel que la banque l’écrit. Sans ce texte, la règle ne reconnaît aucun virement."
+  },
+  {
+   "fieldname": "beneficiaire_nom",
+   "fieldtype": "Data",
+   "label": "Bénéficiaire du certificat",
+   "in_list_view": 1,
+   "columns": 2,
+   "description": "La personne au nom de qui le certificat est émis. Ce n’est pas toujours celle qui reçoit le virement."
+  },
+  {
+   "fieldname": "identifiant",
+   "fieldtype": "Data",
+   "label": "Identifiant du bénéficiaire sur TEJ",
+   "in_list_view": 1,
+   "columns": 2,
+   "description": "Tel qu’il figure sur un certificat déjà émis pour lui."
+  },
+  {
+   "fieldname": "type_identifiant",
+   "fieldtype": "Data",
+   "label": "Type d’identifiant (libellé du portail)",
+   "default": "Matricule fiscal"
+  },
+  {
+   "fieldname": "column_break_calcul",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "taux",
+   "fieldtype": "Float",
+   "label": "Taux de retenue (%)",
+   "precision": "3",
+   "in_list_view": 1,
+   "columns": 1,
+   "description": "Loyer : 10. Honoraires : 3. La retenue se calcule sur le montant réel de chaque virement ou de chaque note."
+  },
+  {
+   "fieldname": "prise_en_charge",
+   "fieldtype": "Check",
+   "label": "Retenue prise en charge par la société",
+   "description": "Coché : le bénéficiaire reçoit tout le virement et la base déclarée est le virement remonté (viré ÷ (1 − taux)). Décoché : la retenue est déduite du virement."
+  },
+  {
+   "fieldname": "saisie_tej",
+   "fieldtype": "Select",
+   "label": "Montant tapé sur le portail",
+   "options": "Montant brut\nMontant viré",
+   "default": "Montant brut",
+   "description": "Ne sert que si la retenue est prise en charge. « Montant brut » : la base remontée. « Montant viré » : si le portail remonte lui-même le montant. La répétition à blanc refuse l’envoi quand la retenue calculée par le portail n’est pas celle attendue."
+  },
+  {
+   "fieldname": "depuis",
+   "fieldtype": "Date",
+   "label": "Certificats pour les virements à partir du",
+   "description": "Les virements antérieurs ont déjà leur certificat, saisi à la main : ils ne sont pas reproposés."
+  },
+  {
+   "fieldname": "arrieres_depuis",
+   "fieldtype": "Date",
+   "label": "Retenues à reprendre : notes à partir du",
+   "description": "Honoraires seulement. Une note payée en entier depuis cette date laisse sa retenue à reprendre sur un virement suivant."
+  },
+  {
+   "fieldname": "section_tej",
+   "fieldtype": "Section Break",
+   "label": "Libellés du portail TEJ"
+  },
+  {
+   "fieldname": "tej_type_operation",
+   "fieldtype": "Data",
+   "label": "TEJ — Type d’opération",
+   "description": "Un morceau non ambigu du libellé de la liste « Type d’opération »."
+  },
+  {
+   "fieldname": "tej_operation",
+   "fieldtype": "Small Text",
+   "label": "TEJ — Opération",
+   "description": "Un morceau non ambigu du libellé de la liste « Opération ». C’est ce choix qui fixe le taux sur le portail."
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-29 22:30:00.000000",
+ "modified_by": "Administrator",
+ "module": "Bank Retenue Sync",
+ "name": "BRS Retenue Recurrente",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

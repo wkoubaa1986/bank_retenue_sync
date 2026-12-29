@@ -34,6 +34,7 @@ from frappe.utils import flt, getdate
 from bank_retenue_sync.achat import regles
 from bank_retenue_sync.achat import retenue_depense as R
 from bank_retenue_sync.tej import depot as M_depot
+from bank_retenue_sync.tej import recurrentes as REC
 
 DOCTYPE = "BRS Retenue Achat A Emettre"
 DEPUIS = "2026-09-01"
@@ -45,6 +46,9 @@ _FACTURE = re.compile(r"Facture n°\s*(\S+)")
 
 #: Les écritures créées par les flux automatiques : jamais de retenue à déclarer dessus.
 PREFIXES_EXCLUS = ("Facture Total", "Facture Aramex", "Frais bancaire", "Dépense à payer —")
+#: La note du comptable : elle porte une retenue, mais son certificat se prépare au VIREMENT
+#: (retenues récurrentes) dès qu'une règle « Honoraires » est active.
+PREFIXE_HONORAIRES = "Note d'honoraire comptable"
 
 
 def _nombre(txt):
@@ -90,7 +94,9 @@ def candidates(depuis=None, journal_entry=None) -> list:
              AND jea.account = %s AND jea.credit > 0""" + une + """
            GROUP BY je.name""",
         (getdate(depuis), R.compte()) + ((journal_entry,) if journal_entry else ()), as_dict=True)
-    return [l for l in lignes if not exclue(l.cheque_no)]
+    honoraires = honoraires_exclus()
+    return [l for l in lignes if not exclue(l.cheque_no)
+            and not (honoraires and (l.cheque_no or "").startswith(PREFIXE_HONORAIRES))]
 
 
 def rapatrier_certificats() -> int:
@@ -135,6 +141,11 @@ def synchroniser(depuis=None) -> dict:
     # certifiee ne doit pas etre reproposee a l'emission le temps d'une boucle.
     rapatries = rapatrier_certificats()
     crees, revus = 0, 0
+    # Les virements récurrents d'abord : leur ligne porte une nature, et `_remplir` n'y touche plus.
+    for c in mouvements_recurrents():
+        fait = _remplir_recurrente(c)
+        crees += fait == "creee"
+        revus += fait == "revue"
     for c in candidates(depuis):
         fait = _remplir(c)
         crees += fait == "creee"
@@ -160,6 +171,8 @@ def _remplir(c, supplier=None):
     if frappe.db.exists(DOCTYPE, c.name):
         doc = frappe.get_doc(DOCTYPE, c.name)
         if doc.statut == "Émis":
+            return None
+        if _recurrente(doc):               # un loyer, des honoraires : leur ligne vient du virement
             return None
         fait = "revue"
     else:
@@ -203,7 +216,12 @@ def _matricule(supplier):
 
 def _reetat(doc):
     """Remet matricule, manques et statut d'accord avec la réalité. -> la liste des manques."""
-    doc.matricule = _matricule(doc.supplier)
+    if _recurrente(doc):
+        # L'identifiant vit dans les Réglages : il a pu y être complété depuis la dernière lecture.
+        regle = REC.regle(doc.nature) or {}
+        doc.matricule = REC.identifiant_compact(regle.get("identifiant")) or doc.matricule
+    else:
+        doc.matricule = _matricule(doc.supplier)
     manques = _manques(doc)
     note = " · ".join(manques)
     statut = doc.statut if doc.statut in ("Émis", "Ignoré") else (
@@ -219,6 +237,8 @@ def _reetat(doc):
 
 def _manques(doc) -> list:
     """Ce qui empêche encore d'émettre. C'est cette liste que l'écran affiche."""
+    if _recurrente(doc):
+        return _manques_recurrente(doc)
     manques = []
     if not doc.supplier:
         manques.append(_("fournisseur non rattaché (« {0} »)")
@@ -230,6 +250,185 @@ def _manques(doc) -> list:
     if flt(doc.retenue) <= 0:
         manques.append(_("aucune retenue sur cette pièce"))
     return manques
+
+
+# ------------------------------------------------------------------ retenues récurrentes
+
+
+def honoraires_exclus() -> bool:
+    """Les notes d'honoraires sortent-elles de la file des dépenses de caisse ? Oui dès qu'une
+    règle « Honoraires » est active : leur ligne vient alors du VIREMENT identifié, pas de
+    l'écriture en attente — que le règlement supprime et recrée sous un autre nom."""
+    return bool(REC.regle(REC.HONORAIRES))
+
+
+def mouvements_recurrents(regles_actives=None, journal_entry=None) -> list:
+    """Les virements IDENTIFIÉS à la banque qui relèvent d'une retenue récurrente.
+    -> [{regle, document_name, date, debit, operation, user_remark, total_debit}].
+
+    ⚠️ LE DÉCLENCHEUR EST LE VIREMENT, PAS L'ÉCRITURE (demande utilisateur 29/12/2026 : « après
+    identification du virement »). Un loyer comptabilisé d'avance ou une note en attente ne
+    préparent rien : la date du certificat est celle où l'argent est parti, et c'est le relevé
+    qui la donne. Une écriture, une ligne : le premier virement qui la désigne.
+    """
+    # Entre le déploiement et la migration, la file n'a pas encore sa colonne « nature » : rien.
+    if not frappe.db.has_column(DOCTYPE, "nature"):
+        return []
+    regles_actives = REC.regles() if regles_actives is None else regles_actives
+    if not regles_actives or not frappe.db.exists("DocType", "BRS Bank Movement"):
+        return []
+    depuis = min(str(r.get("depuis") or DEPUIS) for r in regles_actives)
+    une = " AND m.document_name = %s" if journal_entry else ""
+    lignes = frappe.db.sql(
+        """SELECT m.name AS mouvement, m.date, m.debit, m.operation, m.document_name,
+                  je.user_remark, je.total_debit
+           FROM `tabBRS Bank Movement` m
+           INNER JOIN `tabJournal Entry` je ON je.name = m.document_name AND je.docstatus = 1
+           WHERE m.document_type = 'Journal Entry' AND m.statut = 'Identifie' AND m.debit > 0
+             AND m.date >= %s""" + une + """
+           ORDER BY m.date, m.name""",
+        (getdate(depuis),) + ((journal_entry,) if journal_entry else ()), as_dict=True)
+    out, vues = [], set()
+    for l in lignes:
+        regle = REC.regle_du_virement(l.operation, regles_actives)
+        if not regle or l.document_name in vues:
+            continue
+        if str(l.date) < str(regle.get("depuis") or DEPUIS):
+            continue
+        vues.add(l.document_name)
+        out.append(dict(l, regle=regle))
+    return out
+
+
+def calcul_recurrent(regle: dict, vire, lignes_ecriture, total_debit) -> dict:
+    """L'assiette et la retenue du certificat, sur le montant RÉEL. Fonction pure.
+    -> {assiette, retenue, taux_tva}.
+
+    Loyer : le virement remonté. Honoraires : HT + TVA de la note, lus sur l'écriture — la TVA
+    sur ses comptes de TVA (leur taux est dans leur nom), le total sur son débit. La retenue que
+    l'écriture porte ou non n'entre pas en compte : une note payée en entier doit quand même son
+    certificat."""
+    if regle.get("nature") == REC.LOYER:
+        c = REC.loyer(vire, regle.get("taux"))
+        return {"assiette": c["base"], "retenue": c["retenue"], "taux_tva": 0}
+    tva, taux_tva, plus_grosse = 0.0, 0.0, 0.0
+    for a in lignes_ecriture or []:
+        compte = a.get("account") or ""
+        if not porte_une_base_de_tva(compte):
+            continue
+        montant = flt(a.get("debit")) - flt(a.get("credit"))
+        tva += montant
+        if abs(montant) > plus_grosse:
+            plus_grosse, taux_tva = abs(montant), flt(regles.taux_tva_du_compte(compte))
+    c = REC.honoraire(total_debit, tva, taux_tva or 19.0, regle.get("taux"))
+    return {"assiette": c["assiette"], "retenue": c["retenue"], "taux_tva": taux_tva}
+
+
+def _remplir_recurrente(c) -> str | None:
+    """Crée ou remet à jour la ligne du virement récurrent `c`. Jamais une ligne émise.
+    Reprend la ligne qu'une dépense de caisse aurait posée sur la même écriture."""
+    regle = c["regle"]
+    if frappe.db.exists(DOCTYPE, c["document_name"]):
+        doc = frappe.get_doc(DOCTYPE, c["document_name"])
+        if doc.statut == "Émis":
+            return None
+        fait = "revue"
+    else:
+        doc = frappe.new_doc(DOCTYPE)
+        doc.journal_entry = c["document_name"]
+        fait = "creee"
+    lignes = frappe.get_all("Journal Entry Account", filters={"parent": c["document_name"]},
+                            fields=["account", "debit", "credit"])
+    calcul = calcul_recurrent(regle, c["debit"], lignes, c["total_debit"])
+    doc.nature = regle["nature"]
+    doc.date_piece = c["date"]
+    doc.montant_ttc = calcul["assiette"]
+    doc.retenue = calcul["retenue"]
+    doc.fournisseur_lu = regle.get("beneficiaire_nom") or ""
+    doc.supplier = None
+    doc.matricule = REC.identifiant_compact(regle.get("identifiant"))
+    doc.numero_facture = doc.numero_facture or lire_piece(c.get("user_remark"))["numero_facture"]
+    manques = _manques(doc)
+    doc.note = " · ".join(manques)
+    if doc.statut != "Ignoré":
+        doc.statut = "Incomplet" if manques else "À émettre"
+    doc.flags.ignore_permissions = True
+    doc.save()
+    return fait
+
+
+def _recurrente(doc) -> bool:
+    return (getattr(doc, "nature", None) or "") in REC.NATURES
+
+
+def _manques_recurrente(doc) -> list:
+    """Ce qui empêche encore d'émettre le certificat d'un loyer ou d'une note d'honoraires."""
+    manques = []
+    regle = REC.regle(doc.nature)
+    if not regle:
+        manques.append(_("la retenue récurrente « {0} » n'est plus active dans les Réglages")
+                       .format(doc.nature))
+    else:
+        if not REC.identifiant_compact(regle.get("identifiant")):
+            manques.append(_("identifiant TEJ du bénéficiaire non réglé (Réglages, retenues récurrentes)"))
+        if not (regle.get("tej_type_operation") or "").strip() \
+                or not (regle.get("tej_operation") or "").strip():
+            manques.append(_("libellés TEJ du type d'opération et de l'opération non réglés "
+                             "(Réglages, retenues récurrentes)"))
+    if not (doc.numero_facture or "").strip():
+        manques.append(_("n° du reçu du propriétaire manquant") if doc.nature == REC.LOYER
+                       else _("n° de la note d'honoraires manquant"))
+    if flt(doc.retenue) <= 0:
+        manques.append(_("aucune retenue calculée sur ce virement"))
+    return manques
+
+
+def _contexte_recurrent(doc) -> dict:
+    """Le contexte d'émission d'un loyer ou d'une note d'honoraires, dans la forme de `tej.emis`.
+
+    Ce qui diffère d'une dépense de caisse tient en quatre clés que `emis.charge_utile` lit quand
+    elles sont là : le type d'opération, l'opération (elle fixe le taux sur le portail), la prise
+    en charge et le type d'identifiant. La retenue attendue est celle de la ligne : la répétition
+    la compare à ce que le portail calcule, et un libellé mal réglé se voit AVANT tout envoi."""
+    regle = REC.regle(doc.nature) or {}
+    ident = REC.identifiant_compact(regle.get("identifiant") or doc.matricule)
+    manques = _manques_recurrente(doc)
+    if doc.statut == "Émis":
+        manques.append(_("un certificat a déjà été émis pour cette pièce"))
+    if doc.nature == REC.LOYER:
+        vire = round(flt(doc.montant_ttc) - flt(doc.retenue), 3)
+        saisi = vire if (regle.get("prise_en_charge")
+                         and regle.get("saisie_tej") == REC.SAISIE_VIRE) else round(flt(doc.montant_ttc), 3)
+        ht, operations = saisi, [{"montant_ht": saisi, "taux_tva": 0}]
+    else:
+        je = frappe.get_doc("Journal Entry", doc.journal_entry)
+        ht, ventilation = _ht_et_ventilation(je, flt(doc.montant_ttc))
+        operations = ventilation["operations"]
+        if ventilation["manque"]:
+            manques.append(ventilation["manque"])
+    return {
+        "facture": doc.journal_entry,
+        "fournisseur": None,
+        "fournisseur_nom": doc.fournisseur_lu or "",
+        "matricule": ident,
+        "matricule_saisi": ident,
+        "bill_no": doc.numero_facture or "",
+        "date_paiement": str(doc.date_piece or ""),
+        "montant_ht": ht,
+        "operations": operations,
+        "taux_tva": operations[0]["taux_tva"] if len(operations) == 1 else None,
+        "retenue_facture": round(flt(doc.retenue), 3),
+        "piece_type": "Journal Entry",
+        "exercice": getdate(doc.date_piece).year if doc.date_piece else None,
+        "deja_emis": doc.certificat or None,
+        "manques": manques,
+        "email": "", "telephone": "",
+        "nature": doc.nature,
+        "type_operation": (regle.get("tej_type_operation") or "").strip(),
+        "operation": (regle.get("tej_operation") or "").strip(),
+        "prise_en_charge": bool(regle.get("prise_en_charge")),
+        "type_identifiant": regle.get("type_identifiant") or "Matricule fiscal",
+    }
 
 
 # ------------------------------------------------------------------ l'emission
@@ -251,6 +450,8 @@ def contexte(ligne: str) -> dict:
     from bank_retenue_sync.tej import matricule as M
 
     doc = frappe.get_doc(DOCTYPE, ligne)
+    if _recurrente(doc):
+        return _contexte_recurrent(doc)
     je = frappe.get_doc("Journal Entry", doc.journal_entry)
     ht, ventilation = _ht_et_ventilation(je, flt(doc.montant_ttc))
     mat = M.normaliser(doc.matricule or "")
@@ -681,12 +882,20 @@ def etat(journal_entry: str) -> dict:
         return {"concernee": False, "raison": _("écriture introuvable")}
     if je.docstatus != 1:
         return {"concernee": False, "raison": _("l'écriture n'est pas validée")}
-    if exclue(je.cheque_no):
+    recurrents = mouvements_recurrents(journal_entry=journal_entry)
+    if recurrents:
+        _remplir_recurrente(recurrents[0])
+        frappe.db.commit()
+    recurrente = bool(recurrents) or (frappe.db.has_column(DOCTYPE, "nature") and (
+        frappe.db.get_value(DOCTYPE, journal_entry, "nature") or "") in REC.NATURES)
+    if recurrente:
+        pass                                   # loyer, honoraires : c'est le virement qui fait la ligne
+    elif exclue(je.cheque_no):
         return {"concernee": False, "raison": _("écriture d'un flux automatique")}
-    if str(je.posting_date) < DEPUIS:
+    elif str(je.posting_date) < DEPUIS:
         return {"concernee": False,
                 "raison": _("écriture antérieure au {0} : hors du périmètre").format(DEPUIS)}
-    if not any(c.name == journal_entry for c in candidates()):
+    elif not any(c.name == journal_entry for c in candidates()):
         return {"concernee": False, "raison": _("aucune retenue à la source sur cette écriture")}
 
     if not frappe.db.exists(DOCTYPE, journal_entry):
@@ -708,7 +917,7 @@ def etat(journal_entry: str) -> dict:
         # lieu de reproposer le bouton rouge.
         "bloque": bloque,
         "email": ctx.get("email") or "", "telephone": ctx.get("telephone") or "",
-        "concernee": True, "ligne": doc.name, "statut": doc.statut,
+        "concernee": True, "ligne": doc.name, "statut": doc.statut, "nature": getattr(doc, "nature", None) or "",
         "retenue": flt(doc.retenue, 3), "montant_ttc": flt(doc.montant_ttc, 3),
         "fournisseur_lu": doc.fournisseur_lu, "supplier": doc.supplier,
         "matricule": doc.matricule, "numero_facture": doc.numero_facture,
@@ -737,7 +946,7 @@ def completer(journal_entry: str, supplier=None, numero_facture=None,
     doc = frappe.get_doc(DOCTYPE, journal_entry)
     if doc.statut == "Émis":
         frappe.throw(_("Un certificat a déjà été émis pour cette écriture."))
-    if supplier:
+    if supplier and not _recurrente(doc):
         doc.supplier = supplier
         doc.matricule = _matricule(supplier)
     if numero_facture is not None:

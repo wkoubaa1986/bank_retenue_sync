@@ -67,3 +67,5 @@ bank_retenue_sync.patches.recharges_total_decembre_2026
 bank_retenue_sync.patches.virement_raven_destinataire
 # Bilan annuel : stock initial 2025 (etat au 31/12/2024), postes d'import non comptes et valeurs pour le stock saisis sur le dev, puis negatifs combles (29/12/2026).
 bank_retenue_sync.patches.bilan_annuel_saisies_du_dev
+# Retenues recurrentes : regles de depart du loyer et des honoraires du comptable, inactives (29/12/2026).
+bank_retenue_sync.patches.retenues_recurrentes_loyer_honoraires

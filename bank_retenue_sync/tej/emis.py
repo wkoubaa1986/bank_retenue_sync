@@ -379,7 +379,7 @@ def certificats_emis(rafraichir: bool = False) -> list:
     out = []
     for l in lignes[1:]:
         out.append({"numero": str(l[i_num] or "").strip() if i_num is not None else "",
-                    "beneficiaire": matricule.normaliser(l[i_ben]) if i_ben is not None else "",
+                    "beneficiaire": identifiant_tej(l[i_ben]) if i_ben is not None else "",
                     "beneficiaire_nom": str(l[i_nom] or "").strip() if i_nom is not None else "",
                     "retenue": _nombre_tej(l[i_rs]) if i_rs is not None else None,
                     "etat": str(l[i_etat] or "").strip().upper() if i_etat is not None else "",
@@ -458,6 +458,21 @@ def est_aveugle(genere_le, maintenant, marge_minutes: int = FRAICHEUR_EXPORT_MIN
     return (maintenant - genere_le).total_seconds() > marge_minutes * 60
 
 
+def identifiant_tej(valeur):
+    """Le matricule fiscal replié — ou, pour un identifiant SANS lettre clé (un particulier
+    déclaré par un numéro, comme le propriétaire du local), ses chiffres seuls. None sinon.
+
+    Sans ce repli, les certificats d'un tel bénéficiaire n'avaient pas d'identité dans l'export :
+    ni la barrière anti-doublon ni « bénéficiaire déjà connu » ne pouvaient les voir.
+    """
+    replie = matricule.normaliser(valeur)
+    if replie:
+        return replie
+    chiffres = re.sub(r"\D", "", str(valeur or ""))
+    seul = re.sub(r"[\s/.-]", "", str(valeur or ""))
+    return chiffres if seul == chiffres and 6 <= len(chiffres) <= 12 else None
+
+
 def certificat_vivant(numero: str, mat: str, certs):
     """Le certificat VIVANT que ces lignes d'export portent pour ce couple, ou None. Pure.
 
@@ -471,7 +486,7 @@ def certificat_vivant(numero: str, mat: str, certs):
     implementations auraient diverge au premier changement de l'export.
     """
     cible_num = (numero or "").strip()
-    cible_mat = matricule.normaliser(mat)
+    cible_mat = identifiant_tej(mat)
     if not cible_num or not cible_mat:
         return None
     return next((c for c in certs or []
@@ -486,7 +501,7 @@ def deja_chez_tej(numero: str, mat: str, rafraichir: bool = False):
     La cle incomplete ne coute AUCUN appel : `rafraichir` lance une session de scraping sur le
     portail, et il n'y a rien a chercher sans numero ni matricule.
     """
-    if not (numero or "").strip() or not matricule.normaliser(mat):
+    if not (numero or "").strip() or not identifiant_tej(mat):
         return None
     return certificat_vivant(numero, mat, certificats_emis(rafraichir=rafraichir))
 
@@ -559,7 +574,7 @@ def beneficiaire_nouveau(mat: str, certs) -> bool:
     sous aucun etat n'a jamais ete declare par nous, et c'est a lui que le portail demandera un
     e-mail et un telephone.
     """
-    cible = matricule.normaliser(mat)
+    cible = identifiant_tej(mat)
     return bool(cible) and not any((c.get("beneficiaire") or "") == cible for c in certs or [])
 
 
@@ -608,7 +623,10 @@ def charge_utile(ctx: dict, date_paiement=None) -> dict:
     """
     operations = ctx.get("operations") or [{"montant_ht": ctx["montant_ht"],
                                             "taux_tva": ctx["taux_tva"]}]
-    beneficiaire = {"type_identifiant": "Matricule fiscal", "identifiant": ctx["matricule"]}
+    # Un loyer ou des honoraires (retenues récurrentes) portent leur propre type d'identifiant,
+    # leur type d'opération, leur opération et leur prise en charge ; tout le reste part comme avant.
+    beneficiaire = {"type_identifiant": ctx.get("type_identifiant") or "Matricule fiscal",
+                    "identifiant": ctx["matricule"]}
     # Les coordonnees ne partent que si on les a : le service les ignore pour un beneficiaire
     # que le portail connait, et le corps reste celui d'avant pour toutes les pieces qui passaient.
     for cle in ("email", "telephone"):
@@ -620,9 +638,9 @@ def charge_utile(ctx: dict, date_paiement=None) -> dict:
         "numero_chez_declarant": ctx["bill_no"],
         "operations": [{
             "exercice": ctx["exercice"],
-            "type_operation": type_operation(),
-            "operation": operation(),
-            "prise_en_charge": False,
+            "type_operation": ctx.get("type_operation") or type_operation(),
+            "operation": ctx.get("operation") or operation(),
+            "prise_en_charge": bool(ctx.get("prise_en_charge")),
             "convention": False,
             "montant_ht": o["montant_ht"],
             "taux_tva": int(o["taux_tva"]),

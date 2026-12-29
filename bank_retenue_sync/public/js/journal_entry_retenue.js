@@ -183,14 +183,23 @@ function fenetre(frm, etat) {
     fields: [
       { fieldtype: "HTML", fieldname: "resume" },
       { fieldtype: "Section Break", label: __("Le bénéficiaire") },
-      {
-        fieldtype: "Link", fieldname: "supplier", options: "Supplier",
-        label: __("Fournisseur"), default: etat.supplier || "",
-        description: __("Lu sur la pièce : {0}", [etat.fournisseur_lu || "—"]),
-      },
+      // Loyer, honoraires (retenues récurrentes) : le bénéficiaire vient des Réglages, pas d’une fiche.
+      etat.nature
+        ? {
+            fieldtype: "Data", fieldname: "beneficiaire", read_only: 1,
+            label: __("Bénéficiaire"), default: etat.fournisseur_lu || "",
+            description: __("Retenue récurrente « {0} » : il se règle dans les Réglages Bank Retenue Sync.", [etat.nature]),
+          }
+        : {
+            fieldtype: "Link", fieldname: "supplier", options: "Supplier",
+            label: __("Fournisseur"), default: etat.supplier || "",
+            description: __("Lu sur la pièce : {0}", [etat.fournisseur_lu || "—"]),
+          },
       { fieldtype: "Column Break" },
       {
-        fieldtype: "Data", fieldname: "numero_facture", label: __("N° de facture fournisseur"),
+        fieldtype: "Data", fieldname: "numero_facture",
+        label: etat.nature === "Loyer" ? __("N° du reçu du propriétaire")
+          : etat.nature ? __("N° de la note d’honoraires") : __("N° de facture fournisseur"),
         default: etat.numero_facture || "",
         description: __("Ce que le portail attend comme « numéro chez le déclarant »."),
       },
@@ -248,7 +257,7 @@ function fenetre(frm, etat) {
             .join("")
         : ""
     }
-    <tr><td>${__("Matricule fiscal")}</td>
+    <tr><td>${etat.nature ? __("Identifiant du bénéficiaire") : __("Matricule fiscal")}</td>
         <td class="text-right" colspan="3">${frappe.utils.escape_html(etat.matricule || "—")}</td></tr>
     ${etat.certificat ? `<tr><td>${__("Certificat")}</td>
         <td class="text-right" colspan="3"><b>${frappe.utils.escape_html(etat.certificat)}</b>
@@ -286,7 +295,7 @@ function fenetre(frm, etat) {
 
   // 🤖 Lire la facture : le scan est deja attache a l’ecriture, autant lui demander le
   // fournisseur ET son matricule fiscal plutot que de les retaper.
-  if (etat.statut !== "Émis" && !etat.supplier) {
+  if (etat.statut !== "Émis" && !etat.supplier && !etat.nature) {
     d.fields_dict.lecture.$wrapper.html(
       `<button class="btn btn-sm btn-default" data-lire style="margin-top:8px">🤖 ${__(
         "Lire la facture (fournisseur et matricule)")}</button>
@@ -296,7 +305,7 @@ function fenetre(frm, etat) {
 
   // 🤖 L’e-mail et le téléphone sont presque toujours imprimés dans l’en-tête de la facture :
   // autant les y lire que les faire taper. La lecture remplit les cases, elle n’enregistre rien.
-  if (etat.statut !== "Émis" && etat.supplier && (!etat.email || !etat.telephone)) {
+  if (etat.statut !== "Émis" && etat.supplier && !etat.nature && (!etat.email || !etat.telephone)) {
     d.fields_dict.lecture_coord.$wrapper.html(
       `<button class="btn btn-sm btn-default" data-coord>🤖 ${__(
         "Lire l’e-mail et le téléphone sur la facture")}</button>
