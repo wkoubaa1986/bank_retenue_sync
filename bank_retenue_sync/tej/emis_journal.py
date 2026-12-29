@@ -371,6 +371,13 @@ def _manques_recurrente(doc) -> list:
     else:
         if not REC.identifiant_compact(regle.get("identifiant")):
             manques.append(_("identifiant TEJ du bénéficiaire non réglé (Réglages, retenues récurrentes)"))
+        elif REC.identifiant_compact(regle.get("identifiant")).isdigit() \
+                and REC.norme(regle.get("type_identifiant") or "Matricule fiscal") == REC.norme("Matricule fiscal"):
+            # Un particulier (la propriétaire) est connu de TEJ par sa carte d'identité : huit
+            # chiffres, pas de lettre clé. Le présenter comme un matricule fiscal ferait chercher
+            # quelqu'un d'autre, ou personne.
+            manques.append(_("l'identifiant du bénéficiaire n'a pas de lettre clé : ce n'est pas un matricule "
+                             "fiscal — régler le type d'identifiant (Réglages, retenues récurrentes)"))
         if not (regle.get("tej_type_operation") or "").strip() \
                 or not (regle.get("tej_operation") or "").strip():
             manques.append(_("libellés TEJ du type d'opération et de l'opération non réglés "

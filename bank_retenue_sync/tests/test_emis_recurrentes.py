@@ -13,7 +13,7 @@ import frappe
 from bank_retenue_sync.tej import emis, emis_journal as J, recurrentes as R
 
 LOYER = {"nature": R.LOYER, "taux": 10.0, "prise_en_charge": 1, "saisie_tej": R.SAISIE_BRUT,
-         "identifiant": "0740 9774", "type_identifiant": "Matricule fiscal",
+         "identifiant": "0740 9774", "type_identifiant": "CIN",
          "beneficiaire_nom": "Ines Guizani", "tej_type_operation": "Loyers",
          "tej_operation": "Loyers servis aux résidents"}
 HONORAIRES = {"nature": R.HONORAIRES, "taux": 3.0, "prise_en_charge": 0, "saisie_tej": R.SAISIE_BRUT,
@@ -63,6 +63,13 @@ class TestManques(unittest.TestCase):
         self.assertEqual(len(m), 3)
         self.assertIn("reçu du propriétaire", m[2])
 
+    def test_une_carte_d_identite_n_est_pas_un_matricule(self):
+        regle = dict(LOYER, type_identifiant="Matricule fiscal")
+        with mock.patch.object(R, "regle", return_value=regle):
+            m = J._manques_recurrente(_ligne(nature=R.LOYER, retenue=672.222))
+        self.assertEqual(len(m), 1)
+        self.assertIn("pas de lettre clé", m[0])
+
     def test_regle_eteinte(self):
         with mock.patch.object(R, "regle", return_value=None):
             m = J._manques_recurrente(_ligne(nature=R.HONORAIRES, retenue=7.14, numero_facture="60/26"))
@@ -79,7 +86,7 @@ class TestContexteEtCorps(unittest.TestCase):
         ctx = self._ctx(LOYER, montant_ttc=6722.222, retenue=672.222)
         self.assertEqual(ctx["manques"], [])
         corps = emis.charge_utile(ctx)
-        self.assertEqual(corps["beneficiaire"], {"type_identifiant": "Matricule fiscal", "identifiant": "07409774"})
+        self.assertEqual(corps["beneficiaire"], {"type_identifiant": "CIN", "identifiant": "07409774"})
         self.assertEqual(corps["numero_chez_declarant"], "076/26")
         self.assertEqual(corps["date_paiement"], "2026-12-15")
         (op,) = corps["operations"]
