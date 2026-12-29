@@ -399,23 +399,83 @@ class TestStock(unittest.TestCase):
         self.assertIn("negatif", par["A"]["alertes"])
         self.assertAlmostEqual(par["A"]["valeur_finale"], 0.0)
 
-    def test_inventaire_plafonne_et_perte(self):
-        # corrections d'inventaire : ce qui apparaît ne reçoit pas plus que sa valeur ERPNext, le surplus est une perte
-        v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [], [],
-                        [{"plafonne": True, "lignes": [{"item_code": "A", "qty": -5}, {"item_code": "B", "qty": 3, "poids": 20.0}]}])
-        par = {l["item_code"]: l for l in v["lignes"]}
-        self.assertAlmostEqual(par["B"]["valeur_transfo"], 20.0)
-        self.assertAlmostEqual(v["totaux"]["pertes"], 30.0)
-        self.assertAlmostEqual(v["totaux"]["valeur_finale"], 70.0)
-        # rien de consommé : ce qui apparaît entre sans valeur, l'inventaire ne crée pas de valeur
-        v = R.valoriser([{"item_code": "B", "qty": 1, "valeur": 8.0}], [], [],
-                        [{"plafonne": True, "lignes": [{"item_code": "B", "qty": 3, "poids": 20.0}]}])
-        self.assertAlmostEqual(v["totaux"]["valeur_finale"], 8.0)
-        self.assertAlmostEqual(v["lignes"][0]["cout_moyen"], 2.0)
-        # consommé sans rien produire : perte entière
+    def test_consomme_sans_rien_produire_est_une_perte(self):
         v = R.valoriser([{"item_code": "A", "qty": 4, "valeur": 5.0}], [], [], [{"lignes": [{"item_code": "A", "qty": -1}]}])
         self.assertAlmostEqual(v["totaux"]["pertes"], 5.0)
         self.assertAlmostEqual(v["totaux"]["valeur_finale"], 15.0)
+
+    def test_ecart_d_inventaire_perte_et_gain(self):
+        # A : 10 à 10 DT, il en manque 3 → perte de 30 ; B : 4 à 5 DT, 2 trouvés en plus → gain de 10 à SON coût,
+        # la valeur d'ERPNext (99) ne sert pas quand l'article a un coût
+        v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}, {"item_code": "B", "qty": 4, "valeur": 5.0}], [],
+                        [{"item_code": "B", "qty": 3}],
+                        ecarts=[{"item_code": "A", "qty": -3, "valeur": 0}, {"item_code": "B", "qty": 2, "valeur": 99.0}])
+        par = {l["item_code"]: l for l in v["lignes"]}
+        t = v["totaux"]
+        self.assertEqual((par["A"]["qty_ecart"], par["A"]["valeur_ecart"], par["A"]["qty_finale"], par["A"]["valeur_finale"]), (-3.0, -30.0, 7.0, 70.0))
+        self.assertEqual((par["B"]["qty_ecart"], par["B"]["valeur_ecart"], par["B"]["cout_moyen"], par["B"]["valeur_finale"]), (2.0, 10.0, 5.0, 15.0))
+        self.assertEqual((t["manquants"], t["trouves"], t["articles_manquants"], t["articles_trouves"], t["valeur_ecart"]), (30.0, 10.0, 1, 1, -20.0))
+        self.assertEqual((v["sans_cout"], par["A"]["alertes"], par["B"]["alertes"]), ([], [], []))
+        # le total se tient : initial + écarts − coût des ventes = final
+        self.assertAlmostEqual(t["valeur_initiale"] + t["valeur_ecart"] - t["cout_sorties"], t["valeur_finale"])
+
+    def test_manquant_au_dela_du_stock(self):
+        # 5 manquants pour 2 connus : seule la valeur des 2 part, l'article finit en négatif (à combler)
+        v = R.valoriser([{"item_code": "A", "qty": 2, "valeur": 10.0}], [], [], ecarts=[{"item_code": "A", "qty": -5}])
+        a = v["lignes"][0]
+        self.assertEqual((a["valeur_ecart"], a["qty_finale"], a["valeur_finale"], a["alertes"]), (-20.0, -3.0, 0.0, ["negatif"]))
+        self.assertEqual(v["totaux"]["manquants"], 20.0)
+
+    def test_trouve_sans_cout_prend_la_valeur_erpnext_et_reste_a_verifier(self):
+        v = R.valoriser([], [], [{"item_code": "M", "qty": 1}], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}])
+        m = v["lignes"][0]
+        self.assertEqual((m["cout_moyen"], m["cout_sorties"], m["valeur_finale"], m["alertes"]), (350.0, 350.0, 350.0, ["a_verifier"]))
+        self.assertEqual(v["sans_cout"], [{"item_code": "M", "qty": 2.0, "valeur": 350.0, "montant": 700.0}])
+        self.assertEqual(v["totaux"]["trouves_sans_cout"], 700.0)
+        # le propriétaire fixe sa valeur : plus rien à vérifier, ERPNext ne sert plus
+        v = R.valoriser([], [], [], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}], valeurs={"M": 120.0})
+        self.assertEqual((v["lignes"][0]["valeur_finale"], v["lignes"][0]["alertes"], v["sans_cout"]), (240.0, [], []))
+        self.assertEqual(v["fixees"], [{"item_code": "M", "qty": 2.0, "valeur": 120.0, "montant": 240.0}])
+        # une valeur fixée ne remplace jamais le coût d'un article qui en a un
+        v = R.valoriser([{"item_code": "M", "qty": 1, "valeur": 80.0}], [], [], ecarts=[{"item_code": "M", "qty": 2, "valeur": 350.0}], valeurs={"M": 120.0})
+        self.assertEqual((v["lignes"][0]["cout_moyen"], v["fixees"]), (80.0, []))
+
+    def test_trouve_apres_tout_transforme_garde_son_cout_d_avant(self):
+        v = R.valoriser([{"item_code": "A", "qty": 3, "valeur": 10.0}], [], [],
+                        [{"lignes": [{"item_code": "A", "qty": -3}, {"item_code": "B", "qty": 1}]}],
+                        ecarts=[{"item_code": "A", "qty": 2, "valeur": 77.0}])
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertEqual((par["A"]["valeur_ecart"], par["A"]["valeur_finale"], par["A"]["alertes"]), (20.0, 20.0, []))
+
+    def test_correspondance_declaree_la_valeur_suit(self):
+        # il manque 1 bidon (250 DT), 25 litres sont en plus : « 1 bidon → 25 litres » → 10 DT le litre, ni perte ni gain
+        initial = [{"item_code": "BIDON", "qty": 2, "valeur": 250.0}]
+        ecarts = [{"item_code": "BIDON", "qty": -1}, {"item_code": "LITRE", "qty": 25, "valeur": 35.0}]
+        corr = [{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}]
+        v = R.valoriser(initial, [], [{"item_code": "LITRE", "qty": 10}], ecarts=ecarts, correspondances=corr)
+        par = {l["item_code"]: l for l in v["lignes"]}
+        t = v["totaux"]
+        self.assertAlmostEqual(par["LITRE"]["cout_moyen"], 10.0)
+        self.assertEqual((par["LITRE"]["qty_transfo"], par["LITRE"]["qty_ecart"], par["BIDON"]["qty_transfo"], par["BIDON"]["qty_ecart"]), (25.0, 0.0, -1.0, 0.0))
+        self.assertEqual((t["manquants"], t["trouves"], v["sans_cout"]), (0.0, 0.0, []))
+        self.assertEqual(v["correspondances"], [{"de": "BIDON", "vers": "LITRE", "qty_de": 1.0, "qty_vers": 25.0, "valeur": 250.0}])
+        self.assertAlmostEqual(t["valeur_finale"], 400.0)       # 500 − 100 de coût des ventes : rien de créé
+        # sans la déclaration : perte de 250 et gain à la valeur d'ERPNext, à vérifier
+        v = R.valoriser(initial, [], [], ecarts=ecarts)
+        self.assertEqual((v["totaux"]["manquants"], v["totaux"]["trouves"], len(v["sans_cout"])), (250.0, 875.0, 1))
+
+    def test_correspondance_limitee_a_ce_que_l_inventaire_montre(self):
+        # 2 bidons manquent, 52 litres en plus : 2 bidons font 50 litres, les 2 litres de trop sont un gain au coût du litre
+        v = R.valoriser([{"item_code": "BIDON", "qty": 3, "valeur": 250.0}], [], [],
+                        ecarts=[{"item_code": "BIDON", "qty": -2}, {"item_code": "LITRE", "qty": 52, "valeur": 35.0}],
+                        correspondances=[{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}])
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertEqual((par["LITRE"]["qty_transfo"], par["LITRE"]["qty_ecart"], par["LITRE"]["cout_moyen"]), (50.0, 2.0, 10.0))
+        self.assertEqual((v["totaux"]["manquants"], v["totaux"]["trouves"], v["sans_cout"]), (0.0, 20.0, []))
+        # rien ne manque du côté du bidon : la correspondance ne s'applique pas, elle n'invente pas de transformation
+        v = R.valoriser([{"item_code": "BIDON", "qty": 3, "valeur": 250.0}], [], [], ecarts=[{"item_code": "LITRE", "qty": 5, "valeur": 35.0}],
+                        correspondances=[{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}])
+        self.assertEqual((v["correspondances"], len(v["sans_cout"])), ([], 1))
 
     def test_combler_les_negatifs(self):
         initial = [{"item_code": "A", "qty": 2, "valeur": 10.0}]

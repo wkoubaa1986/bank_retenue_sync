@@ -56,6 +56,9 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="stock-initial"]', () => this.saisir_stock_initial());
     this.$root.on("click", '[data-action="combler"]', () => this.combler(false));
     this.$root.on("click", '[data-action="decombler"]', () => this.combler(true));
+    this.$root.on("click", '[data-action="vient-de"]', (ev) => this.declarer_transformation($(ev.currentTarget).attr("data-article")));
+    this.$root.on("click", '[data-action="fixer-valeur"]', (ev) => this.fixer_valeur($(ev.currentTarget).attr("data-article"), $(ev.currentTarget).attr("data-valeur")));
+    this.$root.on("click", '[data-action="retirer-declaration"]', (ev) => this.retirer_declaration($(ev.currentTarget).attr("data-de"), $(ev.currentTarget).attr("data-vers")));
     this.$root.on("click", ".ba-filtre[data-filtre]", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
     this.$root.on("click", '[data-action="plus"]', () => { this.limite += 400; this.peindre_stock(); });
     this.$root.on("change", ".ba-postes input[type=checkbox]", (ev) => this.cocher_postes($(ev.currentTarget).closest(".ba-postes")));
@@ -471,6 +474,7 @@ class BilanAnnuel {
   // ─────────────── Stock ───────────────
   peindre_stock() {
     const d = this.cache.stock, t = d.totaux, s = d.sorties, tr = d.transformations, aj = d.initial.ajouts || {};
+    const ec = d.ecarts, df = ec.defectueux, signe = (n) => (n > 0 ? "+ " : n < 0 ? "− " : "") + ba_dt(Math.abs(n));
     const sans_initial = d.initial.type === "aucun", reporte = d.initial.type === "report";
     const sources = Object.keys(BA_COMPOSITION).filter((k) => s.par_source[k]).map((k) => `${s.par_source[k]} ${__("d’après")} ${BA_COMPOSITION[k]}`).join(" · ");
     this.$corps.html(`
@@ -481,7 +485,9 @@ class BilanAnnuel {
         ${this.carte(__("Stock initial"), ba_dt(t.valeur_initiale), reporte ? __("{0} articles · repris du stock final de {1}", [d.initial.articles, +this.annee - 1])
           : __("{0} articles saisis", [d.initial.articles]) + (aj.articles ? " · " + __("dont {0} ajoutés pour les négatifs", [ba_dt(aj.valeur)]) : ""), "")}
         ${this.carte(__("Achats de l’année (HT)"), ba_dt(t.valeur_entree), __("{0} lignes de factures d’achat", [d.entrees.lignes]), "bleu")}
-        ${this.carte(__("Coût des ventes facturées"), ba_dt(t.cout_sorties), __("au coût moyen des factures d’achat"), "orange")}
+        ${this.carte(__("Coût des ventes"), ba_dt(t.cout_sorties), __("ce que les articles vendus dans l’année vous ont coûté à l’achat : quantité vendue × coût moyen"), "orange")}
+        ${ec.manquants.articles || ec.trouves.articles ? this.carte(__("Écarts d’inventaire"), signe(ec.net),
+          __("manquants − {0} · trouvés + {1}", [ba_dt(ec.manquants.valeur), ba_dt(ec.trouves.valeur)]), ec.sans_cout.length ? "orange" : "") : ""}
         ${this.carte(__("Stock final"), ba_dt(t.valeur_finale), __("{0} articles", [t.articles]), "vert")}
       </div>
       <div class="ba-outils">
@@ -494,9 +500,11 @@ class BilanAnnuel {
       <div class="ba-note">${__("Stock calculé d’après les factures, pas un inventaire : entrées = factures d’achat, sorties = factures de vente.")}
         ${__("{0} lignes d’articles et {1} lignes d’ensembles sorties par leurs composants", [s.lignes_stock, s.lignes_ensemble])}${sources ? ` (${sources})` : ""}.
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
-      ${tr.pieces || tr.inventaires ? `<div class="ba-note">🔁 ${__("Transformations prises dans ERPNext : {0} écritures de reconditionnement ou d’échange", [tr.pieces])}${tr.inventaires ? " " + __("et les corrections d’inventaire de l’année (c’est par elles que passaient les transformations avant les reconditionnements)") : ""}.
+      ${tr.pieces || tr.declarees ? `<div class="ba-note">🔁 ${__("Transformations : {0} écritures de reconditionnement ou d’échange prises dans ERPNext", [tr.pieces])}${tr.declarees ? " " + __("et {0} transformations que vous avez déclarées", [tr.declarees]) : ""}.
         ${__("{0} articles consommés, {1} articles produits : {2} de valeur passent des uns aux autres, au coût des factures. Une transformation ne crée pas de valeur.", [tr.consommes, tr.produits, ba_dt(tr.valeur)])}
         ${ba_nul(tr.pertes) ? "" : __("{0} consommés sans rien produire sortent du stock (perte).", [ba_dt(tr.pertes)])}</div>` : ""}
+
+      ${this.bloc_ecarts(ec, df, signe)}
 
       <div class="ba-titre">${__("Factures d’import")}</div>
       <div class="ba-note">${__("Règle du comptable : pour le stock, un import vaut sa valeur en douane + le transport maritime + le transitaire + le transport + les droits de douane + les frais locaux. Ouvrez « Valeur pour le stock », tapez ces montants, enregistrez : les prix de toutes les lignes de la facture prennent le même coefficient. Tant que rien n’est saisi, la valeur est le hors taxe de la facture moins les postes non comptés des achats.")}</div>
@@ -509,6 +517,9 @@ class BilanAnnuel {
           <button type="button" class="ba-filtre" data-filtre="tous">${__("Tous")} (${t.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="negatif">${__("Stock négatif")} (${t.negatifs})</button>
           <button type="button" class="ba-filtre" data-filtre="sans_valeur">${__("Sortis sans valeur")} (${t.sans_valeur})</button>
+          <button type="button" class="ba-filtre" data-filtre="manquant">${__("Manquants à l’inventaire")} (${ec.manquants.articles})</button>
+          <button type="button" class="ba-filtre" data-filtre="trouve">${__("Trouvés en plus")} (${ec.trouves.articles})</button>
+          <button type="button" class="ba-filtre" data-filtre="a_verifier">${__("À vérifier")} (${ec.sans_cout.length})</button>
         </div>
       </div>
       <div class="ba-table-stock"></div>`);
@@ -518,25 +529,92 @@ class BilanAnnuel {
 
   lignes_stock() {
     const q = this.recherche_stock || "";
-    return this.cache.stock.lignes.filter((l) => (this.filtre_stock === "tous" || l.alertes.includes(this.filtre_stock))
-      && (!q || (l.item_code + " " + l.nom).toLowerCase().includes(q)));
+    const f = this.filtre_stock;
+    const garde = (l) => f === "tous" || (f === "manquant" ? l.qty_ecart < 0 : f === "trouve" ? l.qty_ecart > 0 : l.alertes.includes(f));
+    return this.cache.stock.lignes.filter((l) => garde(l) && (!q || (l.item_code + " " + l.nom).toLowerCase().includes(q)));
+  }
+
+  // Écarts d'inventaire de l'année : ce qui manque est une perte, ce qui est en plus un gain ; ce qui n'a aucun coût
+  // attend qu'on dise d'où il vient ou ce qu'il vaut.
+  bloc_ecarts(ec, df, signe) {
+    if (!ec.manquants.articles && !ec.trouves.articles && !ec.correspondances.length && !ec.fixees.length && !df.articles && !df.rebut.articles) return "";
+    const geste = (a, v) => `<button type="button" class="btn btn-default btn-xs" data-action="vient-de" data-article="${ba_esc(a)}">🔁 ${__("Vient d’un autre article")}</button>
+      <button type="button" class="btn btn-default btn-xs" data-action="fixer-valeur" data-article="${ba_esc(a)}" data-valeur="${v}">✏️ ${__("Fixer sa valeur")}</button>`;
+    const retirer = (de, vers) => `<button type="button" class="btn btn-default btn-xs" data-action="retirer-declaration" data-de="${ba_esc(de || "")}" data-vers="${ba_esc(vers)}">↩ ${__("Retirer")}</button>`;
+    const declare = ec.correspondances.length + ec.fixees.length;
+    return `<div class="ba-titre">${__("Écarts d’inventaire")}</div>
+      <div class="ba-note">📦 ${__("D’après les inventaires de l’année dans ERPNext, tous dépôts réunis (magasin, hall, véhicules, techniciens, défectueux).")}
+        ${__("{0} articles manquants : ils sortent du stock à leur coût, {1} de perte.", [ec.manquants.articles, ba_dt(ec.manquants.valeur)])}
+        ${__("{0} articles trouvés en plus : ils entrent à leur coût, {1} de gain.", [ec.trouves.articles, ba_dt(ec.trouves.valeur)])}
+        <b>${__("Effet sur le stock final : {0}.", [signe(ec.net)])}</b></div>
+      ${ec.sans_cout.length ? `<details class="ba-import" open><summary style="cursor:pointer;font-weight:600">⚠️ ${__("{0} articles trouvés en plus sans aucun coût", [ec.sans_cout.length])}
+          <span class="ba-pastille en_attente">${__("{0} à vérifier", [ba_dt(ec.valeur_sans_cout)])}</span></summary>
+        <div class="ba-note" style="margin:6px 0">${__("Jamais achetés et absents du stock initial : ce sont le plus souvent des articles fabriqués (reconditionnés, machines montées). En attendant, ils comptent à la valeur d’ERPNext. Dites d’où chacun vient — sa valeur sera alors celle de l’article dont il est fait — ou fixez sa valeur.")}</div>
+        <div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Article")}</th><th>${__("Trouvés")}</th><th>${__("Valeur ERPNext, l’unité")}</th><th>${__("Compté pour")}</th><th></th></tr></thead>
+          <tbody>${ec.sans_cout.slice().sort((x, y) => y.montant - x.montant).map((l) => `<tr><td><b>${ba_esc(l.item_code)}</b> <span class="text-muted">${ba_esc(l.nom)}</span></td>
+            <td>${ba_qte(l.qty)}</td><td>${ba_dt(l.valeur)}</td><td><b>${ba_dt(l.montant)}</b></td><td style="text-align:right;white-space:nowrap">${geste(l.item_code, l.valeur)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}
+      ${declare ? `<details class="ba-import"><summary style="cursor:pointer;font-weight:600">✅ ${__("Ce que vous avez déclaré")} <span class="ba-pastille gris">${declare}</span></summary>
+        ${ec.correspondances.map((c) => `<div class="regl"><span><b>${ba_qte(c.qty_de)} ${ba_esc(c.de)}</b> → <b>${ba_qte(c.qty_vers)} ${ba_esc(c.vers)}</b></span>
+          <span class="text-muted">${c.applique ? __("cette année : {0} deviennent {1}, {2} de valeur suivent", [ba_qte(c.applique.qty_de), ba_qte(c.applique.qty_vers), ba_dt(c.applique.valeur)]) : __("rien à transformer cette année")}</span>
+          ${retirer(c.de, c.vers)}</div>`).join("")}
+        ${ec.fixees.map((c) => `<div class="regl"><span><b>${ba_esc(c.item_code)}</b> <span class="text-muted">${ba_esc(c.nom)}</span></span><span>${__("{0} l’unité", [ba_dt(c.valeur)])}</span>
+          <span class="text-muted">${c.applique ? __("cette année : {0} trouvés, comptés pour {1}", [ba_qte(c.applique.qty), ba_dt(c.applique.montant)]) : __("pas trouvé en plus cette année")}</span>
+          ${retirer("", c.item_code)}</div>`).join("")}</details>` : ""}
+      ${df.articles || df.rebut.articles ? `<details class="ba-import"><summary style="cursor:pointer;font-weight:600">🛠 ${__("Articles défectueux")}
+          <span class="ba-pastille gris">${__("{0} en attente au dépôt · {1} sortis dans l’année", [ba_dt(df.valeur), ba_dt(df.rebut.valeur)])}</span></summary>
+        <div class="ba-note" style="margin:6px 0">${__("Au 31/12, {0} articles ({1} pièces) sont au dépôt des défectueux : ils sont encore comptés dans le stock final, à leur coût, pour {2}.", [df.articles, ba_qte(df.qty), ba_dt(df.valeur)])}
+          ${__("Sortis de ce dépôt par inventaire pendant l’année (jetés) : {0} pièces, {1} — déjà dans la perte des manquants ci-dessus.", [ba_qte(df.rebut.qty), ba_dt(df.rebut.valeur)])}</div>
+        ${df.lignes.map((l) => `<div class="regl"><span><b>${ba_esc(l.item_code)}</b> <span class="text-muted">${ba_esc(l.nom)}</span></span><span>${ba_qte(l.qty)}</span><b>${ba_dt(l.valeur)}</b></div>`).join("")}</details>` : ""}`;
+  }
+
+  declarer_transformation(article) {
+    frappe.prompt([
+      { fieldname: "de", fieldtype: "Link", options: "Item", label: __("Article dont il est fait"), reqd: 1 },
+      { fieldname: "qty_de", fieldtype: "Data", label: __("Quantité de cet article utilisée"), default: "1", reqd: 1 },
+      { fieldname: "qty_vers", fieldtype: "Data", label: __("Quantité de {0} obtenue", [article]), reqd: 1,
+        description: __("Exemple : avec 1 bidon de 25 kg on obtient 25 bouteilles d’un litre → 1 et 25.") },
+    ], async (v) => {
+      await frappe.call({ method: BA_API + "declarer_transformation", args: { annee: this.annee, de: v.de, qty_de: v.qty_de, vers: article, qty_vers: v.qty_vers }, freeze: true });
+      frappe.show_alert({ indicator: "green", message: __("Enregistré : la valeur suit l’article d’origine, chaque année où l’inventaire le montre.") }, 7);
+      this.cache = {};
+      this.aller(this.onglet);
+    }, __("D’où vient {0} ?", [article]), __("Enregistrer"));
+  }
+
+  fixer_valeur(article, valeur) {
+    frappe.prompt([{ fieldname: "valeur", fieldtype: "Data", label: __("Valeur d’une unité, hors taxe (montant ou formule)"), reqd: 1,
+      default: valeur ? String(valeur).replace(".", ",") : "", description: __("Pour une machine montée : la somme du coût de ses pièces.") }], async (v) => {
+      await frappe.call({ method: BA_API + "fixer_valeur_article", args: { annee: this.annee, article, valeur: v.valeur }, freeze: true });
+      this.cache = {};
+      this.aller(this.onglet);
+    }, __("Valeur de {0}", [article]), __("Enregistrer"));
+  }
+
+  retirer_declaration(de, vers) {
+    frappe.confirm(de ? __("Retirer la transformation {0} → {1} ?", [de, vers]) : __("Retirer la valeur fixée de {0} ? Il reprendra la valeur d’ERPNext.", [vers]), async () => {
+      await frappe.call({ method: BA_API + "retirer_transformation", args: { vers, de: de || null }, freeze: true });
+      this.cache = {};
+      this.aller(this.onglet);
+    });
   }
 
   peindre_table_stock() {
     const ls = this.lignes_stock(), vues = ls.slice(0, this.limite);
     const q = (n, classe) => `<td class="${ba_nul(n) ? "zero" : classe || ""}">${ba_nul(n) ? "–" : ba_qte(n)}</td>`;
     this.$corps.find(".ba-table-stock").html(`<div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Article")}</th>
-      <th>${__("Initial")}</th><th>${__("Entrées")}</th><th>${__("Transformé")}</th><th>${__("Sorties")}</th><th>${__("Final")}</th><th>${__("Coût moyen")}</th>
-      <th>${__("Valeur initiale")}</th><th>${__("Achats")}</th><th>${__("Coût des ventes")}</th><th>${__("Valeur finale")}</th></tr></thead>
+      <th>${__("Initial")}</th><th>${__("Entrées")}</th><th>${__("Transformé")}</th><th>${__("Inventaire")}</th><th>${__("Sorties")}</th><th>${__("Final")}</th><th>${__("Coût moyen")}</th>
+      <th>${__("Valeur initiale")}</th><th>${__("Achats")}</th><th title="${__("Quantité vendue × coût moyen : ce que les articles vendus vous ont coûté à l’achat, pas leur prix de vente.")}">${__("Coût des ventes")}</th><th>${__("Valeur finale")}</th></tr></thead>
       <tbody>${vues.map((l) => `<tr class="ligne" data-article="${ba_esc(l.item_code)}"><td><b>${ba_esc(l.item_code)}</b>
         <span class="text-muted">${ba_esc(l.nom)}</span></td>${q(l.qty_initiale)}${q(l.qty_entree)}
-        <td class="${ba_nul(l.qty_transfo) ? "zero" : ""}">${ba_nul(l.qty_transfo) ? "–" : (l.qty_transfo > 0 ? "+ " : "− ") + ba_qte(Math.abs(l.qty_transfo))}</td>${q(l.qty_sortie)}
+        <td class="${ba_nul(l.qty_transfo) ? "zero" : ""}">${ba_nul(l.qty_transfo) ? "–" : (l.qty_transfo > 0 ? "+ " : "− ") + ba_qte(Math.abs(l.qty_transfo))}</td>
+        <td class="${ba_nul(l.qty_ecart) ? "zero" : ""}">${ba_nul(l.qty_ecart) ? "–" : (l.qty_ecart > 0 ? "+ " : "− ") + ba_qte(Math.abs(l.qty_ecart))}</td>${q(l.qty_sortie)}
         ${q(l.qty_finale, l.qty_finale < 0 ? "alerte" : "")}
-        ${l.cout_moyen != null ? `<td>${ba_dt(l.cout_moyen)}</td>`
+        ${l.cout_moyen != null ? ((l.alertes || []).includes("a_verifier")
+            ? `<td title="${__("Trouvé à l’inventaire sans aucun coût : valeur d’ERPNext, à vérifier.")}">⚠️ ${ba_dt(l.cout_moyen)}</td>` : `<td>${ba_dt(l.cout_moyen)}</td>`)
           : (l.alertes || []).includes("sans_valeur") ? `<td class="alerte">${__("sans valeur")}</td>`
-          : `<td class="zero" title="${__("Plus rien en stock : tout a été transformé en un autre article, la valeur est passée à cet article.")}">–</td>`}
+          : `<td class="zero" title="${__("Plus rien en stock : tout a été transformé en un autre article ou sorti à l’inventaire.")}">–</td>`}
         ${ba_td(l.valeur_initiale)}${ba_td(l.valeur_entree)}${ba_td(l.cout_sorties)}${ba_td(l.valeur_finale)}</tr>`).join("")
-        || `<tr><td colspan="11" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table></div>
+        || `<tr><td colspan="12" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table></div>
       ${ls.length > vues.length ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="plus">
         ${__("Afficher la suite ({0} sur {1})", [vues.length, ls.length])}</button></div>` : ""}`);
   }
@@ -555,7 +633,7 @@ class BilanAnnuel {
   }
 
   async detail_article($ligne) {
-    const $td = this.ouvrir($ligne, 11);
+    const $td = this.ouvrir($ligne, 12);
     if (!$td) return;
     const d = (await frappe.call({ method: BA_API + "detail_article", args: { annee: this.annee, article: $ligne.attr("data-article") } })).message;
     const e = d.entrees.map((l) => `<div class="regl"><span>${ba_jour(l.date)}</span><span>+ ${ba_qte(l.qty)}</span><b>${ba_dt(l.montant)}</b>
@@ -564,10 +642,17 @@ class BilanAnnuel {
       <span class="text-muted">${ba_esc(l.tiers)} · ${ba_esc(l.numero || l.piece)}${l.ensemble ? ` · ${__("dans l’ensemble {0}", [ba_esc(l.ensemble)])}` : ""}</span></div>`).join("");
     const tr = (d.transformations || []).map((l) => `<div class="regl"><span>${l.piece ? ba_jour(l.date) : ""}</span><span>${l.qty > 0 ? "+" : "−"} ${ba_qte(Math.abs(l.qty))}</span>
       <span class="text-muted">${l.piece ? `${ba_esc(l.type || "")} · <a href="/app/stock-entry/${encodeURIComponent(l.piece)}" target="_blank">${ba_esc(l.piece)}</a>`
-        : __("corrections d’inventaire de l’année, plus et moins réunis")}</span></div>`).join("");
+        : ""}</span></div>`).join("")
+      + (d.correspondances || []).map((c) => `<div class="regl"><span></span><span>${c.vers === $ligne.attr("data-article") ? "+ " + ba_qte(c.qty_vers) : "− " + ba_qte(c.qty_de)}</span>
+        <span class="text-muted">${__("déclaré par vous : {0} {1} → {2} {3}, {4} de valeur", [ba_qte(c.qty_de), ba_esc(c.de), ba_qte(c.qty_vers), ba_esc(c.vers), ba_dt(c.valeur)])}</span></div>`).join("");
+    const ecart = d.ecart ? `<div class="ba-facture"><div class="tete"><b>${__("Inventaire")}</b></div><div class="regl"><span></span>
+      <span>${d.ecart.qty > 0 ? "+" : "−"} ${ba_qte(Math.abs(d.ecart.qty))}</span><b>${ba_dt(Math.abs(d.ecart.valeur))}</b>
+      <span class="text-muted">${d.ecart.qty > 0 ? (d.ecart.a_verifier ? __("trouvés en plus, sans aucun coût : valeur d’ERPNext, à vérifier") : __("trouvés en plus : entrés au coût de l’article (gain)"))
+        : __("manquants : sortis au coût de l’article (perte)")}</span></div></div>` : "";
     $td.html(`${d.ajout ? `<div class="ba-note">➕ ${__("Ajouté au stock initial de {0} pour combler le négatif : {1} à {2} l’unité.", [d.ajout.annee, ba_qte(d.ajout.qty), ba_dt(d.ajout.valeur)])}</div>` : ""}
       <div class="ba-facture"><div class="tete"><b>${__("Entrées (factures d’achat)")}</b></div>${e || `<div class="regl text-muted">${__("Aucune facture d’achat cette année.")}</div>`}</div>
       ${tr ? `<div class="ba-facture"><div class="tete"><b>${__("Transformations")}</b>${d.transfo && !ba_nul(d.transfo.valeur) ? ` <span class="text-muted">${d.transfo.valeur > 0 ? __("valeur reçue : {0}", [ba_dt(d.transfo.valeur)]) : __("valeur partie : {0}", [ba_dt(-d.transfo.valeur)])}</span>` : ""}</div>${tr}</div>` : ""}
+      ${ecart}
       <div class="ba-facture"><div class="tete"><b>${__("Sorties (factures de vente)")}</b></div>${s || `<div class="regl text-muted">${__("Aucune.")}</div>`}</div>`);
   }
 
@@ -715,8 +800,8 @@ class BilanAnnuel {
       titres = [...(par_ecriture ? ["Date", "Écriture", "Libellé", "Compte de charge"] : ["Compte de charge", "Lignes"]), "HT", "TVA", "TTC", ...d.sources.map((s) => BA_SOURCES[s])];
       lignes = this.filtrer(par_ecriture ? d.ecritures : d.lignes, this.q.depenses).map((l) => [...(par_ecriture ? [l.date, l.piece, l.libelle, l.compte] : [l.compte, l.ecritures]), n(l.ht), n(l.tva), n(l.ttc), ...d.sources.map((s) => n(l[s]))]);
     } else {
-      titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté transformée", "Qté sortie", "Qté finale", "Coût moyen", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
-      lignes = this.lignes_stock().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_initiale), n(l.qty_entree), n(l.qty_transfo), n(l.qty_sortie), n(l.qty_finale),
+      titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté transformée", "Écart d'inventaire", "Valeur de l'écart", "Qté sortie", "Qté finale", "Coût moyen", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
+      lignes = this.lignes_stock().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_initiale), n(l.qty_entree), n(l.qty_transfo), n(l.qty_ecart), n(l.valeur_ecart), n(l.qty_sortie), n(l.qty_finale),
         l.cout_moyen == null ? "" : String(l.cout_moyen).replace(".", ","), n(l.valeur_initiale), n(l.valeur_entree), n(l.cout_sorties), n(l.valeur_finale), l.alertes.join(" ")]);
     }
     const cellule = (c) => `"${String(c == null ? "" : c).replace(/"/g, '""')}"`;

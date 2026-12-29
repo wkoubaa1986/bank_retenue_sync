@@ -193,3 +193,42 @@ def valoriser_import(facture, valeurs=None, defaire=0):
     _ranger_choix(imp, facture, choix)
     L.enregistrer(annee, imports=imp)
     return True
+
+
+@frappe.whitelist()
+def declarer_transformation(annee, de, qty_de, vers, qty_vers):
+    """« Avec `qty_de` de l'article `de`, on fait `qty_vers` de l'article `vers` » : dit par le propriétaire pour les
+    transformations d'avant les reconditionnements, que l'inventaire seul a enregistrées (l'un manque, l'autre est en
+    plus). La valeur du premier passe alors au second, chaque année où c'est le cas. N'écrit rien dans le stock."""
+    _acces()
+    for code in (de, vers):
+        if not frappe.db.exists("Item", code):
+            frappe.throw("Article introuvable : %s" % code)
+    if de == vers:
+        frappe.throw("Les deux articles sont le même.")
+    q_de, q_vers = R.calculer(str(qty_de)), R.calculer(str(qty_vers))
+    if not q_de or not q_vers or q_de <= 0 or q_vers <= 0:
+        frappe.throw("Les deux quantités doivent être des nombres plus grands que zéro.")
+    L.declarer_correspondance(annee, de, q_de, vers, q_vers)
+    return True
+
+
+@frappe.whitelist()
+def fixer_valeur_article(annee, article, valeur):
+    """La valeur unitaire HT d'un article trouvé à l'inventaire sans aucun coût connu (une machine montée, jamais
+    achetée) : un montant ou une formule. Elle remplace la valeur d'ERPNext pour cet article, chaque année."""
+    _acces()
+    if not frappe.db.exists("Item", article):
+        frappe.throw("Article introuvable : %s" % article)
+    montant = R.calculer(str(valeur))
+    if montant is None or montant < 0:
+        frappe.throw("Montant ou formule illisible, ou résultat négatif.")
+    L.fixer_valeur(annee, article, montant)
+    return True
+
+
+@frappe.whitelist()
+def retirer_transformation(vers, de=None):
+    """Retire une transformation déclarée (`de` → `vers`) ou, sans `de`, la valeur fixée de l'article `vers`."""
+    _acces()
+    return L.retirer_correspondance(de, vers)

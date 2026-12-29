@@ -4,7 +4,9 @@ Trois choses, rangees dans les fiches « BRS Bilan Annuel » :
 - le stock initial de 2025 : son etat de stock au 31/12/2024, cumule par article (codes d'aujourd'hui) ;
 - sur les factures d'achat d'import : les postes qu'il a coches « a ne pas compter » ;
 - sur ces memes factures : la valeur pour le stock selon son comptable (valeur en douane, transport maritime,
-  transitaire, droits de douane, frais locaux), avec les formules qu'il a tapees.
+  transitaire, droits de douane, frais locaux), avec les formules qu'il a tapees ;
+- pour les articles trouves en plus a l'inventaire sans aucun cout : d'ou ils viennent (« 1 bidon -> 25 litres ») ou
+  la valeur qu'il leur a fixee.
 
 Rien n'ecrase ce qui serait deja saisi en prod : un stock initial deja la est garde, une facture qui a deja un choix
 aussi. Un article ou une facture introuvable est laisse de cote et signale. Les postes sont reconnus par leur
@@ -69,8 +71,13 @@ def execute():
             if choix:
                 imports[facture] = choix
                 change = True
-        if stock or change:
-            L.enregistrer(annee, stock_initial=stock or None, imports=imports if change else None)
+        declare = None
+        if voulu.get("transformations") and not actuel["transformations"]:
+            declare = [c for c in voulu["transformations"] if all(frappe.db.exists("Item", a) for a in (c.get("de"), c["vers"]) if a)]
+            if len(declare) != len(voulu["transformations"]):
+                print("bilan annuel :", len(voulu["transformations"]) - len(declare), "declaration(s) d'inventaire sur un article introuvable, laissee(s) de cote")
+        if stock or change or declare:
+            L.enregistrer(annee, stock_initial=stock or None, imports=imports if change else None, transformations=declare or None)
         faites.append(int(annee))
     if not faites:
         return

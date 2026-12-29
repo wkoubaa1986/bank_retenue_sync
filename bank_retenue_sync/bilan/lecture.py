@@ -37,12 +37,61 @@ def reglages(annee) -> dict:
     """Ce que le propriétaire a saisi pour l'année : stock initial et montants retenus des imports."""
     annee = str(cint(annee))
     if not frappe.db.exists(DOCTYPE, annee):
-        return {"stock_initial": [], "imports": {}}
-    d = frappe.db.get_value(DOCTYPE, annee, ["stock_initial", "imports"], as_dict=True)
-    return {"stock_initial": json.loads(d.stock_initial or "[]"), "imports": json.loads(d.imports or "{}")}
+        return {"stock_initial": [], "imports": {}, "transformations": []}
+    d = frappe.db.get_value(DOCTYPE, annee, ["stock_initial", "imports", "transformations"], as_dict=True)
+    return {"stock_initial": json.loads(d.stock_initial or "[]"), "imports": json.loads(d.imports or "{}"),
+            "transformations": json.loads(d.transformations or "[]")}
 
 
-def enregistrer(annee, stock_initial=None, imports=None):
+def correspondances() -> dict:
+    """Ce que le propriétaire a déclaré pour les articles trouvés en plus à l'inventaire, toutes années confondues.
+
+    `liste` : les transformations (« avec 1 bidon on fait 25 litres ») — elles valent pour chaque année où l'un manque
+    et l'autre est en plus. `valeurs` : {article: valeur unitaire} fixée à la main pour un article qui n'a aucun coût
+    (une machine montée). Dans la fiche, une valeur fixée est une ligne sans « de »."""
+    vues, liste, valeurs = set(), [], {}
+    for annee in sorted(frappe.get_all(DOCTYPE, pluck="name")):
+        for c in reglages(annee)["transformations"]:
+            cle = (c.get("de"), c["vers"])
+            if cle in vues:
+                continue
+            vues.add(cle)
+            if c.get("de"):
+                liste.append(c)
+            else:
+                valeurs[c["vers"]] = flt(c.get("valeur"))
+    return {"liste": liste, "valeurs": valeurs}
+
+
+def declarer_correspondance(annee, de, qty_de, vers, qty_vers):
+    """Range la correspondance dans la fiche de l'année ; elle remplace celle des mêmes deux articles, où qu'elle soit."""
+    retirer_correspondance(de, vers)
+    liste = reglages(annee)["transformations"]
+    liste.append({"de": de, "qty_de": flt(qty_de, 6), "vers": vers, "qty_vers": flt(qty_vers, 6)})
+    enregistrer(annee, transformations=liste)
+
+
+def fixer_valeur(annee, article, valeur):
+    """La valeur unitaire d'un article trouvé à l'inventaire sans aucun coût, dite par le propriétaire."""
+    retirer_correspondance(None, article)
+    liste = reglages(annee)["transformations"]
+    liste.append({"vers": article, "valeur": flt(valeur, 6)})
+    enregistrer(annee, transformations=liste)
+
+
+def retirer_correspondance(de, vers) -> int:
+    n = 0
+    de = de or None
+    for annee in frappe.get_all(DOCTYPE, pluck="name"):
+        liste = reglages(annee)["transformations"]
+        garde = [c for c in liste if (c.get("de") or None, c["vers"]) != (de, vers)]
+        if len(garde) != len(liste):
+            enregistrer(annee, transformations=garde)
+            n += len(liste) - len(garde)
+    return n
+
+
+def enregistrer(annee, stock_initial=None, imports=None, transformations=None):
     annee = str(cint(annee))
     bornes(annee)
     doc = frappe.get_doc(DOCTYPE, annee) if frappe.db.exists(DOCTYPE, annee) else frappe.new_doc(DOCTYPE)
@@ -51,6 +100,8 @@ def enregistrer(annee, stock_initial=None, imports=None):
         doc.stock_initial = json.dumps(stock_initial, ensure_ascii=False)
     if imports is not None:
         doc.imports = json.dumps(imports, ensure_ascii=False)
+    if transformations is not None:
+        doc.transformations = json.dumps(transformations, ensure_ascii=False)
     doc.flags.ignore_permissions = True
     doc.save()
     return doc.name
@@ -708,16 +759,12 @@ def sorties(annee) -> dict:
 
 
 def transformations(annee) -> list:
-    """Ce qui a changé d'article dans le stock sans achat ni vente, d'après ERPNext.
-
-    Chaque « Reconditionnement » (écriture de stock qui n'est pas un transfert) est une transformation : ce qui sort,
-    ce qui entre. Avant qu'ils existent, les transformations passaient par les inventaires : toutes les corrections
-    d'inventaire de l'année forment une seule transformation, article par article (plus − moins), plafonnée à la
-    valeur qu'ERPNext a donnée à ce qui est apparu — un inventaire ne crée pas de valeur.
-    """
+    """Ce qui a changé d'article dans le stock sans achat ni vente, d'après ERPNext : chaque « Reconditionnement »
+    (écriture de stock qui n'est pas un transfert) est une transformation — ce qui sort, ce qui entre. Une sortie
+    seule (mise au rebut) est une perte. Un transfert entre dépôts ne change rien : le stock du bilan est celui de
+    TOUS les dépôts ensemble."""
     debut, fin = bornes(annee)
     de_stock = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
-    res = []
     par_piece = {}
     for r in frappe.db.sql("""select se.name, se.posting_date, se.stock_entry_type, d.item_code, d.s_warehouse, d.t_warehouse,
             d.transfer_qty, d.basic_amount
@@ -726,30 +773,76 @@ def transformations(annee) -> list:
         order by se.posting_date, se.name, d.idx""", (debut, fin), as_dict=True):
         if r.item_code not in de_stock or bool(r.s_warehouse) == bool(r.t_warehouse):
             continue
-        t = par_piece.setdefault(r.name, {"piece": r.name, "date": str(r.posting_date), "type": r.stock_entry_type,
-                                          "plafonne": False, "lignes": []})
+        t = par_piece.setdefault(r.name, {"piece": r.name, "date": str(r.posting_date), "type": r.stock_entry_type, "lignes": []})
         sens = 1.0 if r.t_warehouse else -1.0
         t["lignes"].append({"item_code": r.item_code, "qty": sens * flt(r.transfer_qty),
                             "poids": flt(r.basic_amount) if sens > 0 else 0.0})
-    res.extend(par_piece.values())
+    return list(par_piece.values())
+
+
+def est_defectueux(depot) -> bool:
+    return "defectueux" in R.sans_accent(depot or "").lower()
+
+
+def ecarts_inventaire(annee) -> list:
+    """L'écart d'inventaire net de l'année par article, tous dépôts confondus (compté − système), d'après les
+    corrections d'inventaire d'ERPNext. `valeur` : ce qu'ERPNext a donné à l'unité trouvée en plus. `defectueux` :
+    la part de l'écart qui vient du dépôt des articles défectueux (une mise au rebut est un écart négatif là-bas)."""
+    debut, fin = bornes(annee)
+    de_stock = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
     net = {}
-    for r in frappe.db.sql("""select i.item_code, sum(cast(i.quantity_difference as decimal(18,6))) as qty,
-            sum(i.amount_difference) as montant, count(distinct i.parent) as pieces
+    for r in frappe.db.sql("""select i.item_code, i.warehouse, sum(cast(i.quantity_difference as decimal(18,6))) as qty,
+            sum(i.amount_difference) as montant
         from `tabStock Reconciliation Item` i join `tabStock Reconciliation` r on r.name = i.parent
         where r.docstatus = 1 and r.purpose = 'Stock Reconciliation' and r.posting_date between %s and %s
-        group by i.item_code""", (debut, fin), as_dict=True):
-        if r.item_code in de_stock and abs(flt(r.qty)) > 1e-6:
-            net[r.item_code] = {"item_code": r.item_code, "qty": flt(r.qty), "poids": max(flt(r.montant), 0.0)}
-    if net:
-        res.append({"piece": None, "date": str(fin), "type": "Inventaires", "plafonne": True,
-                    "lignes": [net[c] for c in sorted(net)]})
+        group by i.item_code, i.warehouse""", (debut, fin), as_dict=True):
+        if r.item_code not in de_stock:
+            continue
+        x = net.setdefault(r.item_code, {"item_code": r.item_code, "qty": 0.0, "montant": 0.0, "defectueux": 0.0})
+        x["qty"] += flt(r.qty)
+        x["montant"] += flt(r.montant)
+        if est_defectueux(r.warehouse):
+            x["defectueux"] += flt(r.qty)
+    res = []
+    for code in sorted(net):
+        x = net[code]
+        if abs(x["qty"]) <= 1e-6 and abs(x["defectueux"]) <= 1e-6:
+            continue
+        valeur = x["montant"] / x["qty"] if x["qty"] > 1e-6 and x["montant"] > 1e-9 else 0.0
+        if x["qty"] > 1e-6 and valeur <= 1e-9:
+            valeur = valeur_erpnext(code, debut)
+        res.append({"item_code": code, "qty": round(x["qty"], 6), "valeur": round(valeur, 6), "defectueux": round(x["defectueux"], 6)})
     return res
 
 
-def _mouvements(annee) -> tuple:
-    """Les factures d'import, les entrées, les sorties et les transformations d'une année."""
+def stock_defectueux(annee) -> dict:
+    """Ce qui est au dépôt des articles défectueux à la fin de l'année, d'après ERPNext : {article: quantité}."""
+    fin = bornes(annee)[1]
+    depots = [d for d in frappe.get_all("Warehouse", pluck="name") if est_defectueux(d)]
+    if not depots:
+        return {}
+    res = {}
+    for r in frappe.db.sql("""select s.item_code, s.qty_after_transaction as qty from `tabStock Ledger Entry` s
+        where s.warehouse in %(d)s and s.is_cancelled = 0 and s.posting_date <= %(fin)s and not exists (
+            select 1 from `tabStock Ledger Entry` t where t.item_code = s.item_code and t.warehouse = s.warehouse
+              and t.is_cancelled = 0 and t.posting_date <= %(fin)s
+              and (t.posting_datetime > s.posting_datetime or (t.posting_datetime = s.posting_datetime and t.creation > s.creation)))""",
+            {"d": tuple(depots), "fin": fin}, as_dict=True):
+        if abs(flt(r.qty)) > 1e-6:
+            res[r.item_code] = res.get(r.item_code, 0.0) + flt(r.qty)
+    return res
+
+
+def _mouvements(annee) -> dict:
+    """Les factures d'import, les entrées, les sorties, les transformations et les écarts d'inventaire d'une année."""
     imp = imports(annee)
-    return imp, entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), sorties(annee), transformations(annee)
+    return {"imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
+            "transformations": transformations(annee), "ecarts": ecarts_inventaire(annee)}
+
+
+def _valoriser(lignes, m: dict, corr: dict) -> dict:
+    return R.valoriser(lignes, m["entrees"]["lignes"], m["sorties"]["lignes"], m["transformations"], m["ecarts"],
+                       corr["liste"], corr["valeurs"])
 
 
 def resultat(annee) -> dict:
@@ -786,9 +879,9 @@ def stock_initial(annee) -> tuple:
     if not depart:
         return [], {"type": "aucun", "depart": None}
     lignes = reglages(depart)["stock_initial"]
+    corr = correspondances()
     for a in range(depart, annee):
-        _imp, e, s, tr = _mouvements(a)
-        lignes = R.reporter(R.valoriser(lignes, e["lignes"], s["lignes"], tr)["lignes"])
+        lignes = R.reporter(_valoriser(lignes, _mouvements(a), corr)["lignes"])
     return lignes, {"type": "report", "depart": depart}
 
 
@@ -830,6 +923,7 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
     ajouts = {l["item_code"]: dict(l) for l in saisi if l.get("ajout")}
     avant = len(ajouts)
     mouvements = {a: _mouvements(a) for a in range(depart, annee + 1)}
+    corr = correspondances()
     debut = bornes(depart)[0]
     valeurs = {}
 
@@ -841,8 +935,7 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
     for _tour in range(12):
         lignes, trouve = base + list(ajouts.values()), 0
         for a in range(depart, annee + 1):
-            _imp, e, s, tr = mouvements[a]
-            v = R.valoriser(lignes, e["lignes"], s["lignes"], tr)
+            v = _valoriser(lignes, mouvements[a], corr)
             trouve += R.combler(ajouts, v["lignes"], valeur_de)
             lignes = R.reporter(v["lignes"])
         if not trouve:
@@ -856,9 +949,12 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
 def stock(annee, article: str | None = None) -> dict:
     initial, origine = stock_initial(annee)
     ajouts = ajouts_initiaux(origine["depart"])
-    imp, e, s, tr = _mouvements(annee)
-    v = R.valoriser(initial, e["lignes"], s["lignes"], tr)
-    codes = [l["item_code"] for l in v["lignes"]]
+    m = _mouvements(annee)
+    imp, e, s, tr, ec = m["imports"], m["entrees"], m["sorties"], m["transformations"], m["ecarts"]
+    corr = correspondances()
+    v = _valoriser(initial, m, corr)
+    defect = stock_defectueux(annee)
+    codes = [l["item_code"] for l in v["lignes"]] + [c for x in corr["liste"] for c in (x["de"], x["vers"])] + list(defect) + list(corr["valeurs"])
     noms = {}
     for paquet in _par_paquets(codes):
         for it in frappe.db.sql("select name, item_name, stock_uom from `tabItem` where name in %s", (tuple(paquet),), as_dict=True):
@@ -866,6 +962,42 @@ def stock(annee, article: str | None = None) -> dict:
     for l in v["lignes"]:
         it = noms.get(l["item_code"]) or {}
         l["nom"], l["unite"] = it.get("item_name") or "", it.get("stock_uom") or ""
+    par = {l["item_code"]: l for l in v["lignes"]}
+
+    def nom(code):
+        return (noms.get(code) or {}).get("item_name") or ""
+
+    def cout(code):
+        """Le coût de l'article dans le bilan ; pour un article tout sorti, son coût d'avant."""
+        l = par.get(code) or {}
+        if l.get("cout_moyen") is not None:
+            return l["cout_moyen"]
+        base = flt(l.get("qty_initiale")) + flt(l.get("qty_entree"))
+        return (flt(l.get("valeur_initiale")) + flt(l.get("valeur_entree"))) / base if base > 1e-9 else 0.0
+
+    appliquees = {(c["de"], c["vers"]): c for c in v["correspondances"]}
+    rebut = [x for x in ec if x["defectueux"] < -1e-6]
+    ecarts = {
+        "manquants": {"articles": v["totaux"]["articles_manquants"], "valeur": v["totaux"]["manquants"]},
+        "trouves": {"articles": v["totaux"]["articles_trouves"], "valeur": v["totaux"]["trouves"]},
+        "net": round(v["totaux"]["trouves"] - v["totaux"]["manquants"], 3),
+        "sans_cout": [{**x, "nom": nom(x["item_code"]), "unite": (noms.get(x["item_code"]) or {}).get("stock_uom") or ""}
+                      for x in v["sans_cout"]],
+        "valeur_sans_cout": v["totaux"]["trouves_sans_cout"],
+        "fixees": [{"item_code": c, "nom": nom(c), "valeur": val,
+                    "applique": next((x for x in v["fixees"] if x["item_code"] == c), None)}
+                   for c, val in sorted(corr["valeurs"].items())],
+        "correspondances": [{**c, "nom_de": nom(c["de"]), "nom_vers": nom(c["vers"]),
+                             "applique": appliquees.get((c["de"], c["vers"]))} for c in corr["liste"]],
+        "defectueux": {
+            "articles": len(defect), "qty": round(sum(defect.values()), 3),
+            "valeur": round(sum(q * cout(c) for c, q in defect.items()), 3),
+            "lignes": sorted(({"item_code": c, "nom": nom(c), "qty": round(q, 3), "valeur": round(q * cout(c), 3)}
+                              for c, q in defect.items()), key=lambda x: -x["valeur"]),
+            "rebut": {"articles": len(rebut), "qty": round(-sum(x["defectueux"] for x in rebut), 3),
+                      "valeur": round(-sum(x["defectueux"] * cout(x["item_code"]) for x in rebut), 3)},
+        },
+    }
     resultat = {
         "totaux": v["totaux"], "lignes": v["lignes"], "imports": imp,
         "initial": {"articles": len({l["item_code"] for l in initial}),
@@ -873,8 +1005,9 @@ def stock(annee, article: str | None = None) -> dict:
                     "ajouts": {"articles": len(ajouts), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in ajouts), 3)}},
         "entrees": {"lignes": len(e["lignes"]), "hors_stock": e["hors_stock"]},
         "sorties": s["info"],
+        "ecarts": ecarts,
         "transformations": {
-            "pieces": sum(1 for t in tr if t["piece"]), "inventaires": any(not t["piece"] for t in tr),
+            "pieces": len(tr), "declarees": len(v["correspondances"]),
             "consommes": sum(1 for l in v["lignes"] if l["qty_transfo"] < -1e-6),
             "produits": sum(1 for l in v["lignes"] if l["qty_transfo"] > 1e-6),
             "valeur": round(sum(l["valeur_transfo"] for l in v["lignes"] if l["valeur_transfo"] > 0), 3),
@@ -887,6 +1020,9 @@ def stock(annee, article: str | None = None) -> dict:
                                 for t in tr for l in t["lignes"] if l["item_code"] == article],
             "ajout": next(({"qty": l["qty"], "valeur": l["valeur"], "annee": origine["depart"]} for l in ajouts if l["item_code"] == article), None),
             "transfo": next(({"qty": l["qty_transfo"], "valeur": l["valeur_transfo"]} for l in v["lignes"] if l["item_code"] == article), None),
+            "ecart": next(({"qty": l["qty_ecart"], "valeur": l["valeur_ecart"], "a_verifier": "a_verifier" in l["alertes"]}
+                           for l in v["lignes"] if l["item_code"] == article and abs(l["qty_ecart"]) > 1e-6), None),
+            "correspondances": [c for c in v["correspondances"] if article in (c["de"], c["vers"])],
             "entrees": [{**l, "qty": round(l["qty"], 3), "montant": round(l["montant"], 3)} for l in e["lignes"] if l["item_code"] == article],
             "sorties": [{**l, "qty": round(l["qty"], 3)} for l in s["lignes"] if l["item_code"] == article],
         }
