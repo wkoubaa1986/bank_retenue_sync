@@ -641,6 +641,43 @@ class Reprise(TestCase):
         self.assertFalse(self.fiche.transactions)
         self.assertIn("1 réclamation BIAT écartée sera de nouveau examinée", self.fiche.add_comment.call_args.args[1])
 
+    def test_annulation_automatique_trace_le_reexamen_de_l_autre_ticket(self):
+        a, b = LIBRES[:2]
+        self.remise([a, b])
+        self.fiche.add_comment = Mock()
+        ecartee = frappe._dict(name="L1", paiement_retenu=a.name, autorisation="123456", date_achat=a.date,
+                               montant=a.montant, remise="F", ecriture="JE")
+        ecartee.decision = Z._identite(ecartee, a.name, "JE")
+        autre = dict(name="L2", autorisation="123456", date_achat=b.date, montant=b.montant)
+        with patch.object(Z, "_retenues", return_value=[ecartee]) as relire:
+            r, = Z.rendre_a_biat([autre], [a, b], {a.name, b.name}, [])
+        relire.assert_called_once_with("F", verrouiller=True)
+        self.assertEqual(r["paiement"], b.name)
+        self.je.cancel.assert_called_once()
+        self.assertFalse(self.fiche.transactions)
+        self.fiche.add_comment.assert_called_once()
+        self.assertIn("1 réclamation BIAT écartée sera de nouveau examinée", self.fiche.add_comment.call_args.args[1])
+
+    def test_un_autre_ticket_rejoue_la_fiche_sans_effacer_le_rejet(self):
+        a = LIBRES[0]
+        self.remise([a])
+        t = dict(name="L", paiement_retenu=a.name, autorisation="123456", date_achat=a.date, montant=a.montant)
+        t["reclamation_ecartee"] = Z._identite(t, a.name, "JE")
+        vrai = paiement("VRAI", 169)
+        corrige = dict(a, reference="999999-")
+        for libres in ([], [dict(vrai, montant=180)], [vrai, paiement("AUTRE", 169)]):
+            with patch.object(Z, "paiements_libres", return_value=libres):
+                r, = Z.rendre_a_biat([t], [corrige, vrai], {a.name}, [])
+                self.assertEqual((r["paiement"], r["paiement_retenu"]), (None, a.name))
+        with patch.object(Z, "paiements_libres", return_value=[vrai]):
+            r, = Z.rendre_a_biat([t], [corrige, vrai], {a.name}, [])
+        self.assertEqual((r["paiement"], r["reclamation_ecartee"]), ("VRAI", t["reclamation_ecartee"]))
+        # Le nouveau paiement disparaît à son tour. Le rejet de l'ancien vaut toujours.
+        t.update(r, paiement_retenu=None)
+        r, = Z.rendre_a_biat([t], [a], {a.name}, [])
+        self.assertEqual((r["paiement"], r["paiement_retenu"]), (None, a.name))
+        self.je.cancel.assert_not_called()
+
     def test_deuxieme_essai_annulation_journal_partiel_sans_double_notification(self):
         from bank_retenue_sync.tasks import passages
 

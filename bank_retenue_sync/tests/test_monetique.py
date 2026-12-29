@@ -672,6 +672,7 @@ class TestPassage(unittest.TestCase):
 
         db = self.enterContext(patch.object(frappe, "db", Mock()))
         self.enterContext(patch.object(frappe.utils, "nowdate", return_value="2026-12-29"))
+        db.get_single_value.return_value = None
         db.get_all.return_value = []
         db.sql_list.side_effect = liste
         db.sql.side_effect = lambda q, v, **kw: [frappe._dict(r) for r in base.execute(
@@ -713,6 +714,49 @@ class TestPassage(unittest.TestCase):
             base.execute("delete from `tabBRS Remise TPE Transaction` where parent='Z'")
             self.assertEqual(M.rapprocher_en_attente(), 1)
             self.assertFalse(Z.decisions_ecartees())
+
+    def test_apres_ecarter_autre_paiement_libre_et_date_meme_apres_45_jours(self):
+        from bank_retenue_sync.bank import tpe_zitouna as Z
+
+        base = self._base_retenue()
+        demande, = Z.reclamations("Z")
+        base.execute("update `tabBRS Remise TPE Transaction` set reclamation_ecartee=? where name='LB'",
+                     (demande["identite"],))
+        jour = datetime.date(2026, 9, 27)
+        t = frappe._dict(name="LB", date_achat=jour, montant=100, autorisation="123456",
+                         paiement_retenu="P", reclamation_ecartee=demande["identite"])
+        t.as_dict = lambda: dict(t)
+        b = frappe._dict(name="B", banque=M.BANQUE, transactions=[t], flags=frappe._dict(),
+                         save=Mock(), add_comment=Mock())
+        b.save.side_effect = lambda: base.execute(
+            "update `tabBRS Remise TPE Transaction` set paiement=?, paiement_retenu=? where parent='B'",
+            (t.paiement, t.paiement_retenu))
+        frappe.db.exists.return_value = True
+        vrai = frappe._dict(name="VRAI", reference="123456-", date=jour, montant=100, carte=True, docstatus=1)
+        caisse = [frappe._dict(vrai, name="P", reference="999999-"), vrai]
+        verrou = frappe._dict(name="VRAI", posting_date=jour, paid_amount=100, payment_type="Receive",
+                              reference_no=vrai.reference, docstatus=1)
+        with patch.object(frappe, "get_doc", return_value=b), patch.object(M, "_paiements", return_value=caisse), \
+                patch.object(M, "verrouiller_paiements", return_value=[verrou]), \
+                patch.object(M, "_pris_ailleurs", return_value={"P"}), patch.object(Z, "defaire") as annuler, \
+                patch.object(Z, "paiements_libres", return_value=[vrai]) as libres:
+            self.assertEqual(M.rapprocher_en_attente(), 0)
+            base.execute("update `tabPayment Entry` set reference_no='999999-'")
+            for candidats in ([], [dict(vrai, date="2026-10-25")], [dict(vrai, montant=99)],
+                              [dict(vrai, reference="654321")], [vrai, dict(vrai, name="DOUBLON")]):
+                libres.return_value = candidats
+                self.assertEqual(M.rapprocher_en_attente(), 0)
+            b.save.assert_not_called()
+            libres.return_value = [vrai]
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            self.assertEqual((b.controle, t.paiement, t.paiement_retenu), (M.BON, "VRAI", None))
+            self.assertEqual(t.reclamation_ecartee, demande["identite"])
+            self.assertEqual(M.rapprocher_en_attente(), 0)
+            annuler.assert_not_called()
+            b.save.assert_called_once()
+            b.add_comment.assert_called_once()
+            self.assertIn("paiement VRAI", b.add_comment.call_args.args[1])
+            self.assertIn("sur P reste écartée", b.add_comment.call_args.args[1])
 
     def test_refus_durable_puis_reference_corrigee_et_vrai_paiement_biat(self):
         from bank_retenue_sync.bank import tpe_zitouna as Z

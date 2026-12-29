@@ -1092,10 +1092,18 @@ def _rapprocher(nom, alertes, *, tentees=None):
         else:
             reponses = rapprocher_transactions(transactions, paiements, pris, deux_terminaux=partage)
         for ligne, reponse in zip(doc.transactions, reponses):
+            ancien = ligne.get("paiement_retenu")
+            nouveau = reponse["paiement"]
+            if reponse.get("reclamation_ecartee") and ancien and nouveau:
+                doc.add_comment("Info", frappe.utils.escape_html(
+                    f"Autorisation {ligne.autorisation} retrouvée sur le paiement {nouveau}. "
+                    f"La réclamation sur {ancien} reste écartée."))
             ligne.paiement_retenu = None
             ligne.update(reponse)
+            # L'identité écartée ne désigne que l'ancienne écriture et l'ancien
+            # paiement. Elle doit survivre si le nouveau paiement disparaît à son tour.
             if not ligne.paiement_retenu:
-                ligne.reclamation_ecartee = None
+                ligne.reclamation_ecartee = reponse.get("reclamation_ecartee")
             if int(ligne.get("ecart_accepte") or 0) and not ecart_est_accepte(ligne.as_dict()):
                 # le paiement a ete corrige, ou son montant a change : l'ecart accepte n'est plus celui-la
                 ligne.update({"ecart_accepte": 0, "ecart_montant": 0, "ecart_motif": "", "ecart_par": "", "ecart_le": None})

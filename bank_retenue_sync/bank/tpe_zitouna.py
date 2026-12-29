@@ -432,7 +432,9 @@ def defaire(nom, ecriture, *, statut_attendu=None, reclames=(), ecartees_attendu
         if reclames and je.get("clearance_date"):
             frappe.throw("L’écriture est déjà pointée en banque.")
         _verifier_ecriture(doc, je)
-    ecartees = decisions_ecartees(nom, verrouiller=True)[nom] if not reclames else 0
+    # Une autre fiche BIAT peut provoquer l'annulation automatique de toute la
+    # remise. Tracer aussi les décisions qu'elle libère sur les autres tickets.
+    ecartees = decisions_ecartees(nom, verrouiller=True)[nom]
     if ecartees_attendues is not None and ecartees != ecartees_attendues:
         frappe.throw("Le nombre de réclamations BIAT écartées a changé. Actualisez les cartes.")
     raison = _motif_biat(reclames) if reclames else "Rapprochement défait à la main."
@@ -524,10 +526,36 @@ def decisions_ecartees(remise=None, *, verrouiller=False):
     return Counter(t.remise for t in _retenues(remise, verrouiller=verrouiller) if _ecartee(t))
 
 
+def _autre_paiement(t, libres):
+    """Un rejet concerne le paiement Zitouna présenté. Seul un autre ticket libre,
+    sans ambiguïté sur l'autorisation, le montant et la date, peut régler la BIAT."""
+    autorisation = M.autorisation_de(t["autorisation"])
+    candidats = [p for p in libres if autorisation in M.autorisations_de(p["reference"])
+                  and not _preuve_incomplete(t, p, t["montant"])]
+    return candidats[0]["name"] if len(candidats) == 1 else None
+
+
+def _paiement_ecarte(t, affectations):
+    """Retrouver la décision même après le rapprochement avec un autre paiement."""
+    identite = t.get("reclamation_ecartee")
+    if identite:
+        return next((p for p, z in affectations.items() if identite == _identite(t, p, z.ecriture)), None)
+
+
 def lignes_bloquees():
     """Une référence corrigée relance la recherche BIAT dès ce passage, même après 45 jours."""
-    return [t.name for t in _retenues()
-            if _ecartee(t) or (not 0 < (t.essais or 0) < MAX_ESSAIS and _preuve_valide(t))]
+    bloquees, libres = [], None
+    for t in _retenues():
+        if _ecartee(t):
+            if M.autorisation_de(t.autorisation) not in M.autorisations_de(t.reference_no):
+                if libres is None:
+                    libres = paiements_libres(M.compte_attente())
+                if _autre_paiement(t, libres):
+                    continue
+            bloquees.append(t.name)
+        elif not 0 < (t.essais or 0) < MAX_ESSAIS and _preuve_valide(t):
+            bloquees.append(t.name)
+    return bloquees
 
 
 def reclamations(remise, *, verrouiller=False):
@@ -639,14 +667,29 @@ def rendre_a_biat(transactions, paiements, pris, alertes, *, tentees=None):
     reponses = M.rapprocher_transactions(transactions, paiements, pris - par_paiement.keys(), deux_terminaux=True)
     demandes = defaultdict(dict)
     caisse = {p["name"]: p for p in paiements}
+    libres = None
     for t, reponse in zip(transactions, reponses):
         p = reponse["paiement"]
+        ancien = _paiement_ecarte(t, par_paiement)
+        if ancien:
+            # La sélection n'est pas un verrou. Revérifier aussi si une AUTRE
+            # ligne de la fiche a déclenché le contrôle ou si la caisse a changé.
+            references = M.autorisations_de(caisse.get(ancien, {}).get("reference"))
+            if (p and p not in pris and p not in par_paiement and reponse["etat"] == M.TROUVE
+                    and M.autorisation_de(t["autorisation"]) not in references
+                    and not _preuve_incomplete(t, caisse[p], t["montant"])):
+                if libres is None:
+                    libres = paiements_libres(M.compte_attente())
+                if p == t.get("paiement") or p == _autre_paiement(t, libres):
+                    reponse["reclamation_ecartee"] = t["reclamation_ecartee"]
+                    continue
+            reponse["paiement"] = ancien
+            _retenir(reponse, _motif_ecarte(ancien, par_paiement[ancien].name), attendre=True)
+            continue
         if p in par_paiement:
             a = par_paiement[p]
             if motif := _preuve_incomplete(t, caisse[p], a.montant):
                 _retenir(reponse, "Même numéro d’autorisation qu’un paiement déjà rapproché à Zitouna, " + motif)
-            elif t.get("reclamation_ecartee") == _identite(t, p, a.ecriture):
-                _retenir(reponse, _motif_ecarte(p, a.name), attendre=True)
             elif a.a_signaler and ((tentees and a.name in tentees)
                                    or not 0 < (a.essais_automatiques or 0) < MAX_ESSAIS):
                 _retenir(reponse, f"Paiement {p} retenu par la remise Zitouna {a.name}", attendre=True)
