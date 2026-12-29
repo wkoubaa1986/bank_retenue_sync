@@ -90,7 +90,7 @@ def detail_article(annee, article):
 def lire_stock_initial(annee):
     """La liste enregistrée, au format du collage (pour la corriger et la recoller)."""
     _acces()
-    return [l for l in L.reglages(annee)["stock_initial"] if not l.get("ajout")]
+    return [{k: v for k, v in l.items() if k != "retire"} for l in L.reglages(annee)["stock_initial"] if not l.get("ajout")]
 
 
 @frappe.whitelist()
@@ -98,6 +98,14 @@ def combler_negatifs(annee, defaire=0):
     """Ajoute au stock initial ce qui manque aux articles finis en négatif (ou retire ces ajouts : `defaire`)."""
     _acces()
     return L.combler_negatifs(annee, defaire=bool(cint(defaire)))
+
+
+@frappe.whitelist()
+def rapprocher_stock_initial(annee, defaire=0):
+    """Recompose le stock initial saisi pour que le bilan finisse l'année près des quantités d'ERPNext, sans changer sa
+    valeur totale (ou remet la saisie telle quelle : `defaire`). N'écrit rien dans ERPNext."""
+    _acces()
+    return L.rapprocher_initial(annee, defaire=bool(cint(defaire)))
 
 
 @frappe.whitelist()
@@ -112,7 +120,9 @@ def enregistrer_stock_initial(annee, texte, essai=0):
     lu = R.lire_stock_initial(texte, L.articles_connus())
     valeur = round(sum(l["qty"] * l["valeur"] for l in lu["lignes"]), 3)
     if not cint(essai):
-        L.enregistrer(annee, stock_initial=lu["lignes"])
+        # une nouvelle liste : le rapprochement d'ERPNext calculé pour l'ancienne part avec elle
+        L.enregistrer(annee, stock_initial=lu["lignes"],
+                      transformations=[c for c in L.reglages(annee)["transformations"] if c.get("regle") != L.REGLE_INITIAL_RAPPROCHE])
     return {"articles": len(lu["lignes"]), "valeur": valeur, "refus": lu["refus"], "enregistre": not cint(essai)}
 
 

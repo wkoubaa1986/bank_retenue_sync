@@ -554,7 +554,8 @@ class TestStock(unittest.TestCase):
         saisi = [{"item_code": "A", "qty": 10, "valeur": 60}, {"item_code": "B", "qty": 4, "valeur": 100}]
         ajouts = [{"item_code": "A", "qty": 2, "valeur": 50, "ajout": True}, {"item_code": "C", "qty": 1, "valeur": 0, "ajout": True}]
         lignes, info = R.absorber_ajouts(saisi + ajouts)
-        self.assertEqual(info, {"taux": 0.1, "saisi": 1000.0, "ajouts": 100.0})
+        self.assertEqual({k: info[k] for k in ("taux", "coefficient", "saisi", "ajouts", "retire_articles")},
+                         {"taux": 0.1, "coefficient": 0.9, "saisi": 1000.0, "ajouts": 100.0, "retire_articles": 0})
         self.assertAlmostEqual(sum(l["qty"] * l["valeur"] for l in lignes), 1000.0, places=6)
         par = {(l["item_code"], bool(l.get("ajout"))): l for l in lignes}
         self.assertAlmostEqual(par[("A", False)]["valeur"], 54.0)
@@ -569,6 +570,35 @@ class TestStock(unittest.TestCase):
         lignes, info = R.absorber_ajouts(saisi)
         self.assertIs(lignes, saisi)
         self.assertEqual(info["taux"], 0.0)
+
+    def test_stock_initial_rapproche_meme_valeur(self):
+        """Son choix : ôter du stock initial ce que le bilan garde en trop face à ERPNext, sans changer le total."""
+        saisi = [{"item_code": "A", "qty": 100, "valeur": 10}, {"item_code": "B", "qty": 50, "valeur": 20},
+                 {"item_code": "C", "qty": 10, "valeur": 5}, {"item_code": "D", "qty": 4, "valeur": 25}]
+        finales = [{"A": 80, "B": 10, "C": 10, "D": 4, "N": 30}, {"A": 70, "B": 40, "C": 2, "D": 4, "N": 30}]
+        r = R.rapprocher_initial(saisi, finales, {"A": 10, "B": 5, "C": 6, "D": 4, "N": 0})
+        self.assertEqual(r, {"A": 60.0, "B": 10.0, "C": -4.0},
+                         "A : tout le surplus ; B : borné par la fin de la 1re année ; C : il en manque, on ajoute ; N : absent du stock initial")
+        pose = R.poser_retraits(saisi, r)
+        self.assertEqual([(l["qty"], l.get("retire")) for l in pose], [(100, 60.0), (50, 10.0), (10, -4.0), (4, None)])
+        lignes, info = R.absorber_ajouts(pose)
+        self.assertAlmostEqual(sum(l["qty"] * l["valeur"] for l in lignes), 2150.0, places=6, msg="le total saisi ne change pas")
+        self.assertEqual([(l["item_code"], l["qty"], l.get("qty_saisie")) for l in lignes],
+                         [("A", 40.0, 100), ("B", 40.0, 50), ("C", 14.0, 10), ("D", 4, None)])
+        self.assertEqual((info["retire_qty"], info["retire_valeur"], info["retire_articles"], info["saisi"]), (66.0, 780.0, 3, 2150.0))
+        self.assertAlmostEqual(info["coefficient"], 2150 / 1370, places=5)
+        self.assertTrue(all("retire" not in l for l in lignes))
+        # défaire : les quantités saisies n'ont jamais bougé
+        self.assertEqual(R.poser_retraits(pose, {}), saisi)
+        self.assertEqual(R.absorber_ajouts(saisi), (saisi, {"taux": 0.0, "coefficient": 1.0, "saisi": 2150.0, "ajouts": 0.0,
+                                                            "retire_qty": 0.0, "retire_valeur": 0.0, "retire_articles": 0}))
+
+    def test_stock_initial_rapproche_article_vide(self):
+        """Un article entièrement retiré quitte la liste ; ajouts et retraits tiennent ensemble dans le même total."""
+        lignes, info = R.absorber_ajouts([{"item_code": "A", "qty": 10, "valeur": 10, "retire": 10.0},
+                                          {"item_code": "B", "qty": 10, "valeur": 10}, {"item_code": "X", "qty": 2, "valeur": 10, "ajout": True}])
+        self.assertEqual([(l["item_code"], l["qty"], round(l["valeur"], 6)) for l in lignes], [("B", 10, 18.0), ("X", 2, 10)])
+        self.assertEqual((info["saisi"], info["ajouts"], info["coefficient"]), (200.0, 20.0, 1.8))
 
     def test_ajouts_plus_gros_que_l_inventaire(self):
         lignes, info = R.absorber_ajouts([{"item_code": "A", "qty": 1, "valeur": 10}, {"item_code": "B", "qty": 1, "valeur": 30, "ajout": True}])

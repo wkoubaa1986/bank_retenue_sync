@@ -969,21 +969,78 @@ def combler(ajouts: dict, lignes: list, valeur_de) -> int:
 
 
 def absorber_ajouts(lignes: list) -> tuple:
-    """Le stock initial saisi et ses lignes « ajout » (ce qui manquait aux articles finis en négatif), sans que le
-    total change (choix du propriétaire, 29/12/2026) : la valeur unitaire de chaque ligne saisie baisse du même taux,
-    de quoi absorber la valeur des ajouts. Le total reste celui de l'inventaire saisi ; les quantités ne bougent pas.
+    """Le stock initial saisi, ses lignes « ajout » (ce qui manquait aux articles finis en négatif) et ses retraits
+    (`retire` : quantité ôtée d'une ligne pour rapprocher le bilan des quantités d'ERPNext, voir `rapprocher_initial` ;
+    négative, elle s'ajoute), sans que le total change (choix du propriétaire, 29/12/2026) : la valeur unitaire de
+    chaque ligne saisie bouge du même taux. Le total reste celui de l'inventaire saisi.
 
-    Rend (lignes, {"taux", "saisi", "ajouts"}) ; chaque ligne saisie garde sa valeur d'origine dans `valeur_saisie`.
-    Si les ajouts valaient plus que tout l'inventaire, les lignes saisies tombent à zéro (taux 1), pas en dessous."""
+    Rend (lignes, {"taux", "coefficient", "saisi", "ajouts", "retire_qty", "retire_valeur", "retire_articles"}) ;
+    chaque ligne saisie garde sa valeur d'origine dans `valeur_saisie` (et sa quantité dans `qty_saisie` si elle a
+    changé). `taux` : la baisse des valeurs saisies (négatif : une hausse). Si les ajouts valaient plus que tout
+    l'inventaire, les lignes saisies tombent à zéro (taux 1), pas en dessous."""
+    def reste(l):
+        return max(float(l["qty"] or 0) - float(l.get("retire") or 0), 0.0)
+
     base = [l for l in lignes if not l.get("ajout")]
     ajouts = [l for l in lignes if l.get("ajout")]
-    total = lambda ls: sum(float(l["qty"] or 0) * float(l["valeur"] or 0) for l in ls)
-    saisi, ajoute = total(base), total(ajouts)
-    if ajoute <= 1e-9 or saisi <= 1e-9:
-        return lignes, {"taux": 0.0, "saisi": round(saisi, 3), "ajouts": round(ajoute, 3)}
-    garde = max(saisi - ajoute, 0.0) / saisi
-    return ([dict(l, valeur=float(l["valeur"] or 0) * garde, valeur_saisie=l["valeur"]) for l in base] + ajouts,
-            {"taux": round(1 - garde, 6), "saisi": round(saisi, 3), "ajouts": round(ajoute, 3)})
+    touchees = [l for l in lignes if abs(float(l.get("retire") or 0)) > 1e-9]
+    saisi = sum(float(l["qty"] or 0) * float(l["valeur"] or 0) for l in base)
+    brut = sum(reste(l) * float(l["valeur"] or 0) for l in base)
+    ajoute = sum(reste(l) * float(l["valeur"] or 0) for l in ajouts)
+    info = {"taux": 0.0, "coefficient": 1.0, "saisi": round(saisi, 3), "ajouts": round(ajoute, 3),
+            "retire_qty": round(sum(float(l["qty"] or 0) - reste(l) for l in touchees), 6),
+            "retire_valeur": round(sum((float(l["qty"] or 0) - reste(l)) * float(l["valeur"] or 0) for l in touchees), 3),
+            "retire_articles": len({l["item_code"] for l in touchees})}
+    if (ajoute <= 1e-9 and not touchees) or saisi <= 1e-9 or brut <= 1e-9:
+        return lignes, info
+    garde = max(saisi - ajoute, 0.0) / brut
+    info.update(taux=round(1 - garde, 6), coefficient=round(garde, 6))
+
+    def rendue(l, **plus):
+        if not l.get("retire"):
+            return dict(l, **plus) if plus else l
+        return dict({k: v for k, v in l.items() if k != "retire"}, qty=round(reste(l), 6), qty_saisie=l["qty"], **plus)
+
+    return ([rendue(l, valeur=float(l["valeur"] or 0) * garde, valeur_saisie=l["valeur"]) for l in base if reste(l) > 1e-9 or not l.get("retire")]
+            + [rendue(l) for l in ajouts if reste(l) > 1e-9 or not l.get("retire")], info)
+
+
+def rapprocher_initial(lignes: list, finales: list, cible: dict) -> dict:
+    """Ce qu'il faut ôter du stock initial pour que le bilan finisse près des quantités d'ERPNext (`cible` : {article:
+    quantité}). `lignes` : le stock initial sans retrait ; `finales` : [{article: quantité finale}] de chaque année de
+    la chaîne, calculées sans retrait, la dernière étant celle qu'on rapproche.
+
+    Par article : le surplus de la dernière année, borné par ce que le stock initial contient et par la quantité
+    finale de chaque année (rien ne doit finir en négatif). S'il en manque au bilan, la quantité est ajoutée (retrait
+    négatif). Un article absent du stock initial n'est pas touché : son surplus vient des achats.
+    Rend {article: quantité à retirer}."""
+    q0 = {}
+    for l in lignes:
+        q0[l["item_code"]] = q0.get(l["item_code"], 0.0) + float(l["qty"] or 0)
+    res = {}
+    for code, q in q0.items():
+        ecart = finales[-1].get(code, 0.0) - max(cible.get(code, 0.0), 0.0)
+        if ecart > 1e-6:
+            ecart = min([ecart, q] + [max(f.get(code, 0.0), 0.0) for f in finales])
+        if abs(ecart) > 1e-6:
+            res[code] = round(ecart, 6)
+    return res
+
+
+def poser_retraits(lignes: list, retraits: dict) -> list:
+    """Le stock initial avec ses retraits (`retire`), répartis entre les lignes d'un même article selon leur quantité.
+    Les quantités saisies ne sont pas modifiées : retirer la marque rend la liste d'origine."""
+    q0 = {}
+    for l in lignes:
+        q0[l["item_code"]] = q0.get(l["item_code"], 0.0) + float(l["qty"] or 0)
+    res = []
+    for l in lignes:
+        l = {k: v for k, v in l.items() if k != "retire"}
+        r, q = retraits.get(l["item_code"], 0.0), q0[l["item_code"]]
+        if abs(r) > 1e-6 and q > 1e-9:
+            l["retire"] = round(r * float(l["qty"] or 0) / q, 6)
+        res.append(l)
+    return res
 
 
 def reporter(lignes: list) -> list:
