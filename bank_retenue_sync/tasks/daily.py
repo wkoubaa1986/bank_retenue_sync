@@ -161,7 +161,9 @@ def verification_bancaire_job(declencheur: str = "planifié"):
     except Exception as e:
         frappe.log_error(f"ouverture du journal de passage echouee\n{e}", "brs verification")
         out = _safe("verification_bancaire", lambda: orchestrator.run_verification_bancaire())
-        _passage_biat()
+        biat = _passage_biat()
+        if out is not None:
+            out["tpe_zitouna"] = _passage_tpe_zitouna(biat)
         return out
     try:
         out = orchestrator.run_verification_bancaire()
@@ -175,9 +177,26 @@ def verification_bancaire_job(declencheur: str = "planifié"):
         passages.fermer(nom, exception=e)
         return None
     out["biat"] = _passage_biat()
+    out["tpe_zitouna"] = _passage_tpe_zitouna(out["biat"])
     passages.fermer(nom, out=out)
     _demander_recharges_total()
     return out
+
+
+def _passage_tpe_zitouna(biat):
+    """Les autorisations du relevé BIAT ont priorité sur les rapprochements par somme."""
+    from bank_retenue_sync.bank import tpe_zitouna
+
+    if biat.get("cartes_non_lues") or (biat.get("erreur") and "cartes" not in biat):
+        return "Rapprochement différé, relevé monétique BIAT indisponible."
+    try:
+        out = tpe_zitouna.traiter()
+        frappe.db.commit()
+        return out
+    except Exception:
+        frappe.db.rollback()
+        frappe.log_error(title="Cartes Zitouna", message=frappe.get_traceback())
+        return {"erreur": "Échec du rapprochement des cartes Zitouna. Consulter le journal des erreurs."}
 
 
 def _demander_recharges_total():

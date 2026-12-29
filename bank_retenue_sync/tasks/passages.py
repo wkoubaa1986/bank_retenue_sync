@@ -35,6 +35,7 @@ ETAPES = (
     ("ecritures", "Écriture mensuelle de frais"), ("reclassification_frais", "Reclassification (frais)"),
     # La BIAT passe apres Zitouna, dans le MEME journal : une connexion refusee par son portail se voit ici.
     ("biat", "BIAT (relevé, remises, virements)"),
+    ("tpe_zitouna", "Cartes Zitouna"),
 )
 #: compteurs de l'import (pas des etapes) : repris dans la ligne « Export bancaire »
 COMPTEURS = ("crees", "revus")
@@ -70,6 +71,9 @@ def _detail_de(cle, valeur, out=None) -> str:
         return "%s — %s nouveau(x), %s revu(s)" % (valeur or "—", out.get("crees", 0), out.get("revus", 0))
     if valeur is None:
         return "non lancée"
+    if cle == "tpe_zitouna" and isinstance(valeur, dict):
+        return "%d écriture(s) créée(s), %d remise(s) à vérifier" % (
+            len(valeur.get("ecritures") or []), valeur.get("a_verifier") or 0)
     if cle == "biat" and isinstance(valeur, dict):
         if valeur.get("suspendu") and valeur.get("motif") == "refus":
             releve = "relevé suspendu, connexion refusée par la banque (compte verrouillé ?) : à faire rétablir"

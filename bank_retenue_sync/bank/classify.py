@@ -171,6 +171,8 @@ class LinkContext:
     je_sens_banque: dict = field(default_factory=dict)
     # Pièces encore actives, déjà rattachées au registre avant le retour de la banque.
     pieces_cartes: dict = field(default_factory=dict)
+    remises_tpe: dict = field(default_factory=dict)
+    commissions_tpe: dict | None = None
 
 
 def pieces_cartes(cles) -> dict:
@@ -212,6 +214,7 @@ def _bascules_zitouna() -> tuple:
 
 def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
     """Charge les index depuis la base. Un seul passage par run."""
+    from bank_retenue_sync.bank import tpe_zitouna
     from bank_retenue_sync.encaissement import especes, pending
     from bank_retenue_sync.expenses import lookup
 
@@ -250,6 +253,7 @@ def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
     je_par_reference = _sans_ecritures_de_frais(
         lookup.journal_entries_by_bank_reference(refs, pieces_from, date_to), cheque_index)
     return LinkContext(
+        remises_tpe=tpe_zitouna.fiches() if any(R.is_remise_tpe(m) for m in movements or []) else {},
         corrections=corrections,
         bascules=bascules,
         consumed=pending.consumed_bank_keys(),
@@ -273,7 +277,8 @@ def build_context(movements: list, date_from=None, date_to=None) -> LinkContext:
                                          pluck="name")),
         banque_par_cle=banque_par_cle,
         liens_manuels=liens_manuels_enrichis(registry.liens_manuels()),
-        pieces_cartes=pieces_cartes([m["cle"] for m in (movements or []) if m.get("cle") and R.is_reglement_cb(m)]),
+        pieces_cartes=pieces_cartes([m["cle"] for m in (movements or []) if m.get("cle")
+                                     and (R.is_reglement_cb(m) or R.is_remise_tpe(m))]),
     )
 
 
@@ -1321,6 +1326,29 @@ def classify_one(m: dict, context: LinkContext, rules=None, autre_cb=None) -> Cl
     c.action = rule.action
     c.numero = R.extract_numero(rule, m)
 
+    if rule.key == "remise_tpe":
+        # Une remise indécise ne doit pas être prise par l'appariement générique au montant.
+        fiche = context.remises_tpe.get(c.cle)
+        c.groupe = "tpe:" + (fiche["name"] if fiche else c.cle)
+        c.raison = "Remise Zitouna à rapprocher dans Cartes (TPE)."
+        pieces = _pieces_carte(m, context) if not fiche else []
+        if not fiche and pieces:
+            c.document_type, c.document_name = pieces[0]
+            c.raison = "Remise Zitouna avec une pièce existante à contrôler avant rapprochement."
+        if fiche:
+            c.document_type, c.document_name = "BRS Remise TPE", fiche["name"]
+            if (fiche.get("docstatus") in (0, 1) and fiche.get("ecriture")
+                    and round(fiche["brut"], 3) == credit):
+                c.document_type, c.document_name = "Journal Entry", fiche["ecriture"]
+                c.statut = STATUT_IDENTIFIE if fiche["docstatus"] else STATUT_IDENTIFIE_BROUILLON
+                c.montant_document = credit
+                c.raison = f"Remise Zitouna {fiche['name']} rapprochée par la somme des paiements."
+                if not fiche["docstatus"]:
+                    c.raison += " Écriture en brouillon."
+            else:
+                c.raison = "Remise Zitouna à contrôler. Écriture absente, annulée ou montant différent."
+        return c
+
     if rule.key == R.REGLE_CREDIT_CB:
         c.raison = ("Crédit sur carte sans débit correspondant de même référence et de même montant. "
                     "Vérifier s’il s’agit d’un remboursement du commerçant.")
@@ -1366,6 +1394,14 @@ def classify_one(m: dict, context: LinkContext, rules=None, autre_cb=None) -> Cl
         else:
             c.statut = STATUT_A_VERIFIER
             c.raison = "frais bancaires : traites par agregat journalier, jamais a l'unite"
+        if rule.key == "com_tpe":
+            from bank_retenue_sync.bank import monetique
+
+            remise = (context.commissions_tpe or {}).get(c.cle)
+            c.raison = (monetique.raison_prelevement(debit, remise, remise["brut"]) if remise else
+                        "Commission du terminal Zitouna sans remise unique de même référence.")
+        elif rule.key == "frais_tpe":
+            c.raison = rule.label + " (hors commission sur remise)."
     elif rule.action == R.ACTION_FLUX:
         _resoudre_flux(rule, m, c.numero, c, context)
     elif rule.action == R.ACTION_JOURNAL:
@@ -1568,8 +1604,12 @@ def apparier_restants(classifications: list, context: LinkContext) -> int:
 
 
 def classify(movements: list, context: LinkContext = None, rules=None, paires_cb=None) -> list:
+    from bank_retenue_sync.bank import tpe_zitouna
+
     movements = _avec_cles(movements or [])
     context = context if context is not None else build_context(movements)
+    if context.commissions_tpe is None:
+        context.commissions_tpe = tpe_zitouna.commissions(movements)
     # Passe de groupe AVANT la passe ligne a ligne : chaque ligne d'une echeance a besoin du
     # verdict de son groupe. Un contexte deja renseigne (tests, rejeu) n'est pas recalcule.
     if not context.echeances:
@@ -1624,6 +1664,9 @@ def run(date_from=None, date_to=None, movements=None, persist: bool = True,
                                        if cle in cles and autre["cle"] not in cles]
     context = build_context(movements, date_from, date_to)
     if partiel:
+        from bank_retenue_sync.bank import tpe_zitouna
+
+        context.commissions_tpe = tpe_zitouna.commissions(tous)
         context.annulations = apparier_annulations(tous)
     classifications = classify(movements, context, paires_cb=paires_cb)
     out = {"mouvements": len(movements), "kpi": summarize(classifications)}

@@ -344,11 +344,11 @@ def lire_pdf(contenu: bytes) -> dict:
     return lire_lignes(lignes_du_pdf(contenu))
 
 
-def nom_remise(date_traitement, terminal, remise) -> str:
+def nom_remise(date_traitement, terminal, remise, banque=BANQUE) -> str:
     """« TPE-BIAT-20261116-01-0006 » : une remise = un terminal, un numero, un jour de traitement (le numero
     seul repasse par les memes valeurs)."""
     jour = date_traitement.strftime("%Y%m%d") if hasattr(date_traitement, "strftime") else str(date_traitement or "").replace("-", "")
-    return f"TPE-{BANQUE}-{jour}-{str(terminal or '').strip() or '00'}-{str(remise or '').strip()}"
+    return f"TPE-{banque}-{jour}-{str(terminal or '').strip() or '00'}-{str(remise or '').strip()}"
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +392,7 @@ def _en_date(valeur):
     return datetime.date.fromisoformat(str(valeur)[:10])
 
 
-def rapprocher_transactions(transactions: list, paiements: list, deja_pris=()) -> list:
+def rapprocher_transactions(transactions: list, paiements: list, deja_pris=(), *, deux_terminaux=False) -> list:
     """Pour chaque transaction du releve, le paiement d'ERPNext qui lui correspond. Pur.
 
     `transactions` : [{autorisation, montant, date_achat}] ; `paiements` : [{name, reference, montant, date,
@@ -404,7 +404,7 @@ def rapprocher_transactions(transactions: list, paiements: list, deja_pris=()) -
        different -> « Montant différent » (le paiement est designe, l'ecart est a regarder).
     2. Sinon par le MONTANT, parmi les paiements par carte des jours voisins que personne n'a pris : un seul
        candidat -> « Trouvé par le montant » (la reference saisie n'est pas l'autorisation) ; plusieurs ->
-       on ne choisit pas.
+       on ne choisit pas. Quand deux terminaux partagent le compte, aucun repli sur le montant.
     3. Sinon « Introuvable » : la banque a encaisse une carte que la caisse n'a pas saisie (ou pas en carte)."""
     pris = set(deja_pris or ())
     reponses = [None] * len(transactions)
@@ -421,6 +421,10 @@ def rapprocher_transactions(transactions: list, paiements: list, deja_pris=()) -
         if not candidats:
             continue
         exacts = [p for p in candidats if abs(_m(p.get("montant")) - _m(t.get("montant"))) <= TOLERANCE]
+        if deux_terminaux and len(exacts or candidats) > 1:
+            reponses[i] = {"etat": INTROUVABLE, "paiement": None, "client": "", "montant_erp": 0.0,
+                           "remarque": "plusieurs paiements portent cette autorisation, vérifier le ticket BIAT"}
+            continue
         p = (exacts or candidats)[0]
         pris.add(p["name"])
         remarque = ""
@@ -438,7 +442,10 @@ def rapprocher_transactions(transactions: list, paiements: list, deja_pris=()) -
                      if p.get("carte") and p["name"] not in pris
                      and abs(_m(p.get("montant")) - _m(t.get("montant"))) <= TOLERANCE
                      and (_jours(p.get("date"), t.get("date_achat")) or 0) <= FENETRE_PAIEMENT]
-        if len(candidats) == 1:
+        if candidats and deux_terminaux:
+            reponses[i] = {"etat": INTROUVABLE, "paiement": None, "client": "", "montant_erp": 0.0,
+                           "remarque": "deux terminaux en service, vérifier l’autorisation du ticket BIAT"}
+        elif len(candidats) == 1:
             p = candidats[0]
             pris.add(p["name"])
             reponses[i] = {"etat": TROUVE_MONTANT, "paiement": p["name"], "client": p.get("client") or "",
@@ -944,11 +951,23 @@ def _paiements(debut, fin) -> list:
     return lignes
 
 
+def verrouiller_paiements(noms):
+    """Les deux terminaux réservent les paiements dans le même ordre avant de les affecter."""
+    import frappe
+
+    if not noms:
+        return []
+    return frappe.db.sql(
+        """select name, docstatus, company, paid_to, received_amount, mode_of_payment, payment_type,
+                  posting_date, reference_no from `tabPayment Entry`
+           where name in %s order by name for update""", (tuple(noms),), as_dict=True)
+
+
 def _pris_ailleurs(nom: str) -> set:
     import frappe
 
     return {p for (p,) in frappe.db.sql(
-        f"select paiement from `tab{DOCTYPE_TRANSACTION}` where ifnull(paiement, '') != '' and parent != %s", (nom,))}
+        f"select paiement from `tab{DOCTYPE_TRANSACTION}` where ifnull(paiement, '') != '' and parent != %s for update", (nom,))}
 
 
 def rapprocher(nom: str) -> dict:
@@ -957,12 +976,22 @@ def rapprocher(nom: str) -> dict:
     import frappe
 
     doc = frappe.get_doc(DOCTYPE, nom)
+    if doc.banque != BANQUE:
+        frappe.throw("Le relevé monétique concerne uniquement les remises BIAT.")
     transactions = [t.as_dict() for t in doc.get("transactions") or []]
     if transactions:
         jours = [t["date_achat"] for t in transactions if t.get("date_achat")] or [doc.date_traitement]
         paiements = _paiements(min(jours) - datetime.timedelta(days=4 * FENETRE_PAIEMENT),
                                max(jours) + datetime.timedelta(days=4 * FENETRE_PAIEMENT))
-        for ligne, reponse in zip(doc.transactions, rapprocher_transactions(transactions, paiements, _pris_ailleurs(nom))):
+        # Dès que le compte d'attente est partagé, le montant seul ne distingue
+        # plus les terminaux. L'autorisation du relevé BIAT reste prioritaire.
+        partage = any(frappe.db.exists("BRS Bank Movement", {"banque": "Zitouna", "operation_norm": ["like", motif]})
+                      for motif in ("COMMTRANSACTIONTPE%", "REMCOMMERCANTNAT%"))
+        cles = {autorisation_de(t.get("autorisation")) for t in transactions}
+        verrouiller_paiements([p["name"] for p in paiements if (p["carte"] and not partage)
+                               or cles.intersection(autorisations_de(p.get("reference")))])
+        reponses = rapprocher_transactions(transactions, paiements, _pris_ailleurs(nom), deux_terminaux=partage)
+        for ligne, reponse in zip(doc.transactions, reponses):
             ligne.update(reponse)
             if int(ligne.get("ecart_accepte") or 0) and not ecart_est_accepte(ligne.as_dict()):
                 # le paiement a ete corrige, ou son montant a change : l'ecart accepte n'est plus celui-la
@@ -981,7 +1010,7 @@ def rapprocher_en_attente(jours: int = 45) -> int:
     paiement apres le passage de la banque. -> nombre de fiches revues."""
     import frappe
 
-    noms = frappe.db.get_all(DOCTYPE, filters={"controle": ["!=", BON],
+    noms = frappe.db.get_all(DOCTYPE, filters={"banque": BANQUE, "controle": ["!=", BON],
                                                "date_traitement": [">=", frappe.utils.add_days(frappe.utils.nowdate(), -jours)]},
                              pluck="name")
     for nom in noms:

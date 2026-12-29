@@ -19,6 +19,7 @@ DEUX PIEGES QUI DICTENT LA CONCEPTION
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from bank_retenue_sync.bank.movements import _norm_op
@@ -87,6 +88,18 @@ RULES = (
         categorie="carte_bancaire", matcher="rules.is_reglement_cb", priorite=5),
 
     # ============================== CREDITS ==============================
+    # Le terminal Zitouna verse le brut. Les deux débits restent dans les frais du mois.
+    BankRule(
+        key="remise_tpe", label="Remise de cartes nationales Zitouna", sens="credit",
+        categorie="encaissement", sous_categorie="carte", matcher="rules.is_remise_tpe", priorite=10),
+    BankRule(
+        key="com_tpe", label="Commission sur remise de cartes Zitouna", sens="debit",
+        categorie="frais_bancaires", sous_categorie="commission", matcher="rules.is_commission_tpe",
+        action=ACTION_AGREGAT, groupe="jour", priorite=10),
+    BankRule(
+        key="frais_tpe", label="Frais du terminal de paiement Zitouna", sens="debit",
+        categorie="frais_bancaires", sous_categorie="commission", matcher="rules.is_frais_tpe",
+        action=ACTION_AGREGAT, groupe="jour", priorite=10),
     # Priorite 10 : le cheque preavise DOIT passer avant `enc_cheque`, dont les motifs
     # ('ENC','CHEQ') matchent aussi 'ENCAISSCHEQUEPREAVISE'.
     BankRule(
@@ -333,6 +346,21 @@ RULES = (
 )
 
 RULES_BY_KEY = {r.key: r for r in RULES}
+
+
+def is_remise_tpe(m: dict) -> bool:
+    return (m.get("banque", "Zitouna") == "Zitouna"
+            and bool(re.match(r"^\s*REM\s+COMMER[CÇ]ANT\s+NAT\b", m.get("operation") or "", re.I)))
+
+
+def is_commission_tpe(m: dict) -> bool:
+    return (m.get("banque", "Zitouna") == "Zitouna"
+            and bool(re.match(r"^\s*COMMISSION\s+SUR\s+REMISE\s+AC\s*-\s*\d+", m.get("operation") or "", re.I)))
+
+
+def is_frais_tpe(m: dict) -> bool:
+    return (m.get("banque", "Zitouna") == "Zitouna"
+            and bool(re.fullmatch(r"\s*COMM\s+TRANSACTION\s+TPE\s*", m.get("operation") or "", re.I)))
 
 
 def is_reglement_cb(m: dict) -> bool:
