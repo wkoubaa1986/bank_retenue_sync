@@ -337,6 +337,7 @@ class Reprise(TestCase):
         self.db = self.enterContext(patch.object(frappe, "db", Mock()))
         self.enterContext(patch.object(frappe, "throw", side_effect=ValueError))
         self.enterContext(patch.object(M, "compte_attente", return_value="Attente"))
+        self.alerter = Z.alerter
         self.alerte = self.enterContext(patch.object(Z, "alerter"))
         self.erreur = self.enterContext(patch.object(frappe, "log_error"))
         self.reclasse = self.enterContext(patch.object(Z, "_reclasser"))
@@ -639,6 +640,7 @@ class Reprise(TestCase):
             self.assertEqual(defaire("F", "JE", 1, 1), {"cle": "C"})
         self.je.cancel.assert_called_once()
         self.assertFalse(self.fiche.transactions)
+        self.fiche.add_comment.assert_called_once()
         self.assertIn("1 réclamation BIAT écartée sera de nouveau examinée", self.fiche.add_comment.call_args.args[1])
 
     def test_annulation_automatique_trace_le_reexamen_de_l_autre_ticket(self):
@@ -649,13 +651,21 @@ class Reprise(TestCase):
                                montant=a.montant, remise="F", ecriture="JE")
         ecartee.decision = Z._identite(ecartee, a.name, "JE")
         autre = dict(name="L2", autorisation="123456", date_achat=b.date, montant=b.montant)
+        alertes = []
         with patch.object(Z, "_retenues", return_value=[ecartee]) as relire:
-            r, = Z.rendre_a_biat([autre], [a, b], {a.name, b.name}, [])
+            r, = Z.rendre_a_biat([autre], [a, b], {a.name, b.name}, alertes)
         relire.assert_called_once_with("F", verrouiller=True)
         self.assertEqual(r["paiement"], b.name)
         self.je.cancel.assert_called_once()
         self.assertFalse(self.fiche.transactions)
+        self.je.add_comment.assert_called_once()
+        self.alerte.side_effect = self.alerter
+        with patch("bank_retenue_sync.bank.cartes._destinataires", return_value=["A"]), \
+                patch.object(frappe, "get_doc") as creer:
+            Z.notifier_incident(alertes[0])
+        creer.return_value.insert.assert_called_once()
         self.fiche.add_comment.assert_called_once()
+        self.assertIn("Écriture annulée", self.fiche.add_comment.call_args.args[1])
         self.assertIn("1 réclamation BIAT écartée sera de nouveau examinée", self.fiche.add_comment.call_args.args[1])
 
     def test_un_autre_ticket_rejoue_la_fiche_sans_effacer_le_rejet(self):

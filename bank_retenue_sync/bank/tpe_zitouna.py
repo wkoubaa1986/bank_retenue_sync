@@ -442,6 +442,9 @@ def defaire(nom, ecriture, *, statut_attendu=None, reclames=(), ecartees_attendu
         raison += " Vous aviez choisi ce paiement à la main."
     etat = "Brouillon retiré" if je.docstatus == 0 else "Écriture annulée"
     raison += f" {etat} ({ecriture}). Tous les paiements sont libérés. Rechoisissez la remise complète."
+    if ecartees:
+        raison += (" 1 réclamation BIAT écartée sera de nouveau examinée." if ecartees == 1 else
+                   f" {ecartees} réclamations BIAT écartées seront de nouveau examinées.")
     doc.set("transactions", [])
     doc.update(dict(nombre=0, ecriture=None, controle=M.A_SIGNALER, a_signaler=raison, comptabilisation=etat,
                     essais_automatiques=0))
@@ -455,10 +458,9 @@ def defaire(nom, ecriture, *, statut_attendu=None, reclames=(), ecartees_attendu
         frappe.delete_doc("Journal Entry", ecriture)
     if reclames and je.docstatus != 0:
         je.add_comment("Info", frappe.utils.escape_html(f"{nom} — {raison}"))
-    if ecartees:
-        suite = ("1 réclamation BIAT écartée sera de nouveau examinée." if ecartees == 1 else
-                 f"{ecartees} réclamations BIAT écartées seront de nouveau examinées.")
-        doc.add_comment("Info", frappe.utils.escape_html(f"{raison} {suite}"))
+    # En automatique, notifier_incident commente déjà la fiche avec le motif complet.
+    if ecartees and not reclames:
+        doc.add_comment("Info", frappe.utils.escape_html(raison))
     return doc
 
 
