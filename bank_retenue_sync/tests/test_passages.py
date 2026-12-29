@@ -6,6 +6,26 @@ from bank_retenue_sync.tasks import passages as P
 
 
 class TestResume(unittest.TestCase):
+    def test_les_incidents_cartes_sont_visibles_sans_deuxieme_notification(self):
+        from unittest.mock import Mock, patch
+
+        avis = ["Z1 — Écriture annulée", "Z2 — Écriture refusée"]
+        out = {"biat": {"alertes_cartes": avis[:1]}, "tpe_zitouna": {"alertes_cartes": avis[1:]}}
+        with patch.object(P, "frappe", Mock()) as site, patch.object(P, "alerter") as alerter:
+            bilan = P.fermer("passage", out)
+            self.assertEqual(bilan["statut"], "Partial")
+            self.assertFalse(bilan["etapes"][-1]["ok"])
+            for texte in avis:
+                self.assertIn(texte, bilan["etapes"][-1]["detail"])
+                self.assertIn(texte, site.db.set_value.call_args.args[2]["error_log"])
+            alerter.assert_not_called()
+            out["solde"] = {"erreur": "Échec de lecture"}
+            P.fermer("suivant", out)
+            alerter.assert_called_once_with("suivant", "Partial", ["Capture du solde — Échec de lecture"])
+            bilan = P.fermer("import en panne", {"biat": out["biat"]}, exception=ValueError("Export indisponible"))
+            self.assertEqual(bilan["statut"], "Failed")
+            self.assertEqual(bilan["alertes_cartes"], avis[:1])
+
     def test_passage_reussi(self):
         out = {"refresh": "ok", "crees": 8, "revus": 920, "solde": {"solde_banque": 195092.851},
                "reglements": [{"flux": "reglement_aramex", "status": "regle", "je": "ACC-JV-1"},

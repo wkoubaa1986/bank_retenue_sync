@@ -382,19 +382,21 @@ class TestAnnulationCarte(TestCase):
 
     def test_capture_exacte_ou_recalcul_jusqu_a_la_date_de_l_arrete(self):
         fin = date(2026, 12, 31)
-        ancre = frappe._dict(name="S", solde_banque=500, date_solde=fin, derniere_operation=date(2026, 12, 28))
+        ancre = frappe._dict(name="S", solde_banque=500, date_solde=fin, derniere_operation=date(2026, 12, 28),
+                             creation="2026-12-30 17:00:00")
         with patch.object(frappe, "db", Mock()) as db, patch.object(solde, "dernier_solde", return_value=ancre) as lire, \
                 patch.object(solde, "solde_erpnext", return_value=300) as erp, \
-                patch.object(solde, "flux_registre", return_value={"mouvements": 2, "net": -150}) as flux:
+                patch.object(solde, "_flux_arrete", return_value={"mouvements": 2, "net": -150}) as flux:
             db.sql.side_effect = [[(date(2026, 12, 1), fin)], [(0, 150)], [(0, 0)]] * 3
             db.get_all.return_value = []
             exact = solde.decomposition_ecart(fin)
             self.assertEqual(exact["ecart"], 200)
+            self.assertEqual(exact["source_solde"]["ancre"], "jour")
             self.assertNotIn("solde_calcule", exact["source_solde"])
             flux.assert_not_called()
             ancre.date_solde = date(2026, 12, 30)
             estime = solde.decomposition_ecart(fin)
-            flux.assert_called_once_with(date_min=date(2026, 12, 29), date_max=fin)
+            flux.assert_called_once_with(ancre, fin, False)
             erp.assert_called_with(fin)
             self.assertEqual(estime["source_solde"]["solde_calcule"], 350)
             self.assertEqual(estime["source_solde"]["date_capture"], "2026-12-30")
@@ -404,20 +406,78 @@ class TestAnnulationCarte(TestCase):
             self.assertIsNone(sans["ecart"])
             self.assertIsNone(sans["inexplique"])
 
-    def test_derniere_capture_bornee_et_ancienne_sans_date_operation(self):
+    def test_arrete_priorite_des_captures_et_heures_d_import(self):
+        import sqlite3
+
         fin = date(2026, 12, 31)
-        ancre = frappe._dict(name="S", solde_banque=123, date_solde=date(2026, 12, 30))
+        base = sqlite3.connect(":memory:")
+        self.addCleanup(base.close)
+        base.row_factory = sqlite3.Row
+        base.executescript("""
+            create table `tabBRS Solde Bancaire` (
+                name, banque, date_solde, creation, solde_banque, derniere_operation, capture_datetime,
+                solde_erpnext, ecart, type_solde, concordance, compte);
+            create table `tabBRS Bank Movement` (banque, date, creation, credit, debit);
+            insert into `tabBRS Bank Movement` values
+                ('Zitouna','2026-12-30','2026-12-30 17:00:00',100,0),
+                ('Zitouna','2026-12-30','2026-12-30 17:00:01',1000,0),
+                ('Zitouna','2026-12-31','2026-12-31 23:59:59',0,200),
+                ('Zitouna','2026-12-31','2027-01-01 00:00:00',99,0),
+                ('Zitouna','2027-01-01','2027-01-01 05:00:00',0,12),
+                ('Zitouna','2027-01-01','2027-01-01 05:00:01',30,0),
+                ('BIAT','2027-01-01','2027-01-01 04:00:00',500,0);
+        """)
+
+        def lire(requete, valeurs, as_dict=False):
+            rows = base.execute(requete % {k: ":" + k for k in valeurs}, {k: str(v) for k, v in valeurs.items()})
+            return [frappe._dict(r) if as_dict else tuple(r) for r in rows]
+
+        def capture(nom, heure, montant, operation=None, banque="Zitouna"):
+            base.execute("""insert into `tabBRS Solde Bancaire`
+                (name, banque, date_solde, creation, solde_banque, derniere_operation) values (?,?,?,?,?,?)""",
+                         (nom, banque, heure[:10], heure, montant, operation))
+
         with patch.object(frappe, "db", Mock()) as db:
-            db.get_all.side_effect = [[ancre], [], []]
+            db.sql.side_effect = lire
+            db.get_all.return_value = []
+            capture("trop tard", "2027-01-02 07:00:00", 600)
+            capture("autre banque", "2026-12-31 20:00:00", 500, banque="BIAT")
+            self.assertIsNone(solde.solde_derive(fin))
+            capture("avant", "2026-12-30 17:00:00", 300)
             estime = solde.solde_derive(fin)
-            filtre = db.get_all.call_args_list[0].kwargs["filters"]
-            self.assertEqual(filtre["date_solde"], ["<=", fin])
-            self.assertEqual(filtre["capture_datetime"], ["<", date(2027, 1, 1)])
-            self.assertEqual(db.get_all.call_args.kwargs["filters"]["date"], ["<=", fin])
-            self.assertEqual(estime["ancre"], "date_solde")
-            self.assertEqual(estime["solde_calcule"], 123)
-            ancre.derniere_operation = date(2027, 1, 2)
-            self.assertIsNone(solde.solde_derive(fin, ancre=ancre))
+            self.assertEqual((estime["ancre"], estime["mouvements_ajoutes"], estime["solde_calcule"]),
+                             ("imports", 2, 1100))
+            capture("tardive", "2027-01-01 07:00:00", 1200)
+            capture("matin", "2027-01-01 05:00:00", 1088)
+            estime = solde.solde_derive(fin)
+            self.assertEqual((estime["ancre"], estime["capture"], estime["net_ajoute"], estime["solde_calcule"]),
+                             ("lendemain", "matin", 12, 1100))
+            capture("veille incluse", "2027-01-01 04:00:00", 1100, "2026-12-31")
+            self.assertEqual(solde.solde_derive(fin)["mouvements_ajoutes"], 0)
+            capture("midi", "2026-12-31 12:00:00", 800)
+            capture("soir", "2026-12-31 17:00:00", 1100)
+            self.assertEqual(solde.dernier_solde(fin).name, "soir")
+            self.assertIsNone(solde.solde_derive(fin))
+
+    def test_api_au_jour_demande_et_non_au_solde_brut_du_lendemain(self):
+        import inspect
+
+        ancre = frappe._dict(name="S", solde_banque=500, date_solde=date(2027, 1, 1))
+        fin = date(2026, 12, 31)
+        source = {"ancre": "lendemain", "solde_capture": 500, "solde_calcule": 400}
+        with patch.object(mouvements, "_guard"), patch.object(solde, "dernier_solde", return_value=ancre), \
+                patch.object(solde, "solde_erpnext", return_value=300) as erp, patch.object(solde, "flux_registre"), \
+                patch.object(solde, "decomposition_ecart", return_value={"source_solde": source}) as decomposer, \
+                patch.object(solde, "historique", return_value=[]), patch.object(solde, "ecart_par_categorie"), \
+                patch.object(ecarts, "ecart_net", side_effect=lambda v: v), patch.object(ecarts, "ecart_ouverture"), \
+                patch.object(ecarts, "projection_ecart"), patch("bank_retenue_sync.bank.monetique.pret", return_value=False):
+            bilan = inspect.unwrap(mouvements.get_solde)(date_max=fin)
+        erp.assert_called_once_with(fin)
+        decomposer.assert_called_once_with(date_max=fin, ancre=ancre)
+        self.assertEqual(bilan["banque"], 400)
+        self.assertEqual(bilan["ecart"], 100)
+        self.assertEqual(bilan["releve"]["solde_banque"], 500)
+        self.assertEqual(bilan["derive"], source)
 
     def test_les_banques_ne_partagent_ni_paire_ni_piece(self):
         debit = dict(self.debit, banque="BIAT", cle="b1")

@@ -172,9 +172,8 @@ def verification_bancaire_job(declencheur: str = "planifié"):
         frappe.db.rollback()
         frappe.log_error(f"tache verification_bancaire echouee\n{e}", "brs scheduler")
         biat = _passage_biat()
-        if biat.get("erreur"):
-            e = RuntimeError(f"{e} | BIAT : {biat['erreur']}")
-        passages.fermer(nom, exception=e)
+        # La BIAT peut avoir rouvert une remise même si l'import Zitouna a échoué.
+        passages.fermer(nom, out={"biat": biat}, exception=e)
         return None
     out["biat"] = _passage_biat()
     out["tpe_zitouna"] = _passage_tpe_zitouna(out["biat"])

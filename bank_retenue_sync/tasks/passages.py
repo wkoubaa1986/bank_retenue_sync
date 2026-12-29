@@ -110,18 +110,24 @@ def _detail_de(cle, valeur, out=None) -> str:
 def resume(out: dict) -> dict:
     """{"statut": "Success" | "Partial", "etapes": [{cle, libelle, ok, detail}], "erreurs": [...]}. PUR."""
     out = out or {}
-    etapes, erreurs = [], []
+    etapes, erreurs, alertes_cartes = [], [], []
     connues = {c for c, _l in ETAPES} | set(COMPTEURS)
     for cle, libelle in ETAPES + tuple((k, k) for k in out if k not in connues):
         if cle not in out:
             continue
         errs = _erreurs_de(out[cle])
+        if cle in ("biat", "tpe_zitouna") and isinstance(out[cle], dict):
+            alertes_cartes.extend(out[cle].get("alertes_cartes") or [])
         if cle == "refresh" and isinstance(out[cle], str) and any(m in out[cle].lower() for m in MOTS_PANNE):
             errs = [out[cle][:300]]
         erreurs += ["%s — %s" % (libelle, e) for e in errs]
         etapes.append({"cle": cle, "libelle": libelle, "ok": not errs,
                        "detail": "; ".join(errs)[:300] if errs else _detail_de(cle, out[cle], out)})
-    return {"statut": "Partial" if erreurs else "Success", "etapes": etapes, "erreurs": erreurs}
+    if alertes_cartes:
+        etapes.append({"cle": "alertes_cartes", "libelle": "Cartes à vérifier", "ok": False,
+                       "detail": " · ".join(alertes_cartes)})
+    return {"statut": "Partial" if erreurs or alertes_cartes else "Success", "etapes": etapes,
+            "erreurs": erreurs, "alertes_cartes": alertes_cartes}
 
 
 def interrompus(passages: list, maintenant, delai_min: int = DELAI_INTERROMPU_MIN) -> list:
@@ -147,10 +153,10 @@ def ouvrir(declencheur: str = "planifié") -> str:
 
 def fermer(nom: str, out: dict | None = None, exception: Exception | None = None) -> dict:
     """Ferme la fiche : statut, fin, resume ; alerte si le passage n'est pas un succes."""
+    res = resume(out or {})
     if exception is not None:
-        res = {"statut": "Failed", "etapes": [], "erreurs": [str(exception)[:500]]}
-    else:
-        res = resume(out or {})
+        res["statut"] = "Failed"
+        res["erreurs"].insert(0, str(exception)[:500])
     try:
         ancien = json.loads(frappe.db.get_value(DOCTYPE, nom, "payload") or "{}")
     except Exception:
@@ -158,10 +164,11 @@ def fermer(nom: str, out: dict | None = None, exception: Exception | None = None
     frappe.db.set_value(DOCTYPE, nom, {
         "status": res["statut"], "finished_at": frappe.utils.now_datetime(),
         "payload": json.dumps(dict(ancien, etapes=res["etapes"]), ensure_ascii=False, default=str)[:60000],
-        "error_log": "\n".join(res["erreurs"])[:10000] or None,
+        "error_log": "\n".join(res["erreurs"] + res["alertes_cartes"])[:10000] or None,
     }, update_modified=False)
     frappe.db.commit()
-    if res["statut"] != "Success":
+    # Les incidents Zitouna ont déjà leur notification liée à la remise.
+    if res["erreurs"]:
         alerter(nom, res["statut"], res["erreurs"])
     return res
 

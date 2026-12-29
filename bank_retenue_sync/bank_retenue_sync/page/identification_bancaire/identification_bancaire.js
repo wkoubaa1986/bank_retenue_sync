@@ -1107,7 +1107,7 @@ class IdentificationBancaire {
       const ok = t.etat === "Trouvé" || t.etat === "Trouvé par le montant" || !!t.ecart_accepte;
       const quoi = t.paiement
         ? `<a href="/app/payment-entry/${encodeURIComponent(t.paiement)}" target="_blank">${esc(t.client || t.paiement)}</a>`
-        : `<b style="color:${ROUGE}">${__("aucun paiement dans ERPNext")}</b>`;
+        : `<b style="color:${ROUGE}">${__("Paiement non attribué")}</b>`;
       const caisse = t.statut_caisse === 1 ? __("Encaissé en caisse") : t.statut_caisse === 0 ? __("Brouillon") : __("Paiement absent ou annulé");
       if (r.banque === "Zitouna") {
         return `<div style="padding:8px 0;border-top:1px solid var(--border-color)">
@@ -1171,7 +1171,8 @@ class IdentificationBancaire {
         style="border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;margin-bottom:10px">
         <summary style="cursor:pointer">
           <b>${esc(r.banque)} · ${nb(r.brut)} DT</b> · ${r.nombre || 0} paiement${r.nombre > 1 ? "s" : ""}
-          <div>${verdict}</div>
+          <div>${verdict} ${r.banque === "Zitouna" && r.a_signaler && r.ecriture
+            ? pastille(__("Réclamation BIAT"), ORANGE) : ""}</div>
           <div class="small text-muted">Remise ${esc(r.remise || "")}${r.banque === "BIAT" ? " · " + jour(r.date_traitement) : ""}</div>
         </summary>
         ${creditee && (r.banque === "BIAT" || !r.soumise) ? `<div>Créditée le ${jour(r.date_credit)} · ${nb(r.montant_credite)} DT</div>` : ""}
@@ -1335,7 +1336,7 @@ class IdentificationBancaire {
           const $ecarts = $carte.find("[data-accepter-ecart]");
           if ($ecarts.length === 1) $ecarts.trigger("click");
           else if (!$ecarts.length && !$carte.find("[data-annuler-ecart]").length) {
-            frappe.show_alert({ message: __("Aucun écart de montant à accepter sur cette remise : la transaction en cause n’a pas de paiement en face (« Introuvable »). Saisissez le paiement par carte, puis « Reclassifier »."), indicator: "orange" }, 12);
+            frappe.show_alert({ message: __("Aucun écart à accepter. Vérifiez le motif sur la remise et le ticket de caisse avant de saisir ou de libérer un paiement."), indicator: "orange" }, 12);
           }
         }, 400);
       } else {
@@ -1485,6 +1486,7 @@ class IdentificationBancaire {
         <div class="lbl">Solde banque (réel)</div>
         ${banque}
         ${derive_html}
+        ${s.alertes_zitouna ? `<div class="sub" style="color:var(--text-on-orange,#b9770e)">⚠ ${s.alertes_zitouna} remise(s) Zitouna à vérifier dans Cartes (TPE)</div>` : ""}
       </div>
       <div>
         <div class="lbl">Solde ERPNext</div>
@@ -1592,13 +1594,15 @@ class IdentificationBancaire {
     const source = d.source_solde;
     const estime = source && source.solde_calcule != null;
     const jour = (v) => esc(frappe.datetime.str_to_user(v));
-    const origine = !source ? __("Aucune capture disponible à cette date ou avant.")
+    const correction = !estime ? "" : source.ancre === "lendemain"
+      ? `Première capture du lendemain, le ${jour(source.date_capture)} (${nb(source.solde_capture)} DT).
+          Retrait des mouvements du lendemain déjà inclus (${source.mouvements_ajoutes}).`
+      : `Dernière capture antérieure du ${jour(source.date_capture)} (${nb(source.solde_capture)} DT).
+          Ajout de ${source.mouvements_ajoutes} mouvement(s) importé(s) après cette capture jusqu’à la fin du ${jour(source.date_comparaison)}.`;
+    const origine = !source ? __("Aucune capture disponible pour calculer ce solde.")
       : estime ? `<b>Solde estimé au ${jour(source.date_comparaison)}</b> · ${nb(source.solde_calcule)} DT.
-          Capture du ${jour(source.date_capture)} (${nb(source.solde_capture)} DT),
-          puis ${source.mouvements_ajoutes} mouvement(s) du registre après le ${jour(source.operations_incluses_jusqu_au)}
-          (${signe(source.net_ajoute)} DT). Solde ERPNext au même jour · ${nb(source.erpnext)} DT.
-          ${source.ancre === "date_solde" ? "Dernière opération inconnue, calcul depuis la date du solde." : ""}
-          ${source.registre_asof ? "Dernier mouvement enregistré le " + jour(source.registre_asof) + "." : ""}
+          ${correction} Correction nette de ${signe(source.net_ajoute)} DT.
+          Solde ERPNext au même jour · ${nb(source.erpnext)} DT.
           À confirmer sur le relevé bancaire.`
       : `Solde bancaire de la capture du ${jour(source.date_capture)} · ${nb(source.solde_capture)} DT.
           Solde ERPNext au ${jour(source.date_comparaison)} · ${nb(source.erpnext)} DT.`;
@@ -1614,7 +1618,9 @@ class IdentificationBancaire {
           <p style="color:var(--text-muted)">Comparaison des flux réellement enregistrés de part
           et d'autre, ${esc(per)}. L'<b>effet</b> indique de combien l'écart bougera une fois le
           poste comptabilisé.</p>
-          <p>${origine}</p>
+          <p>${origine} ${source && source.operation_future
+            ? `⚠ La capture indique une opération datée du ${jour(source.operation_future)}. Vérifiez le relevé.` : ""}</p>
+          <div style="overflow-x:auto;max-width:100%" tabindex="0" role="region" aria-label="Comparaison des soldes">
           <table class="table table-bordered" style="font-size:12px">
             <thead><tr><th>Poste</th><th style="text-align:right">Banque</th>
               <th style="text-align:right">ERPNext</th><th style="text-align:right">Manque</th>
@@ -1630,6 +1636,7 @@ class IdentificationBancaire {
                   <th style="text-align:right">${d.inexplique == null ? "—" : nb(d.inexplique)}</th></tr>
             </tfoot>
           </table>
+          </div>
 
           <h5 style="margin-top:18px">Mouvements sans pièce ERPNext (${(d.lignes || []).length})</h5>
           <div style="max-height:260px;overflow:auto">
@@ -2157,6 +2164,10 @@ class IdentificationBancaire {
   _actions_cell(r) {
     const esc = frappe.utils.escape_html;
     const b = [];
+    if (!r.ignore_manuel && (r.arbitrage_cb || {}).decision === "invalide") {
+      if (!frappe.user.has_role("System Manager") && !frappe.user.has_role("Accounts Manager")) return "";
+      return `<div class="ib-act"><button data-arbitrer-cb="${esc(r.cle)}" data-decision="effacer">${__("Effacer la décision")}</button></div>`;
+    }
     if (!r.ignore_manuel && r.autre_cb) {
       const decision = (r.arbitrage_cb || {}).decision;
       if (decision === "separer" || r.statut === "A verifier") {
@@ -2454,13 +2465,16 @@ class IdentificationBancaire {
 
   _arbitrer_cb(cle, decision, autre) {
     const ligne = this._data.rows.find((r) => r.cle === cle);
-    if (!ligne || !ligne.autre_cb) return;
+    const effacer = decision === "effacer";
+    if (!ligne || (effacer ? (ligne.arbitrage_cb || {}).decision !== "invalide" : !ligne.autre_cb)) return;
     const confirmer = decision === "confirmer";
     const choix = (ligne.choix_cb || []).find((c) => c.cle === (autre || ligne.autre_cb));
     if (confirmer && !choix) return;
     const esc = frappe.utils.escape_html;
-    const titre = confirmer ? __("Confirmer l’annulation") : __("Séparer les lignes");
-    const effet = confirmer
+    const titre = effacer ? __("Effacer la décision") : confirmer ? __("Confirmer l’annulation") : __("Séparer les lignes");
+    const effet = effacer
+      ? __("La décision illisible de cette ligne sera effacée. Les mouvements de même référence seront réexaminés.")
+      : confirmer
       ? __("Le débit et le crédit se compensent. Toute pièce déjà rattachée reste à contrôler séparément.")
       : __("Le débit et le crédit seront traités séparément, même au prochain import.");
     const d = new frappe.ui.Dialog({
@@ -2474,13 +2488,13 @@ class IdentificationBancaire {
       ],
       primary_action_label: titre,
       primary_action: async ({ motif }) => {
-        const args = { cle, autre: ligne.autre_cb, decision, motif, precedent: (ligne.arbitrage_cb || {}).le || "" };
+        const args = effacer ? { cle, motif } : { cle, autre: ligne.autre_cb, decision, motif, precedent: (ligne.arbitrage_cb || {}).le || "" };
         if (confirmer) Object.assign(args, {
           autre: choix.cle, precedent_autre: choix.precedent, pieces_vues: JSON.stringify(choix.pieces),
         });
         d.hide();
         try {
-          await frappe.call({ method: this._m("arbitrer_annulation_cb"), type: "POST", freeze: true, args });
+          await frappe.call({ method: this._m(effacer ? "effacer_decision_cb" : "arbitrer_annulation_cb"), type: "POST", freeze: true, args });
         } catch { /* Frappe affiche déjà le motif du refus, notamment en HTTP 417. */ }
         await this.load();
         if (this._autre_banque()) await this._load_solde_biat();

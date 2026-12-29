@@ -41,7 +41,7 @@ class TestArbitrageCarte(unittest.TestCase):
         for cle, sens in (("D", "Debit"), ("C", "Credit")):
             doc = frappe._dict(name=cle, cle=cle, sens=sens, date=date(2026, 12, 31), reference="FTTEST",
                                banque="Zitouna", debit=379 if cle == "D" else 0, credit=379 if cle == "C" else 0,
-                               operation="REGLEMENT CB", groupe=R.GROUPE_ANNULATION_CB + "D",
+                               operation="REGLEMENT CB", groupe=R.GROUPE_ANNULATION_CB + "D", statut=C.STATUT_A_VERIFIER,
                                document_name="JE" if cle == "D" else None,
                                check_permission=Mock(), add_comment=Mock())
             doc.as_dict = lambda d=doc: {k: v for k, v in d.items() if not callable(v)}
@@ -97,6 +97,52 @@ class TestArbitrageCarte(unittest.TestCase):
             with self.subTest(modification=modification), patch.dict(self.docs["C"], modification):
                 with self.assertRaises(ValueError):
                     self.arbitrer("D", "C", "separer", "Erreur de paire")
+        self.db.set_value.assert_not_called()
+
+    def test_refus_serveur_si_deja_identifiee_meme_sans_piece(self):
+        self.ctx.je_par_reference.clear()
+        for doc in self.docs.values():
+            doc.statut, doc.document_name = C.STATUT_IDENTIFIE, None
+        with self.assertRaises(ValueError):
+            self.arbitrer("D", "C", "confirmer", "Retour identifié", pieces_vues="[]")
+        self.db.set_value.assert_not_called()
+        self.arbitrer("D", "C", "separer", "Deux opérations")
+        self.arbitrer("C", "D", "confirmer", "Retour identifié", "T2", pieces_vues="[]")
+
+    def test_effacement_trace_et_reclassement_sans_toucher_aux_pieces(self):
+        from bank_retenue_sync.bank import biat
+
+        effacer = inspect.unwrap(API.effacer_decision_cb)
+        with patch.object(frappe, "only_for") as roles, patch.object(biat, "charger_contexte", return_value={}), \
+                patch.object(API.registry, "liens_manuels", return_value={}), patch.object(biat, "passage") as passage:
+            for banque in ("Zitouna", "BIAT"):
+                for doc in self.docs.values():
+                    doc.banque = banque
+                    doc.groupe = None
+                self.docs["C"].arbitrage_cb = "{invalide"
+                self.db.get_all.return_value = [frappe._dict(d.as_dict()) for d in self.docs.values()]
+                effacer("C", "Correction <test>")
+                self.assertIsNone(self.docs["C"].arbitrage_cb)
+                self.assertEqual(self.docs["C"].groupe, self.docs["D"].groupe)
+                self.assertEqual(self.docs["C"].groupe, R.GROUPE_ANNULATION_CB + "D")
+                self.assertIn("&lt;test&gt;", self.docs["C"].add_comment.call_args.args[1])
+                self.docs["C"].check_permission.assert_called_with("write")
+                roles.assert_called_with(("System Manager", "Accounts Manager"))
+                with self.assertRaises(ValueError):
+                    effacer("C", "Écran périmé")
+            passage.assert_not_called()
+            self.db.commit.assert_not_called()
+
+    def test_effacement_refuse_si_choix_valide_ou_droits_insuffisants(self):
+        effacer = inspect.unwrap(API.effacer_decision_cb)
+        self.docs["D"].arbitrage_cb = dict(autre="C", decision="separer")
+        with patch.object(frappe, "only_for") as roles:
+            with self.assertRaises(ValueError):
+                effacer("D", "Décision valide")
+            self.docs["D"].arbitrage_cb = "{"
+            roles.side_effect = frappe.PermissionError
+            with self.assertRaises(frappe.PermissionError):
+                effacer("D", "Décision à revoir")
         self.db.set_value.assert_not_called()
 
     def test_refus_piece_apparue_disparue_ou_remplacee_meme_sans_reclassement(self):

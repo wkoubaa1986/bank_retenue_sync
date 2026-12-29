@@ -765,7 +765,8 @@ def resume_remises(remises: list, sans_releve: list = (), aujourd_hui=None) -> d
     """Ce que la page affiche en une ligne. Pur.
     -> {nb, en_attente: {nb, net}, creditees, a_signaler, sans_releve: {nb, montant, en_retard}, phrase}"""
     attente = [r for r in remises if (r.get("etat") or ETAT_ATTENTE) != ETAT_CREDITEE]
-    signaler = [r for r in remises if r.get("controle") == A_SIGNALER]
+    signaler = [r for r in remises if r.get("controle") == A_SIGNALER or r.get("a_signaler")]
+    zitouna = sum(r.get("banque") == "Zitouna" for r in signaler)
     net = _m(sum(_m(r.get("net") or r.get("brut")) for r in attente))
     retard = [p for p in sans_releve if aujourd_hui and (_jours(aujourd_hui, p.get("date")) or 0) > DELAI_SANS_RELEVE]
     morceaux = []
@@ -775,7 +776,7 @@ def resume_remises(remises: list, sans_releve: list = (), aujourd_hui=None) -> d
         morceaux.append(f"{len(attente)} remise(s) en attente de crédit ({_nombre(net)})" if attente
                         else "toutes les remises reçues sont créditées")
         if signaler:
-            morceaux.append(f"⚠ {len(signaler)} à signaler")
+            morceaux.append(f"⚠ {len(signaler)} à signaler" + (f", dont {zitouna} chez Zitouna" if zitouna else ""))
     bloquees = [r for r in remises if r.get("etat") == ETAT_CREDITEE and
                 (r.get("soumise") is False or (not r.get("ecriture") and r.get("comptabilisation")))]
     if bloquees:
@@ -844,7 +845,8 @@ def collecter(jours: int = 15) -> dict:
                 continue
             out["nouvelles"] += [n for n in bilan["nouvelles"] if n not in out["nouvelles"]]
             out["completees"] += [n for n in bilan["completees"] if n not in out["completees"] + out["nouvelles"]]
-    out["rapprochees"] = rapprocher_en_attente()
+    out["alertes_cartes"] = []
+    out["rapprochees"] = rapprocher_en_attente(alertes=out["alertes_cartes"])
     return out
 
 
@@ -959,7 +961,7 @@ def verrouiller_paiements(noms):
     if not noms:
         return []
     return frappe.db.sql(
-        """select name, docstatus, company, paid_to, received_amount, mode_of_payment, payment_type,
+        """select name, docstatus, company, paid_to, paid_amount, received_amount, mode_of_payment, payment_type,
                   posting_date, reference_no from `tabPayment Entry`
            where name in %s order by name for update""", (tuple(noms),), as_dict=True)
 
@@ -984,12 +986,13 @@ def rapprocher(nom: str) -> dict:
     frappe.db.savepoint("rapprochement_biat")
     try:
         resultat = _rapprocher(nom, alertes)
+        # Le commentaire et la notification font partie de la décision des deux banques.
+        for doc in alertes:
+            tpe_zitouna.alerter(doc)
+            resultat.setdefault("alertes_cartes", []).append(f"{doc.name} — {doc.a_signaler}")
     except Exception:
         frappe.db.rollback(save_point="rapprochement_biat")
         raise
-    # Un rollback au point de sauvegarde ne retire pas un message temps réel déjà en file.
-    for doc in alertes:
-        tpe_zitouna.alerter(doc)
     return resultat
 
 
@@ -1009,8 +1012,20 @@ def _rapprocher(nom, alertes):
         partage = any(frappe.db.exists("BRS Bank Movement", {"banque": "Zitouna", "operation_norm": ["like", motif]})
                       for motif in ("COMMTRANSACTIONTPE%", "REMCOMMERCANTNAT%"))
         cles = {autorisation_de(t.get("autorisation")) for t in transactions}
-        verrouiller_paiements([p["name"] for p in paiements if (p["carte"] and not partage)
-                               or cles.intersection(autorisations_de(p.get("reference")))])
+        a_verrouiller = {p["name"]: p for p in paiements if (p["carte"] and not partage)
+                         or cles.intersection(autorisations_de(p.get("reference")))}
+        actuels = verrouiller_paiements(a_verrouiller)
+        if partage:
+            # Ne jamais reprendre une écriture sur une référence, une date ou un montant
+            # périmé pendant l'attente du verrou.
+            if len(actuels) != len(a_verrouiller):
+                frappe.throw("Un paiement a disparu pendant le rapprochement. Relancez le contrôle.")
+            for p in actuels:
+                lu = a_verrouiller[p.name]
+                if (p.reference_no != lu["reference"] or p.posting_date != lu["date"]
+                        or p.docstatus != lu["docstatus"] or p.payment_type != "Receive"
+                        or _m(p.paid_amount) != _m(lu["montant"])):
+                    frappe.throw("Un paiement a changé pendant le rapprochement. Relancez le contrôle.")
         pris = _pris_ailleurs(nom)
         if partage and any(cles) and pris:
             from bank_retenue_sync.bank import tpe_zitouna
@@ -1019,6 +1034,7 @@ def _rapprocher(nom, alertes):
         else:
             reponses = rapprocher_transactions(transactions, paiements, pris, deux_terminaux=partage)
         for ligne, reponse in zip(doc.transactions, reponses):
+            ligne.paiement_retenu = None
             ligne.update(reponse)
             if int(ligne.get("ecart_accepte") or 0) and not ecart_est_accepte(ligne.as_dict()):
                 # le paiement a ete corrige, ou son montant a change : l'ecart accepte n'est plus celui-la
@@ -1032,17 +1048,41 @@ def _rapprocher(nom, alertes):
     return {"name": doc.name, "controle": doc.controle, "a_signaler": avis["a_signaler"]}
 
 
-def rapprocher_en_attente(jours: int = 45) -> int:
+def rapprocher_en_attente(jours: int = 45, *, alertes=None) -> int:
     """Rejoue le controle des remises recentes qui ne sont pas « Tout est bon » : la caisse saisit parfois le
     paiement apres le passage de la banque. -> nombre de fiches revues."""
     import frappe
 
-    noms = frappe.db.get_all(DOCTYPE, filters={"banque": BANQUE, "controle": ["!=", BON],
-                                               "date_traitement": [">=", frappe.utils.add_days(frappe.utils.nowdate(), -jours)]},
-                             pluck="name")
+    # Un refus durable attend que l'opérateur ait réellement libéré le paiement.
+    # La ligne BIAT ne réserve jamais elle-même ce paiement pendant l'attente.
+    noms = frappe.db.sql_list(
+        """select r.name from `tabBRS Remise TPE` r
+           where r.banque = %s and r.controle != %s
+           and (r.date_traitement >= %s or exists (
+               select 1 from `tabBRS Remise TPE Transaction` t
+               where t.parent = r.name and ifnull(t.paiement_retenu, '') != ''
+           ))
+           and not exists (
+               select 1 from `tabBRS Remise TPE Transaction` t
+               join `tabBRS Remise TPE Transaction` z on z.paiement = t.paiement_retenu
+               join `tabBRS Remise TPE` f on f.name = z.parent and f.banque = 'Zitouna'
+               where t.parent = r.name and ifnull(t.paiement_retenu, '') != ''
+           ) order by r.date_traitement, r.name""",
+        (BANQUE, BON, frappe.utils.add_days(frappe.utils.nowdate(), -jours)))
+    revues = 0
     for nom in noms:
-        rapprocher(nom)
-    return len(noms)
+        try:
+            resultat = rapprocher(nom)
+        except Exception:
+            # rapprocher a déjà annulé les changements propres à cette fiche.
+            frappe.log_error(title=f"Cartes BIAT · rapprochement de {nom}", message=frappe.get_traceback())
+            if alertes is not None:
+                alertes.append(f"Rapprochement BIAT de {nom} en échec. Consulter le journal des erreurs.")
+            continue
+        revues += 1
+        if alertes is not None:
+            alertes.extend(resultat.get("alertes_cartes", []))
+    return revues
 
 
 def _debut_suivi():
@@ -1489,6 +1529,8 @@ def tableau(limite: int = 40) -> dict:
               "mouvement", "controle", "a_signaler", "releve", "avis"]
     if frappe.db.has_column(DOCTYPE, "ecriture"):
         champs += ["ecriture", "comptabilisation", "frais_preleves", "taux_frais"]
+    if frappe.db.has_column(DOCTYPE, "essais_automatiques"):
+        champs.append("essais_automatiques")
     # Garder toutes les remises ouvertes, même au-delà de la page d'historique.
     toutes = frappe.db.get_all(DOCTYPE, fields=champs, order_by="date_traitement desc, remise desc", limit_page_length=0)
     ecritures = [r.ecriture for r in toutes if r.get("ecriture")]
@@ -1501,7 +1543,7 @@ def tableau(limite: int = 40) -> dict:
             r.comptabilisation = ("Écriture en brouillon" if etats.get(r.ecriture) == 0
                                   else "Écriture annulée ou absente")
     remises = [r for i, r in enumerate(toutes) if i < limite or r.etat != ETAT_CREDITEE
-               or r.controle != BON or not r.soumise]
+               or r.controle != BON or r.a_signaler or not r.soumise]
     lignes = frappe.db.get_all(
         DOCTYPE_TRANSACTION, filters={"parent": ["in", [r.name for r in remises] or [""]]}, order_by="parent, idx",
         fields=["name", "parent", "date_achat", "montant", "commission", "carte", "autorisation", "etat", "paiement", "client",
@@ -1557,8 +1599,19 @@ def resume() -> dict:
 
     if not pret():
         return resume_remises([])
-    remises = frappe.db.get_all(DOCTYPE, filters={"banque": BANQUE, "date_traitement": [">=", _debut_suivi()]},
-                                fields=["name", "etat", "controle", "net", "brut"]
-                                + (["ecriture", "comptabilisation"] if frappe.db.has_column(DOCTYPE, "ecriture") else []),
-                                limit_page_length=0)
+    remises = alertes_zitouna()
+    remises += frappe.db.get_all(
+        DOCTYPE, filters={"banque": BANQUE, "date_traitement": [">=", _debut_suivi()]},
+        fields=["name", "etat", "controle", "net", "brut"]
+        + (["ecriture", "comptabilisation"] if frappe.db.has_column(DOCTYPE, "ecriture") else []),
+        limit_page_length=0)
     return resume_remises(remises, paiements_sans_releve(), frappe.utils.getdate())
+
+
+def alertes_zitouna():
+    """Aucune limite d'ancienneté pour une remise Zitouna à reprendre."""
+    import frappe
+
+    return frappe.db.get_all(DOCTYPE, filters={"banque": "Zitouna", "a_signaler": ["is", "set"]},
+                             fields=["name", "banque", "etat", "controle", "a_signaler", "ecriture",
+                                     "comptabilisation"], limit_page_length=0)

@@ -79,24 +79,43 @@ Automatisation bancaire et fiscale pour ERPNext (société Aquaworld & Servicing
   solution laissent la remise à vérifier. Dans **Cartes (TPE)**, les responsables peuvent désigner les paiements.
   Le serveur vérifie de nouveau le total et la disponibilité avant de créer l’écriture. Une fois les deux
   terminaux en service, le seul montant ne suffit plus à attribuer un paiement à la BIAT.
-  La caisse ne demande pas le terminal. Même tardive, une autorisation BIAT sans ambiguïté prime sur
-  la somme Zitouna. L’écriture entière est annulée (brouillon retiré), la BIAT reçoit les paiements
-  qu’elle désigne et les autres sont libérés. La remise Zitouna reste à vérifier. Si l’annulation
-  échoue, elle garde ses paiements et la BIAT indique le blocage. **Défaire le rapprochement** permet
-  aussi de libérer la remise à la main. Après annulation dans le journal, utiliser **Rechoisir les
-  paiements**. Dans les deux cas, reconstituer le total exact et valider sur la fiche existante.
-  Un refus d’écriture automatique laisse passer les autres remises. La raison reste sur la fiche
-  et un avis Desk avertit les responsables connectés. La reprise est manuelle.
+  La caisse ne demande pas le terminal. Pour reprendre un paiement déjà affecté à Zitouna, le relevé
+  BIAT doit fournir une autorisation sans ambiguïté, un montant concordant à un millime près et une
+  date d’achat à cinq jours au plus de la date de caisse. Une preuve incomplète reste à vérifier.
+  Une preuve complète prime même sur un choix manuel, indiqué dans le motif. L’écriture entière
+  est annulée ou le brouillon retiré. La BIAT reçoit les paiements désignés et les autres sont libérés.
+  L’écriture annulée et la fiche portent un commentaire daté et signé. La remise reste à reprendre.
+  Si la pièce est déjà pointée ou si l’annulation est refusée, le rapprochement et son écriture restent
+  en place. La fiche BIAT attend la libération du paiement. **Défaire le rapprochement** permet de
+  libérer la remise à la main. Après annulation dans le journal, utiliser **Rechoisir les paiements**.
+  Dans les deux cas, reconstituer le total exact et valider sur la fiche existante.
+
+  Un refus d’écriture automatique laisse passer les autres remises. Un gel ou un refus de validation
+  exige une reprise manuelle. Pour un verrou ou une coupure, le robot fait au maximum trois tentatives
+  au total, une par passage, avant de demander une intervention. Chaque échec est inscrit dans
+  **Error Log**. À l’ouverture de l’incident et au passage en manuel, les responsables retrouvent
+  une notification Desk liée à la fiche, même hors connexion. Le journal des vérifications indique
+  les remises concernées. Les bandeaux restent orange jusqu’à la reprise. Un échec de rapprochement
+  sur une fiche BIAT laisse les autres fiches et le passage Zitouna se poursuivre.
+  Synchroniser les deux DocTypes avant la première vérification avec cette version. Le compteur
+  `BRS Remise TPE.essais_automatiques` suit les échecs. `BRS Remise TPE Transaction.paiement_retenu`
+  identifie le paiement bloqué sans le réserver deux fois.
   Le bandeau BIAT compte les encaissements par carte validés sans remise sur le compte d’attente
   (banque inconnue, sans limite d’ancienneté) et sur le compte BIAT directement (depuis J−120).
   Seul le compte d’attente alimente les propositions Zitouna et la comparaison au grand livre.
   Les cartes sans relevé de plus de sept jours déclenchent le signal orange.
 - **Annulations de paiements par carte** — une paire déjà identifiée peut être séparée. Le crédit
   séparé permet de choisir le bon débit de même banque, référence et montant. La confirmation affiche
-  les pièces à contrôler et refuse tout changement de cette liste. Dans **D’où vient l’écart ?**,
-  faute de capture au jour demandé, le solde estimé ajoute au dernier solde connu les mouvements
-  postérieurs à sa dernière opération jusqu’à l’arrêté inclus. Un mouvement inscrit tardivement
-  le jour de cette dernière opération peut manquer. Aucune estimation n’est archivée.
+  les pièces à contrôler et refuse tout changement de cette liste. Le serveur refuse de confirmer
+  une paire déjà identifiée. Pour une décision illisible, **Effacer la décision** exige les droits
+  de gestion et un motif. Le commentaire reste sur la ligne et la référence est reclassée.
+- **Arrêté Zitouna** — Dans **D’où vient l’écart ?**, la dernière capture du jour demandé fait foi.
+  Si elle manque, la première du lendemain sert de base. On retire le net des mouvements datés du
+  lendemain déjà importés lors de cette lecture, sauf si le portail s’arrêtait encore à la veille.
+  À défaut, on ajoute à la dernière capture antérieure le net des mouvements importés après elle
+  jusqu’à la fin du jour demandé. Les heures de création dans Frappe servent à comparer les imports
+  et les captures. Une date d’opération postérieure à la capture est signalée. L’écran indique
+  la méthode et la correction. Les estimations restent à vérifier sur le relevé et ne sont jamais archivées.
 - **Cartes : comptabilité (« option A », 17/11/2026)** — un paiement REÇU par carte va au compte d'attente
   « Cartes à encaisser - A&S » (réglage « Compte d'attente des cartes », créé par le patch
   `cartes_compte_attente`) : `monetique.diriger_paiement_carte`, branché sur `Payment Entry.before_validate`,

@@ -30,6 +30,7 @@
   "sb_compta",
   "ecriture",
   "comptabilisation",
+  "essais_automatiques",
   "cb_compta",
   "frais_preleves",
   "taux_frais",
@@ -214,6 +215,14 @@
    "read_only": 1
   },
   {
+   "fieldname": "essais_automatiques",
+   "fieldtype": "Int",
+   "label": "Tentatives automatiques en échec",
+   "default": "0",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
    "fieldname": "cb_compta",
    "fieldtype": "Column Break"
   },
@@ -263,7 +272,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-17 16:00:00.000000",
+ "modified": "2026-12-29 19:10:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "BRS Remise TPE",

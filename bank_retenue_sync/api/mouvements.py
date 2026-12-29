@@ -282,6 +282,8 @@ def arbitrer_annulation_cb(cle: str, autre: str, decision: str, motif: str, prec
     source = next(d for d in docs if d.name == cle)
     initial = registry.arbitrage_cb(source) or {}
     separe = initial.get("decision") == "separer"
+    if decision == "confirmer" and not separe and any(d.statut != C.STATUT_A_VERIFIER for d in docs):
+        frappe.throw(_("Cette paire est déjà identifiée. Actualisez le relevé."))
     changer = separe and initial["autre"] != autre
     if changer and (not source.credit or precedent_autre is None):
         frappe.throw(perime)
@@ -330,6 +332,44 @@ def arbitrer_annulation_cb(cle: str, autre: str, decision: str, motif: str, prec
     if registry.apply_classifications(classements)["maj"] != 2:
         frappe.throw(_("Impossible de mettre à jour les deux mouvements ensemble."))
     return {"decision": decision}
+
+
+@frappe.whitelist(methods=["POST"])
+def effacer_decision_cb(cle: str, motif: str) -> dict:
+    """Effacer uniquement une décision illisible et recalculer la référence sans passage bancaire."""
+    _guard(write=True)
+    frappe.only_for(("System Manager", "Accounts Manager"))
+    motif = " ".join((motif or "").split())
+    if not cle or not registry.champs_arbitrage_cb() or not 5 <= len(motif) <= 500:
+        frappe.throw(_("Désignez la ligne et indiquez un motif de 5 à 500 caractères."))
+    doc = frappe.get_doc(DOCTYPE, cle, for_update=True)
+    doc.check_permission("write")
+    if (doc.ignore_manuel or doc.regle == ordres.REGLE_TRAITE or not R.is_reglement_cb(doc)
+            or (registry.arbitrage_cb(doc) or {}).get("decision") != "invalide"):
+        frappe.throw(_("Seule une décision de carte illisible peut être effacée. Actualisez le relevé."))
+    banque = registry.filtre_banque(doc.banque)["banque"]
+    lignes = frappe.db.get_all(
+        DOCTYPE, filters={"banque": banque, "reference": doc.reference, "ignore_manuel": 0},
+        fields=["name as cle", "banque", "reference", "operation", "date", "debit", "credit", "sens",
+                "regle", "arbitrage_cb", "lien_manuel"], order_by="date, name", limit_page_length=0)
+    lignes = [m for m in lignes if R.is_reglement_cb(m) and m.regle != ordres.REGLE_TRAITE]
+    for m in lignes:
+        if m.cle == cle:
+            m.arbitrage_cb = None
+    if banque == "BIAT":
+        from bank_retenue_sync.bank import biat
+
+        contexte = biat.charger_contexte(lignes)
+        biat.contexte_cartes(lignes, contexte)
+        classements = [biat.classer_ligne(m, contexte) for m in lignes
+                       if not m.lien_manuel or m.cle in contexte["annulations_cb"]]
+    else:
+        classements = C.classify(lignes)
+    frappe.db.set_value(DOCTYPE, cle, "arbitrage_cb", None)
+    doc.add_comment("Info", frappe.utils.escape_html(f"Décision de carte illisible effacée — {motif}"))
+    if registry.apply_classifications(classements)["maj"] != len(classements):
+        frappe.throw(_("Le relevé a changé. Actualisez avant d’effacer la décision."))
+    return {"cle": cle}
 
 
 @frappe.whitelist()
@@ -1816,17 +1856,20 @@ def get_solde(date_max=None, capture=False, banque=None) -> dict:
         except Exception as e:
             out["erreur"] = str(e)[:200]
 
-    from bank_retenue_sync.bank import ecarts as E
+    from bank_retenue_sync.bank import ecarts as E, monetique
 
+    out["alertes_zitouna"] = len(monetique.alertes_zitouna()) if monetique.pret() else 0
     dernier = S.dernier_solde(date_max)
-    if dernier:
+    out["decomposition"] = S.decomposition_ecart(date_max=date_max, ancre=dernier)
+    source = out["decomposition"].get("source_solde") or {}
+    if dernier and (not date_max or source):
         # L'ecart est recalcule ici, et non repris du releve : le solde ERPNext bouge a chaque
         # ecriture, alors que le releve est fige a sa date de capture.
-        erpnext_a_la_date = S.solde_erpnext(dernier.date_solde)
+        erpnext_a_la_date = out["erpnext"] if date_max else S.solde_erpnext(dernier.date_solde)
         out["releve"] = dict(dernier)
-        out["banque"] = flt(dernier.solde_banque, 3)
+        out["banque"] = source.get("solde_calcule", flt(dernier.solde_banque, 3))
         out["erpnext_a_la_date"] = erpnext_a_la_date
-        brut = flt(flt(dernier.solde_banque, 3) - erpnext_a_la_date, 3)
+        brut = flt(out["banque"] - erpnext_a_la_date, 3)
         # L'ecart AFFICHE est net de l'ouverture acceptee : le rapprochement ne suit que ce qui
         # se cree depuis la date de depart. Le brut reste servi, pour que rien ne soit masque.
         out["ecart_brut"] = brut
@@ -1834,19 +1877,19 @@ def get_solde(date_max=None, capture=False, banque=None) -> dict:
         out["ecart"] = E.ecart_net(brut)
     out["historique"] = [dict(h) for h in S.historique(limite=30)]
     out["reste_a_identifier"] = S.ecart_par_categorie()[:6]
-    out["decomposition"] = S.decomposition_ecart(date_max=date_max)
     # Projection de l'ecart, servie AVEC le solde et non a la demande : elle doit figurer a cote
     # de l'ecart constate en permanence — un ecart brut ne dit pas s'il se resorbera de lui-meme.
-    from bank_retenue_sync.bank import ecarts as E
-
     out["projection"] = E.projection_ecart()
     # Solde CALCULE : derniere capture + net du registre depuis sa derniere operation. Sert la
     # continuite quand la capture est en panne — le registre, lui, continue d'arriver. La page
     # ne l'affiche que s'il apporte quelque chose (mouvements posterieurs a la capture).
-    try:
-        out["derive"] = S.solde_derive(date_max=date_max)
-    except Exception:
-        out["derive"] = None
+    if date_max:
+        out["derive"] = source if "solde_calcule" in source else None
+    else:
+        try:
+            out["derive"] = S.solde_derive(ancre=dernier)
+        except Exception:
+            out["derive"] = None
     return out
 
 

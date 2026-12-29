@@ -15,6 +15,7 @@
   "cb_1",
   "etat",
   "paiement",
+  "paiement_retenu",
   "client",
   "montant_erp",
   "remarque",
@@ -98,6 +99,13 @@
    "read_only": 1
   },
   {
+   "fieldname": "paiement_retenu",
+   "fieldtype": "Data",
+   "label": "Paiement en attente de libération par Zitouna",
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
    "fieldname": "client",
    "fieldtype": "Data",
    "label": "Client",
@@ -160,7 +168,7 @@
  "index_web_pages_for_search": 0,
  "istable": 1,
  "links": [],
- "modified": "2026-11-20 20:00:00.000000",
+ "modified": "2026-12-29 19:10:00.000000",
  "modified_by": "Administrator",
  "module": "Bank Retenue Sync",
  "name": "BRS Remise TPE Transaction",

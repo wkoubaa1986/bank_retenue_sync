@@ -1366,9 +1366,7 @@ def classify_one(m: dict, context: LinkContext, rules=None, autre_cb=None) -> Cl
             c.raison = "Remise Zitouna avec une pièce existante à contrôler avant rapprochement."
         if fiche:
             c.document_type, c.document_name = "BRS Remise TPE", fiche["name"]
-            if fiche.get("a_signaler"):
-                c.raison = "Remise Zitouna à vérifier. " + fiche["a_signaler"]
-            elif (fiche.get("docstatus") in (0, 1) and fiche.get("ecriture")
+            if (fiche.get("docstatus") in (0, 1) and fiche.get("ecriture")
                     and round(fiche["brut"], 3) == credit):
                 c.document_type, c.document_name = "Journal Entry", fiche["ecriture"]
                 c.statut = STATUT_IDENTIFIE if fiche["docstatus"] else STATUT_IDENTIFIE_BROUILLON
@@ -1376,6 +1374,10 @@ def classify_one(m: dict, context: LinkContext, rules=None, autre_cb=None) -> Cl
                 c.raison = f"Remise Zitouna {fiche['name']} rapprochée par la somme des paiements."
                 if not fiche["docstatus"]:
                     c.raison += " Écriture en brouillon."
+                if fiche.get("a_signaler"):
+                    c.raison += " " + fiche["a_signaler"]
+            elif fiche.get("a_signaler"):
+                c.raison = "Remise Zitouna à vérifier. " + fiche["a_signaler"]
             else:
                 c.raison = "Remise Zitouna à contrôler. Écriture absente, annulée ou montant différent."
         return c

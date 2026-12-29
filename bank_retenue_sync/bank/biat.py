@@ -861,6 +861,8 @@ def resume_passage(out: dict) -> dict:
         # etre lue. Une boite injoignable est DITE, sans faire passer la verification en erreur (elle se relit
         # au passage suivant ; rien n'est perdu).
         res["cartes"] = len(cartes.get("nouvelles") or [])
+        if cartes.get("alertes_cartes"):
+            res["alertes_cartes"] = cartes["alertes_cartes"]
         if cartes.get("erreur"):
             res["cartes_non_lues"] = str(cartes["erreur"])[:120]
         elif cartes.get("illisibles"):

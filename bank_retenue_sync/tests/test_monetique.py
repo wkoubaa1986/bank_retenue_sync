@@ -3,6 +3,9 @@ transaction, reconnaissance du credit sur le releve bancaire. Fonctions pures : 
 Les lignes reprennent la forme des deux documents recus le 17/11/2026 ; numeros et montants inventes."""
 import datetime
 import unittest
+from unittest.mock import Mock, patch
+
+import frappe
 
 from bank_retenue_sync.bank import biat, monetique as M
 
@@ -519,6 +522,49 @@ class TestEcritureDeLaRemise(unittest.TestCase):
                               dict(R7, etat=M.ETAT_CREDITEE, controle=M.BON, ecriture="JV-1", comptabilisation="")])
         self.assertEqual(r["non_comptabilisees"], 1)
         self.assertIn("1 créditée(s) pas comptabilisée(s)", r["phrase"])
+
+
+class TestPassage(unittest.TestCase):
+    def test_isoler_une_fiche_en_erreur_sans_bloquer_zitouna(self):
+        from bank_retenue_sync.tasks import daily
+
+        db = Mock()
+        db.sql_list.return_value = ["A", "B", "C"]
+        alertes = []
+        with patch.object(frappe, "db", db), patch.object(frappe.utils, "nowdate", return_value="2026-12-29"), \
+                patch.object(frappe, "log_error") as erreurs, \
+                patch.object(M, "_rapprocher", side_effect=[{}, ValueError("fiche invalide"), {}]) as controler, \
+                patch("bank_retenue_sync.bank.tpe_zitouna.traiter", return_value={}) as traiter:
+            self.assertEqual(M.rapprocher_en_attente(alertes=alertes), 2)
+            self.assertEqual([a.args[0] for a in controler.call_args_list], ["A", "B", "C"])
+            db.rollback.assert_called_once_with(save_point="rapprochement_biat")
+            erreurs.assert_called_once()
+            bilan = biat.resume_passage({"cartes": {"alertes_cartes": alertes}})
+            self.assertNotIn("cartes_non_lues", bilan)
+            self.assertIn("BIAT de B", bilan["alertes_cartes"][0])
+            daily._passage_tpe_zitouna(bilan)
+            traiter.assert_called_once()
+
+    def test_attendre_la_liberation_effective_du_paiement(self):
+        import sqlite3
+
+        base = sqlite3.connect(":memory:")
+        self.addCleanup(base.close)
+        base.executescript("""
+            create table `tabBRS Remise TPE` (name, banque, controle, date_traitement);
+            create table `tabBRS Remise TPE Transaction` (parent, paiement, paiement_retenu);
+            insert into `tabBRS Remise TPE` values
+                ('Z','Zitouna','Tout est bon','2026-09-28'), ('B','BIAT','À signaler','2026-09-28');
+            insert into `tabBRS Remise TPE Transaction` values ('Z','P',null), ('B',null,'P');
+        """)
+        with patch.object(frappe, "db", Mock()) as db, patch.object(frappe.utils, "nowdate", return_value="2026-12-29"), \
+                patch.object(M, "rapprocher") as controler:
+            db.sql_list.side_effect = lambda q, v: [r[0] for r in base.execute(q.replace("%s", "?"), v)]
+            self.assertEqual(M.rapprocher_en_attente(), 0)
+            controler.assert_not_called()
+            base.execute("delete from `tabBRS Remise TPE Transaction` where parent='Z'")
+            self.assertEqual(M.rapprocher_en_attente(), 1)
+            controler.assert_called_once_with("B")
 
 
 if __name__ == "__main__":

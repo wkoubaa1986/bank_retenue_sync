@@ -227,7 +227,7 @@ def _annulations_a_cheval(fin, champs):
     return lignes
 
 
-def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
+def decomposition_ecart(date_max=None, limite: int = 40, *, ancre=None) -> dict:
     """D'ou vient l'ecart entre le solde banque et le solde ERPNext, poste par poste.
 
     CONVENTION DE SIGNE. L'ecart mesure `banque - ERPNext`. Comptabiliser un mouvement bancaire
@@ -271,16 +271,18 @@ def decomposition_ecart(date_max=None, limite: int = 40) -> dict:
     ]
 
     ecart_actuel, source = None, None
-    dernier = dernier_solde(date_max)
+    dernier = ancre or dernier_solde(date_max)
     if dernier:
-        if date_max and getdate(dernier.date_solde) != fin:
+        if date_max and getdate(_jour_capture(dernier)) != fin:
             source = solde_derive(fin, ancre=dernier)
         else:
-            source = {"capture": dernier.name, "date_capture": _jour_capture(dernier),
+            source = {"ancre": "jour", "capture": dernier.name, "date_capture": _jour_capture(dernier),
                       "solde_capture": flt(dernier.solde_banque, 3)}
         if source:
             jour = fin if date_max else dernier.date_solde
             source["date_comparaison"] = str(jour)
+            if dernier.get("derniere_operation") and getdate(dernier.derniere_operation) > getdate(_jour_capture(dernier)):
+                source["operation_future"] = str(dernier.derniere_operation)
             source["erpnext"] = solde_erpnext(jour)
             ecart_actuel = flt(source.get("solde_calcule", source["solde_capture"]) - source["erpnext"], 3)
 
@@ -478,64 +480,81 @@ def _jour_capture(releve):
 
 
 def dernier_solde(date_max=None):
-    """Dernier solde connu à la date d'arrêté. Exclure les captures et opérations postérieures."""
-    filtres = {"banque": BANQUE}
-    options = {}
+    """À l’arrêté, préférer le jour même, puis le lendemain matin, puis le dernier jour connu."""
+    champs = ["name", "date_solde", "solde_banque", "solde_erpnext", "ecart", "type_solde",
+              "concordance", "compte", "derniere_operation", "capture_datetime", "creation"]
     if date_max:
+        # L'heure de la capture vient du portail. Pour les mouvements, on compare
+        # exclusivement les deux heures de création Frappe (même horloge).
         fin = getdate(date_max)
-        filtres["date_solde"] = ["<=", fin]
-        # Les anciennes captures n'ont pas toutes cette date d'opération.
-        options["or_filters"] = [["derniere_operation", "is", "not set"], ["derniere_operation", "<=", fin]]
-        filtres["capture_datetime"] = ["<", frappe.utils.add_days(fin, 1)]
-    rows = frappe.db.get_all(
-        DOCTYPE_SOLDE, filters=filtres, limit_page_length=1, order_by="date_solde desc, creation desc",
-        fields=["name", "date_solde", "solde_banque", "solde_erpnext", "ecart", "type_solde",
-                "concordance", "compte", "derniere_operation", "capture_datetime"], **options)
+        rows = frappe.db.sql(
+            f"""select {", ".join(champs)} from `tab{DOCTYPE_SOLDE}`
+                where banque = %(banque)s
+                  and date(coalesce(capture_datetime, date_solde)) <= %(demain)s
+                order by case date(coalesce(capture_datetime, date_solde))
+                             when %(fin)s then 0 when %(demain)s then 1 else 2 end,
+                         case when date(coalesce(capture_datetime, date_solde)) = %(demain)s
+                              then coalesce(capture_datetime, creation) end asc,
+                         date(coalesce(capture_datetime, date_solde)) desc,
+                         coalesce(capture_datetime, creation) desc, creation desc, name
+                limit 1""", {"banque": BANQUE, "fin": fin, "demain": frappe.utils.add_days(fin, 1)}, as_dict=True)
+    else:
+        rows = frappe.db.get_all(DOCTYPE_SOLDE, filters={"banque": BANQUE}, limit_page_length=1,
+                                 order_by="date_solde desc, creation desc", fields=champs)
     return rows[0] if rows else None
 
 
+def _flux_arrete(ancre, fin, lendemain):
+    """Les heures de création de la fiche solde et des mouvements sont sur la même horloge."""
+    demain = frappe.utils.add_days(fin, 1)
+    if lendemain:
+        # Le portail peut encore afficher le dernier mouvement de la veille.
+        if ancre.get("derniere_operation") and getdate(ancre.derniere_operation) < demain:
+            return {"mouvements": 0, "net": 0}
+        condition = "`date` = %(demain)s and creation <= %(capture)s"
+    else:
+        # Inclure notamment les mouvements importés le soir de la dernière
+        # capture. Exclure les imports à partir de minuit après l'arrêté.
+        condition = "creation > %(capture)s and creation < %(demain)s"
+    nb, net = frappe.db.sql(
+        f"""select count(*), sum(ifnull(credit, 0) - ifnull(debit, 0))
+            from `tab{DOCTYPE_MOUVEMENT}` where banque = %(banque)s and {condition}""",
+        {"banque": BANQUE, "demain": demain, "capture": ancre.creation})[0]
+    return {"mouvements": nb, "net": flt(net, 3) * (-1 if lendemain else 1)}
+
+
 def solde_derive(date_max=None, *, ancre=None) -> dict | None:
-    """Solde CALCULE quand la capture n'est pas disponible : derniere capture reelle + net du
-    registre depuis sa derniere operation.
-
-    POURQUOI (demande utilisateur 2026-08-21) : la capture du portail echoue parfois alors que
-    l'export des MOUVEMENTS, lui, est passe. On sait donc tout ce qui a boujé depuis la
-    derniere capture — le solde du jour se DEDUIT au millime, au lieu de rester fige sur un
-    releve vieux de plusieurs jours.
-
-    L'ANCRE EST `derniere_operation`, PAS la date de capture : la capture archive la date de la
-    derniere operation que le portail affichait. Tout mouvement STRICTEMENT posterieur a cette
-    date n'est par construction pas dans le solde capture — on l'ajoute. (Repli sur `date_solde`
-    pour les captures anciennes sans ce champ, avec l'hypothese annoncee dans le resultat.)
-
-    LIMITE ASSUMEE : un mouvement date DU JOUR de l'ancre mais comptabilise apres la capture
-    serait manque — il se rattrape a la capture suivante. Et un solde derive n'est JAMAIS
-    archive dans `BRS Solde Bancaire` : le doctype ne contient que des lectures REELLES, sinon
-    un calcul s'ancrerait sur un calcul et l'erreur se composerait.
-
-    Retourne None sans capture de reference — on ne fabrique pas un solde a partir de rien.
-    """
+    """Estimation uniquement, jamais archivée. Sans borne, conserver la projection du passage courant."""
     from frappe.utils import add_days
 
     ancre = ancre or dernier_solde(date_max)
     if not ancre:
         return None
     coupure = ancre.get("derniere_operation") or ancre.get("date_solde")
-    if not coupure or (date_max and getdate(coupure) > getdate(date_max)):
+    if not coupure:
         return None
-    f = flux_registre(date_min=add_days(getdate(coupure), 1), date_max=date_max)
+    jour = getdate(_jour_capture(ancre))
     filtres = {"banque": BANQUE}
-    if date_max:
-        filtres["date"] = ["<=", getdate(date_max)]
+    if not date_max:
+        mode = "derniere_operation" if ancre.get("derniere_operation") else "date_solde"
+        f = flux_registre(date_min=add_days(getdate(coupure), 1))
+    else:
+        fin = getdate(date_max)
+        filtres["date"] = ["<=", fin]
+        if jour == fin or jour > add_days(fin, 1) or not ancre.get("creation"):
+            return None
+        mode = "lendemain" if jour > fin else "imports"
+        f = _flux_arrete(ancre, fin, jour > fin)
     dernier_mvt = frappe.db.get_all(DOCTYPE_MOUVEMENT, filters=filtres, limit_page_length=1,
                                     order_by="date desc", fields=["date"])
     return {
         "solde_calcule": flt(flt(ancre.solde_banque) + f["net"], 3),
         "capture": ancre.name,
-        "date_capture": _jour_capture(ancre),
+        "date_capture": str(jour),
         "solde_capture": flt(ancre.solde_banque, 3),
         "operations_incluses_jusqu_au": str(getdate(coupure)),
-        "ancre": "derniere_operation" if ancre.get("derniere_operation") else "date_solde",
+        "ancre": mode,
+        "creation_capture": str(ancre.creation) if ancre.get("creation") else None,
         "mouvements_ajoutes": f["mouvements"],
         "net_ajoute": f["net"],
         "registre_asof": str(dernier_mvt[0]["date"]) if dernier_mvt else None,
