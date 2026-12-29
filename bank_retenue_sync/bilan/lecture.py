@@ -792,8 +792,70 @@ def stock_initial(annee) -> tuple:
     return lignes, {"type": "report", "depart": depart}
 
 
+def valeur_erpnext(code, avant) -> float:
+    """La valeur unitaire qu'ERPNext donne à l'article : sa dernière valorisation avant `avant`, sinon la première
+    après, sinon la valorisation ou le dernier prix d'achat de sa fiche. 0 si ERPNext n'en connaît aucune."""
+    for sql in ("""select valuation_rate from `tabStock Ledger Entry` where item_code = %s and is_cancelled = 0
+                and valuation_rate > 0 and posting_date < %s order by posting_date desc, posting_time desc, creation desc limit 1""",
+                """select valuation_rate from `tabStock Ledger Entry` where item_code = %s and is_cancelled = 0
+                and valuation_rate > 0 and posting_date >= %s order by posting_date, posting_time, creation limit 1"""):
+        r = frappe.db.sql(sql, (code, avant))
+        if r and flt(r[0][0]) > 0:
+            return flt(r[0][0])
+    it = frappe.db.get_value("Item", code, ["valuation_rate", "last_purchase_rate"], as_dict=True) or {}
+    return flt(it.get("valuation_rate")) or flt(it.get("last_purchase_rate")) or 0.0
+
+
+def ajouts_initiaux(depart) -> list:
+    """Ce qui a été ajouté au stock initial saisi pour combler les négatifs (lignes marquées « ajout »)."""
+    return [l for l in reglages(depart)["stock_initial"] if l.get("ajout")] if depart else []
+
+
+def combler_negatifs(annee, defaire: bool = False) -> dict:
+    """Ajoute au stock initial saisi ce qui manque pour qu'aucun article ne finisse en négatif jusqu'à `annee`.
+
+    Les ajouts sont rangés à part de l'inventaire saisi (lignes « ajout » de la fiche de l'année de départ) : on les
+    voit, on peut les retirer (`defaire`). Un article sans coût connu prend la valeur d'ERPNext.
+    """
+    annee = cint(annee)
+    _lignes, origine = stock_initial(annee)
+    depart = origine["depart"]
+    if not depart:
+        frappe.throw("Saisissez d'abord le stock initial : il n'y a rien à compléter.")
+    saisi = reglages(depart)["stock_initial"]
+    base = [l for l in saisi if not l.get("ajout")]
+    if defaire:
+        enregistrer(depart, stock_initial=base)
+        return {"depart": depart, "articles": 0, "valeur": 0.0, "sans_valeur": [], "retire": len(saisi) - len(base)}
+    ajouts = {l["item_code"]: dict(l) for l in saisi if l.get("ajout")}
+    avant = len(ajouts)
+    mouvements = {a: _mouvements(a) for a in range(depart, annee + 1)}
+    debut = bornes(depart)[0]
+    valeurs = {}
+
+    def valeur_de(code):
+        if code not in valeurs:
+            valeurs[code] = valeur_erpnext(code, debut)
+        return valeurs[code]
+
+    for _tour in range(12):
+        lignes, trouve = base + list(ajouts.values()), 0
+        for a in range(depart, annee + 1):
+            _imp, e, s, tr = mouvements[a]
+            v = R.valoriser(lignes, e["lignes"], s["lignes"], tr)
+            trouve += R.combler(ajouts, v["lignes"], valeur_de)
+            lignes = R.reporter(v["lignes"])
+        if not trouve:
+            break
+    enregistrer(depart, stock_initial=base + [ajouts[c] for c in sorted(ajouts)])
+    return {"depart": depart, "articles": len(ajouts), "nouveaux": len(ajouts) - avant,
+            "valeur": round(sum(x["qty"] * x["valeur"] for x in ajouts.values()), 3),
+            "sans_valeur": sorted(c for c, x in ajouts.items() if x["valeur"] <= 1e-9)}
+
+
 def stock(annee, article: str | None = None) -> dict:
     initial, origine = stock_initial(annee)
+    ajouts = ajouts_initiaux(origine["depart"])
     imp, e, s, tr = _mouvements(annee)
     v = R.valoriser(initial, e["lignes"], s["lignes"], tr)
     codes = [l["item_code"] for l in v["lignes"]]
@@ -806,7 +868,9 @@ def stock(annee, article: str | None = None) -> dict:
         l["nom"], l["unite"] = it.get("item_name") or "", it.get("stock_uom") or ""
     resultat = {
         "totaux": v["totaux"], "lignes": v["lignes"], "imports": imp,
-        "initial": {"articles": len(initial), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3), **origine},
+        "initial": {"articles": len({l["item_code"] for l in initial}),
+                    "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3), **origine,
+                    "ajouts": {"articles": len(ajouts), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in ajouts), 3)}},
         "entrees": {"lignes": len(e["lignes"]), "hors_stock": e["hors_stock"]},
         "sorties": s["info"],
         "transformations": {
@@ -821,6 +885,7 @@ def stock(annee, article: str | None = None) -> dict:
         resultat["detail"] = {
             "transformations": [{"date": t["date"], "piece": t["piece"], "type": t["type"], "qty": round(l["qty"], 3)}
                                 for t in tr for l in t["lignes"] if l["item_code"] == article],
+            "ajout": next(({"qty": l["qty"], "valeur": l["valeur"], "annee": origine["depart"]} for l in ajouts if l["item_code"] == article), None),
             "transfo": next(({"qty": l["qty_transfo"], "valeur": l["valeur_transfo"]} for l in v["lignes"] if l["item_code"] == article), None),
             "entrees": [{**l, "qty": round(l["qty"], 3), "montant": round(l["montant"], 3)} for l in e["lignes"] if l["item_code"] == article],
             "sorties": [{**l, "qty": round(l["qty"], 3)} for l in s["lignes"] if l["item_code"] == article],

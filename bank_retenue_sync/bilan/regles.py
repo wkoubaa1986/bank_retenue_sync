@@ -683,6 +683,26 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     return {"lignes": lignes, "totaux": tot}
 
 
+def combler(ajouts: dict, lignes: list, valeur_de) -> int:
+    """Ajoute à `ajouts` ({code: {"item_code", "qty", "valeur", "ajout": True}}) ce qui manque aux articles finis en négatif.
+
+    `lignes` : celles de `valoriser`. La quantité ajoutée vaut le coût moyen de l'article s'il en a un, sinon
+    `valeur_de(code)` (la valeur qu'ERPNext lui donne). Rend le nombre d'articles complétés.
+    """
+    n = 0
+    for l in lignes:
+        manque = -float(l["qty_finale"])
+        if manque <= 1e-6:
+            continue
+        valeur = l["cout_moyen"] if (l["cout_moyen"] or 0) > 1e-9 else float(valeur_de(l["item_code"]) or 0)
+        x = ajouts.setdefault(l["item_code"], {"item_code": l["item_code"], "qty": 0.0, "valeur": 0.0, "ajout": True})
+        total = x["qty"] * x["valeur"] + manque * valeur
+        x["qty"] = round(x["qty"] + manque, 6)
+        x["valeur"] = round(total / x["qty"], 6)
+        n += 1
+    return n
+
+
 def reporter(lignes: list) -> list:
     """Le stock final d'une année devient le stock initial de la suivante : quantité finale, au coût moyen.
 

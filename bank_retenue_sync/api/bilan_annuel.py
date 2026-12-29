@@ -90,12 +90,21 @@ def detail_article(annee, article):
 def lire_stock_initial(annee):
     """La liste enregistrée, au format du collage (pour la corriger et la recoller)."""
     _acces()
-    return L.reglages(annee)["stock_initial"]
+    return [l for l in L.reglages(annee)["stock_initial"] if not l.get("ajout")]
+
+
+@frappe.whitelist()
+def combler_negatifs(annee, defaire=0):
+    """Ajoute au stock initial ce qui manque aux articles finis en négatif (ou retire ces ajouts : `defaire`)."""
+    _acces()
+    return L.combler_negatifs(annee, defaire=bool(cint(defaire)))
 
 
 @frappe.whitelist()
 def enregistrer_stock_initial(annee, texte, essai=0):
     """Remplace le stock initial de l'année par la liste collée (code, quantité, valeur unitaire HT).
+
+    Les ajouts faits pour combler les négatifs partent avec l'ancienne liste : ils étaient calculés pour elle.
 
     `essai` : ne rien enregistrer, dire seulement ce qui serait gardé et ce qui est refusé.
     """

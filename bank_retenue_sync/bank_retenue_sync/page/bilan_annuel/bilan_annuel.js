@@ -54,6 +54,8 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="suite"]', (ev) => { const z = $(ev.currentTarget).attr("data-zone"); this.lim[z] += 600; this.repeindre(z); });
     this.$root.on("click", '[data-action="exporter"]', (ev) => this.exporter($(ev.currentTarget).attr("data-quoi")));
     this.$root.on("click", '[data-action="stock-initial"]', () => this.saisir_stock_initial());
+    this.$root.on("click", '[data-action="combler"]', () => this.combler(false));
+    this.$root.on("click", '[data-action="decombler"]', () => this.combler(true));
     this.$root.on("click", ".ba-filtre[data-filtre]", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
     this.$root.on("click", '[data-action="plus"]', () => { this.limite += 400; this.peindre_stock(); });
     this.$root.on("change", ".ba-postes input[type=checkbox]", (ev) => this.cocher_postes($(ev.currentTarget).closest(".ba-postes")));
@@ -468,7 +470,7 @@ class BilanAnnuel {
 
   // ─────────────── Stock ───────────────
   peindre_stock() {
-    const d = this.cache.stock, t = d.totaux, s = d.sorties, tr = d.transformations;
+    const d = this.cache.stock, t = d.totaux, s = d.sorties, tr = d.transformations, aj = d.initial.ajouts || {};
     const sans_initial = d.initial.type === "aucun", reporte = d.initial.type === "report";
     const sources = Object.keys(BA_COMPOSITION).filter((k) => s.par_source[k]).map((k) => `${s.par_source[k]} ${__("d’après")} ${BA_COMPOSITION[k]}`).join(" · ");
     this.$corps.html(`
@@ -477,15 +479,18 @@ class BilanAnnuel {
       ${reporte ? `<div class="ba-note">${__("Le stock initial de {0} est le stock final calculé de {1} (année de départ : {2}). Un article fini en négatif repart de zéro.", [this.annee, +this.annee - 1, d.initial.depart])}</div>` : ""}
       <div class="ba-cartes">
         ${this.carte(__("Stock initial"), ba_dt(t.valeur_initiale), reporte ? __("{0} articles · repris du stock final de {1}", [d.initial.articles, +this.annee - 1])
-          : __("{0} articles saisis", [d.initial.articles]), "")}
+          : __("{0} articles saisis", [d.initial.articles]) + (aj.articles ? " · " + __("dont {0} ajoutés pour les négatifs", [ba_dt(aj.valeur)]) : ""), "")}
         ${this.carte(__("Achats de l’année (HT)"), ba_dt(t.valeur_entree), __("{0} lignes de factures d’achat", [d.entrees.lignes]), "bleu")}
         ${this.carte(__("Coût des ventes facturées"), ba_dt(t.cout_sorties), __("au coût moyen des factures d’achat"), "orange")}
         ${this.carte(__("Stock final"), ba_dt(t.valeur_finale), __("{0} articles", [t.articles]), "vert")}
       </div>
       <div class="ba-outils">
         <button type="button" class="btn btn-primary btn-sm" data-action="stock-initial">📋 ${sans_initial ? __("Saisir le stock initial") : reporte ? __("Saisir un autre stock initial pour {0}", [this.annee]) : __("Modifier le stock initial")}</button>
+        ${!sans_initial && (t.negatifs || t.sans_valeur) ? `<button type="button" class="btn btn-default btn-sm" data-action="combler">➕ ${__("Combler les négatifs")}</button>` : ""}
+        ${aj.articles ? `<button type="button" class="btn btn-default btn-sm" data-action="decombler">↩ ${__("Retirer les ajouts")}</button>` : ""}
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="stock">⬇ ${__("Exporter (Excel)")}</button>
       </div>
+      ${aj.articles ? `<div class="ba-note">➕ ${__("Pour qu’aucun article ne finisse en négatif, {0} articles ont été ajoutés au stock initial de {1}, pour {2}. Ils sont rangés à part de votre inventaire : « Retirer les ajouts » les enlève.", [aj.articles, d.initial.depart, ba_dt(aj.valeur)])}</div>` : ""}
       <div class="ba-note">${__("Stock calculé d’après les factures, pas un inventaire : entrées = factures d’achat, sorties = factures de vente.")}
         ${__("{0} lignes d’articles et {1} lignes d’ensembles sorties par leurs composants", [s.lignes_stock, s.lignes_ensemble])}${sources ? ` (${sources})` : ""}.
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
@@ -534,6 +539,19 @@ class BilanAnnuel {
         ${__("Afficher la suite ({0} sur {1})", [vues.length, ls.length])}</button></div>` : ""}`);
   }
 
+  async combler(defaire) {
+    const question = defaire ? __("Retirer du stock initial ce qui a été ajouté pour combler les négatifs ?")
+      : __("Ajouter au stock initial ce qui manque aux articles finis en négatif ? Chaque article ajouté prend son coût moyen, ou la valeur d’ERPNext s’il n’en a pas. Votre inventaire saisi ne change pas : les ajouts sont rangés à part.");
+    frappe.confirm(question, async () => {
+      const r = (await frappe.call({ method: BA_API + "combler_negatifs", args: { annee: this.annee, defaire: defaire ? 1 : 0 }, freeze: true })).message;
+      frappe.show_alert({ indicator: "green", message: defaire ? __("Ajouts retirés.")
+        : __("{0} articles complétés dans le stock initial de {1}, pour {2}.", [r.articles, r.depart, ba_dt(r.valeur)])
+          + (r.sans_valeur.length ? " " + __("Sans valeur dans ERPNext : {0}.", [r.sans_valeur.join(", ")]) : "") }, 10);
+      this.cache = {};
+      this.aller(this.onglet);
+    });
+  }
+
   async detail_article($ligne) {
     const $td = this.ouvrir($ligne, 11);
     if (!$td) return;
@@ -545,7 +563,8 @@ class BilanAnnuel {
     const tr = (d.transformations || []).map((l) => `<div class="regl"><span>${l.piece ? ba_jour(l.date) : ""}</span><span>${l.qty > 0 ? "+" : "−"} ${ba_qte(Math.abs(l.qty))}</span>
       <span class="text-muted">${l.piece ? `${ba_esc(l.type || "")} · <a href="/app/stock-entry/${encodeURIComponent(l.piece)}" target="_blank">${ba_esc(l.piece)}</a>`
         : __("corrections d’inventaire de l’année, plus et moins réunis")}</span></div>`).join("");
-    $td.html(`<div class="ba-facture"><div class="tete"><b>${__("Entrées (factures d’achat)")}</b></div>${e || `<div class="regl text-muted">${__("Aucune facture d’achat cette année.")}</div>`}</div>
+    $td.html(`${d.ajout ? `<div class="ba-note">➕ ${__("Ajouté au stock initial de {0} pour combler le négatif : {1} à {2} l’unité.", [d.ajout.annee, ba_qte(d.ajout.qty), ba_dt(d.ajout.valeur)])}</div>` : ""}
+      <div class="ba-facture"><div class="tete"><b>${__("Entrées (factures d’achat)")}</b></div>${e || `<div class="regl text-muted">${__("Aucune facture d’achat cette année.")}</div>`}</div>
       ${tr ? `<div class="ba-facture"><div class="tete"><b>${__("Transformations")}</b>${d.transfo && !ba_nul(d.transfo.valeur) ? ` <span class="text-muted">${d.transfo.valeur > 0 ? __("valeur reçue : {0}", [ba_dt(d.transfo.valeur)]) : __("valeur partie : {0}", [ba_dt(-d.transfo.valeur)])}</span>` : ""}</div>${tr}</div>` : ""}
       <div class="ba-facture"><div class="tete"><b>${__("Sorties (factures de vente)")}</b></div>${s || `<div class="regl text-muted">${__("Aucune.")}</div>`}</div>`);
   }

@@ -417,6 +417,24 @@ class TestStock(unittest.TestCase):
         self.assertAlmostEqual(v["totaux"]["pertes"], 5.0)
         self.assertAlmostEqual(v["totaux"]["valeur_finale"], 15.0)
 
+    def test_combler_les_negatifs(self):
+        initial = [{"item_code": "A", "qty": 2, "valeur": 10.0}]
+        sorties = [{"item_code": "A", "qty": 5}, {"item_code": "B", "qty": 4}]
+        v = R.valoriser(initial, [], sorties)
+        ajouts = {}
+        self.assertEqual(R.combler(ajouts, v["lignes"], lambda code: 7.0), 2)
+        # A garde son coût moyen ; B, sans coût, prend la valeur d'ERPNext
+        self.assertEqual(ajouts["A"], {"item_code": "A", "qty": 3.0, "valeur": 10.0, "ajout": True})
+        self.assertEqual(ajouts["B"], {"item_code": "B", "qty": 4.0, "valeur": 7.0, "ajout": True})
+        v = R.valoriser(initial + list(ajouts.values()), [], sorties)
+        self.assertEqual((v["totaux"]["negatifs"], v["totaux"]["sans_valeur"]), (0, 0))
+        self.assertAlmostEqual(v["totaux"]["cout_sorties"], 78.0)
+        self.assertAlmostEqual(v["totaux"]["valeur_finale"], 0.0)
+        # rien ne manque : rien n'est ajouté ; un second manque s'ajoute au premier, valeur moyenne
+        self.assertEqual(R.combler(ajouts, v["lignes"], lambda code: 7.0), 0)
+        R.combler(ajouts, [{"item_code": "B", "qty_finale": -4.0, "cout_moyen": None}], lambda code: 9.0)
+        self.assertEqual((ajouts["B"]["qty"], ajouts["B"]["valeur"]), (8.0, 8.0))
+
 
 if __name__ == "__main__":
     unittest.main()
