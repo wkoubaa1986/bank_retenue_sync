@@ -707,10 +707,49 @@ def sorties(annee) -> dict:
     return {"lignes": lignes, "info": info}
 
 
+def transformations(annee) -> list:
+    """Ce qui a changé d'article dans le stock sans achat ni vente, d'après ERPNext.
+
+    Chaque « Reconditionnement » (écriture de stock qui n'est pas un transfert) est une transformation : ce qui sort,
+    ce qui entre. Avant qu'ils existent, les transformations passaient par les inventaires : toutes les corrections
+    d'inventaire de l'année forment une seule transformation, article par article (plus − moins), plafonnée à la
+    valeur qu'ERPNext a donnée à ce qui est apparu — un inventaire ne crée pas de valeur.
+    """
+    debut, fin = bornes(annee)
+    de_stock = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
+    res = []
+    par_piece = {}
+    for r in frappe.db.sql("""select se.name, se.posting_date, se.stock_entry_type, d.item_code, d.s_warehouse, d.t_warehouse,
+            d.transfer_qty, d.basic_amount
+        from `tabStock Entry Detail` d join `tabStock Entry` se on se.name = d.parent
+        where se.docstatus = 1 and se.purpose <> 'Material Transfer' and se.posting_date between %s and %s
+        order by se.posting_date, se.name, d.idx""", (debut, fin), as_dict=True):
+        if r.item_code not in de_stock or bool(r.s_warehouse) == bool(r.t_warehouse):
+            continue
+        t = par_piece.setdefault(r.name, {"piece": r.name, "date": str(r.posting_date), "type": r.stock_entry_type,
+                                          "plafonne": False, "lignes": []})
+        sens = 1.0 if r.t_warehouse else -1.0
+        t["lignes"].append({"item_code": r.item_code, "qty": sens * flt(r.transfer_qty),
+                            "poids": flt(r.basic_amount) if sens > 0 else 0.0})
+    res.extend(par_piece.values())
+    net = {}
+    for r in frappe.db.sql("""select i.item_code, sum(cast(i.quantity_difference as decimal(18,6))) as qty,
+            sum(i.amount_difference) as montant, count(distinct i.parent) as pieces
+        from `tabStock Reconciliation Item` i join `tabStock Reconciliation` r on r.name = i.parent
+        where r.docstatus = 1 and r.purpose = 'Stock Reconciliation' and r.posting_date between %s and %s
+        group by i.item_code""", (debut, fin), as_dict=True):
+        if r.item_code in de_stock and abs(flt(r.qty)) > 1e-6:
+            net[r.item_code] = {"item_code": r.item_code, "qty": flt(r.qty), "poids": max(flt(r.montant), 0.0)}
+    if net:
+        res.append({"piece": None, "date": str(fin), "type": "Inventaires", "plafonne": True,
+                    "lignes": [net[c] for c in sorted(net)]})
+    return res
+
+
 def _mouvements(annee) -> tuple:
-    """Les factures d'import, les entrées et les sorties d'une année."""
+    """Les factures d'import, les entrées, les sorties et les transformations d'une année."""
     imp = imports(annee)
-    return imp, entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), sorties(annee)
+    return imp, entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), sorties(annee), transformations(annee)
 
 
 def resultat(annee) -> dict:
@@ -748,15 +787,15 @@ def stock_initial(annee) -> tuple:
         return [], {"type": "aucun", "depart": None}
     lignes = reglages(depart)["stock_initial"]
     for a in range(depart, annee):
-        _imp, e, s = _mouvements(a)
-        lignes = R.reporter(R.valoriser(lignes, e["lignes"], s["lignes"])["lignes"])
+        _imp, e, s, tr = _mouvements(a)
+        lignes = R.reporter(R.valoriser(lignes, e["lignes"], s["lignes"], tr)["lignes"])
     return lignes, {"type": "report", "depart": depart}
 
 
 def stock(annee, article: str | None = None) -> dict:
     initial, origine = stock_initial(annee)
-    imp, e, s = _mouvements(annee)
-    v = R.valoriser(initial, e["lignes"], s["lignes"])
+    imp, e, s, tr = _mouvements(annee)
+    v = R.valoriser(initial, e["lignes"], s["lignes"], tr)
     codes = [l["item_code"] for l in v["lignes"]]
     noms = {}
     for paquet in _par_paquets(codes):
@@ -770,9 +809,19 @@ def stock(annee, article: str | None = None) -> dict:
         "initial": {"articles": len(initial), "valeur": round(sum(flt(l["qty"]) * flt(l["valeur"]) for l in initial), 3), **origine},
         "entrees": {"lignes": len(e["lignes"]), "hors_stock": e["hors_stock"]},
         "sorties": s["info"],
+        "transformations": {
+            "pieces": sum(1 for t in tr if t["piece"]), "inventaires": any(not t["piece"] for t in tr),
+            "consommes": sum(1 for l in v["lignes"] if l["qty_transfo"] < -1e-6),
+            "produits": sum(1 for l in v["lignes"] if l["qty_transfo"] > 1e-6),
+            "valeur": round(sum(l["valeur_transfo"] for l in v["lignes"] if l["valeur_transfo"] > 0), 3),
+            "pertes": v["totaux"]["pertes"],
+        },
     }
     if article:
         resultat["detail"] = {
+            "transformations": [{"date": t["date"], "piece": t["piece"], "type": t["type"], "qty": round(l["qty"], 3)}
+                                for t in tr for l in t["lignes"] if l["item_code"] == article],
+            "transfo": next(({"qty": l["qty_transfo"], "valeur": l["valeur_transfo"]} for l in v["lignes"] if l["item_code"] == article), None),
             "entrees": [{**l, "qty": round(l["qty"], 3), "montant": round(l["montant"], 3)} for l in e["lignes"] if l["item_code"] == article],
             "sorties": [{**l, "qty": round(l["qty"], 3)} for l in s["lignes"] if l["item_code"] == article],
         }

@@ -372,6 +372,51 @@ class TestStock(unittest.TestCase):
         self.assertEqual(v["totaux"]["valeur_entree"], 150.0)
         self.assertEqual([l["cout_moyen"] for l in v["lignes"]], [9.0, 15.0])     # 12 et 20, multipliés par 0,75
 
+    def test_transformation_deplace_la_valeur_sans_en_creer(self):
+        # un bidon de 25 kg (250 DT) devient 25 bouteilles d'un litre : la valeur suit, rien ne se crée
+        v = R.valoriser([{"item_code": "BIDON", "qty": 2, "valeur": 250.0}], [], [{"item_code": "LITRE", "qty": 10}],
+                        [{"lignes": [{"item_code": "BIDON", "qty": -1, "poids": 0}, {"item_code": "LITRE", "qty": 25, "poids": 875.0}]}])
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertAlmostEqual(par["LITRE"]["cout_moyen"], 10.0)
+        self.assertAlmostEqual(par["LITRE"]["cout_sorties"], 100.0)
+        self.assertAlmostEqual(par["LITRE"]["valeur_finale"], 150.0)
+        self.assertAlmostEqual(par["BIDON"]["valeur_finale"], 250.0)
+        self.assertEqual(par["LITRE"]["alertes"], [])
+        self.assertAlmostEqual(v["totaux"]["valeur_transfo"], 0.0)
+        self.assertAlmostEqual(v["totaux"]["pertes"], 0.0)
+        # initial 500 − coût des ventes 100 = final 400
+        self.assertAlmostEqual(v["totaux"]["valeur_finale"], 400.0)
+
+    def test_transformation_repartie_selon_le_poids_et_limitee_au_stock(self):
+        # 3 consommés pour 2 en stock : seule la valeur de 2 part ; deux produits se la partagent selon leur poids
+        v = R.valoriser([{"item_code": "A", "qty": 2, "valeur": 30.0}], [], [],
+                        [{"lignes": [{"item_code": "A", "qty": -3}, {"item_code": "B", "qty": 1, "poids": 3.0},
+                                     {"item_code": "C", "qty": 4, "poids": 1.0}]}])
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertAlmostEqual(par["A"]["valeur_transfo"], -60.0)
+        self.assertAlmostEqual(par["B"]["valeur_transfo"], 45.0)
+        self.assertAlmostEqual(par["C"]["valeur_transfo"], 15.0)
+        self.assertIn("negatif", par["A"]["alertes"])
+        self.assertAlmostEqual(par["A"]["valeur_finale"], 0.0)
+
+    def test_inventaire_plafonne_et_perte(self):
+        # corrections d'inventaire : ce qui apparaît ne reçoit pas plus que sa valeur ERPNext, le surplus est une perte
+        v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [], [],
+                        [{"plafonne": True, "lignes": [{"item_code": "A", "qty": -5}, {"item_code": "B", "qty": 3, "poids": 20.0}]}])
+        par = {l["item_code"]: l for l in v["lignes"]}
+        self.assertAlmostEqual(par["B"]["valeur_transfo"], 20.0)
+        self.assertAlmostEqual(v["totaux"]["pertes"], 30.0)
+        self.assertAlmostEqual(v["totaux"]["valeur_finale"], 70.0)
+        # rien de consommé : ce qui apparaît entre sans valeur, l'inventaire ne crée pas de valeur
+        v = R.valoriser([{"item_code": "B", "qty": 1, "valeur": 8.0}], [], [],
+                        [{"plafonne": True, "lignes": [{"item_code": "B", "qty": 3, "poids": 20.0}]}])
+        self.assertAlmostEqual(v["totaux"]["valeur_finale"], 8.0)
+        self.assertAlmostEqual(v["lignes"][0]["cout_moyen"], 2.0)
+        # consommé sans rien produire : perte entière
+        v = R.valoriser([{"item_code": "A", "qty": 4, "valeur": 5.0}], [], [], [{"lignes": [{"item_code": "A", "qty": -1}]}])
+        self.assertAlmostEqual(v["totaux"]["pertes"], 5.0)
+        self.assertAlmostEqual(v["totaux"]["valeur_finale"], 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()

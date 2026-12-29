@@ -585,18 +585,26 @@ def composants(qty: float, composition: list, pour: float = 1.0) -> list:
     return [{"item_code": c["item_code"], "qty": float(c["qty"]) * float(qty) / float(pour)} for c in composition]
 
 
-def valoriser(initial: list, entrees: list, sorties: list) -> dict:
+def valoriser(initial: list, entrees: list, sorties: list, transformations: list | None = None) -> dict:
     """Le stock d'après les factures, article par article.
 
     `initial` : [{"item_code", "qty", "valeur" (unitaire)}] ; `entrees` : [{"item_code", "qty", "montant"}] (lignes de
     factures d'achat, montant HT déjà ajusté) ; `sorties` : [{"item_code", "qty"}] (lignes de factures de vente,
-    ensembles déjà éclatés). Coût moyen de l'année = (valeur initiale + achats) / (quantité initiale + achetée).
+    ensembles déjà éclatés).
+
+    `transformations` : [{"lignes": [{"item_code", "qty", "poids"}], "plafonne": bool}] — un article consommé (qty < 0)
+    quitte le stock à son coût d'avant transformation, dans la limite de ce qu'il y a ; cette valeur passe aux articles
+    produits (qty > 0), répartie selon leur `poids` (la valeur qu'ERPNext leur a donnée, sinon la quantité). Une
+    transformation ne crée donc jamais de valeur. `plafonne` (corrections d'inventaire) : les articles produits ne
+    reçoivent pas plus que leur poids ; le surplus consommé est une perte, comme ce qui est consommé sans rien produire.
+
+    Coût moyen de l'année = (valeur initiale + achats + transformations) / (quantité initiale + achetée + transformée).
     """
     art = {}
 
     def a(code):
         return art.setdefault(code, {"item_code": code, "qty_initiale": 0.0, "valeur_initiale": 0.0, "qty_entree": 0.0,
-                                     "valeur_entree": 0.0, "qty_sortie": 0.0})
+                                     "valeur_entree": 0.0, "qty_sortie": 0.0, "qty_transfo": 0.0, "valeur_transfo": 0.0})
 
     for l in initial:
         x = a(l["item_code"])
@@ -609,13 +617,45 @@ def valoriser(initial: list, entrees: list, sorties: list) -> dict:
     for l in sorties:
         a(l["item_code"])["qty_sortie"] += float(l["qty"] or 0)
 
+    pertes, consomme = 0.0, {}
+    for t in transformations or []:
+        pool = 0.0
+        for l in t["lignes"]:
+            q = -float(l["qty"] or 0)
+            if q <= 1e-9:
+                continue
+            x = a(l["item_code"])
+            dispo = x["qty_initiale"] + x["qty_entree"]
+            cout = (x["valeur_initiale"] + x["valeur_entree"]) / dispo if dispo > 1e-9 else 0.0
+            deja = consomme.get(l["item_code"], 0.0)
+            v = min(q, max(dispo - deja, 0.0)) * cout
+            consomme[l["item_code"]] = deja + q
+            x["qty_transfo"] -= q
+            x["valeur_transfo"] -= v
+            pool += v
+        produits = [l for l in t["lignes"] if float(l["qty"] or 0) > 1e-9]
+        poids = [max(float(l.get("poids") or 0), 0.0) for l in produits]
+        if produits and sum(poids) <= 1e-9:
+            if t.get("plafonne"):
+                poids = [0.0] * len(produits)
+            else:
+                poids = [float(l["qty"]) for l in produits]
+        passe = min(pool, sum(poids)) if t.get("plafonne") else (pool if produits else 0.0)
+        total = sum(poids)
+        for l, w in zip(produits, poids):
+            x = a(l["item_code"])
+            x["qty_transfo"] += float(l["qty"])
+            x["valeur_transfo"] += passe * w / total if total > 1e-9 else 0.0
+        pertes += pool - passe
+
     lignes = []
-    tot = {"valeur_initiale": 0.0, "valeur_entree": 0.0, "cout_sorties": 0.0, "valeur_finale": 0.0,
+    tot = {"valeur_initiale": 0.0, "valeur_entree": 0.0, "valeur_transfo": 0.0, "cout_sorties": 0.0, "valeur_finale": 0.0,
            "sans_valeur": 0, "negatifs": 0, "articles": 0}
     for code in sorted(art):
         x = art[code]
-        dispo = x["qty_initiale"] + x["qty_entree"]
-        cout = (x["valeur_initiale"] + x["valeur_entree"]) / dispo if dispo > 1e-9 else None
+        dispo = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"]
+        valeur = x["valeur_initiale"] + x["valeur_entree"] + x["valeur_transfo"]
+        cout = max(valeur, 0.0) / dispo if dispo > 1e-9 else None
         finale = dispo - x["qty_sortie"]
         x["cout_moyen"] = round(cout, 6) if cout is not None else None
         x["qty_finale"] = round(finale, 6)
@@ -629,16 +669,17 @@ def valoriser(initial: list, entrees: list, sorties: list) -> dict:
             alertes.append("negatif")
             tot["negatifs"] += 1
         x["alertes"] = alertes
-        for k in ("qty_initiale", "qty_entree", "qty_sortie"):
+        for k in ("qty_initiale", "qty_entree", "qty_sortie", "qty_transfo"):
             x[k] = round(x[k], 6)
-        for k in ("valeur_initiale", "valeur_entree"):
+        for k in ("valeur_initiale", "valeur_entree", "valeur_transfo"):
             x[k] = round(x[k], 3)
-        for k in ("valeur_initiale", "valeur_entree", "cout_sorties", "valeur_finale"):
+        for k in ("valeur_initiale", "valeur_entree", "valeur_transfo", "cout_sorties", "valeur_finale"):
             tot[k] += x[k]
         tot["articles"] += 1
         lignes.append(x)
-    for k in ("valeur_initiale", "valeur_entree", "cout_sorties", "valeur_finale"):
+    for k in ("valeur_initiale", "valeur_entree", "valeur_transfo", "cout_sorties", "valeur_finale"):
         tot[k] = round(tot[k], 3)
+    tot["pertes"] = round(pertes, 3)
     return {"lignes": lignes, "totaux": tot}
 
 
