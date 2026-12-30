@@ -65,6 +65,8 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="retirer-declaration"]', (ev) => this.retirer_declaration($(ev.currentTarget).attr("data-de"), $(ev.currentTarget).attr("data-vers")));
     this.$root.on("click", ".ba-filtre[data-filtre]", (ev) => { this.filtre_stock = $(ev.currentTarget).attr("data-filtre"); this.limite = 200; this.peindre_stock(); });
     this.$root.on("click", '[data-action="plus"]', () => { this.limite += 400; this.peindre_stock(); });
+    this.$root.on("click", ".ba-filtre[data-ecart]", (ev) => { this.filtre_ecart = $(ev.currentTarget).attr("data-ecart"); this.limite = 200; this.peindre_ecart_erpnext(); });
+    this.$root.on("click", '[data-action="plus-ecart"]', () => { this.limite += 400; this.peindre_table_ecart(); });
     this.$root.on("change", ".ba-postes input[type=checkbox]", (ev) => this.cocher_postes($(ev.currentTarget).closest(".ba-postes")));
     this.$root.on("input", ".ba-vs", (ev) => this.somme_valeur_stock($(ev.currentTarget).closest(".ba-import")));
     this.$root.on("click", '[data-action="valoriser"]', (ev) => this.valoriser($(ev.currentTarget).closest(".ba-import"), false));
@@ -88,7 +90,7 @@ class BilanAnnuel {
   lire_route() {
     if (!this.annee) return;
     const r = frappe.get_route() || [];
-    const onglet = ["ventes", "achats", "stock"].includes(r[1]) ? r[1] : this.onglet;
+    const onglet = ["ventes", "achats", "stock", "ecart_erpnext"].includes(r[1]) ? r[1] : this.onglet;
     if (r[2] && /^\d{4}$/.test(r[2]) && r[2] !== this.annee && this.$root.find(`.ba-annee option[value="${r[2]}"]`).length) {
       this.annee = r[2];
       this.cache = {};
@@ -110,6 +112,7 @@ class BilanAnnuel {
     if (onglet === "ventes") this.peindre_ventes();
     else if (onglet === "achats") this.peindre_achats();
     else if (onglet === "resultat") this.peindre_resultat();
+    else if (onglet === "ecart_erpnext") this.peindre_ecart_erpnext();
     else this.peindre_stock();
   }
 
@@ -331,6 +334,7 @@ class BilanAnnuel {
   chercher($champ) {
     const q = ($champ.val() || "").trim().toLowerCase();
     if (this.onglet === "stock") { this.recherche_stock = q; this.limite = 200; return this.peindre_table_stock(); }
+    if (this.onglet === "ecart_erpnext") { this.recherche_ecart = q; this.limite = 200; return this.peindre_table_ecart(); }
     const zone = $champ.attr("data-zone");
     this.q[zone] = q;
     this.lim[zone] = 300;
@@ -676,6 +680,57 @@ class BilanAnnuel {
     });
   }
 
+  // ─────────────── Stock du bilan face à ERPNext, en quantité, à la fin de l'année ───────────────
+  peindre_ecart_erpnext() {
+    const d = this.cache.ecart_erpnext, t = d.totaux;
+    this.filtre_ecart = this.filtre_ecart || "differents";
+    const f = (cle, nom, n) => `<button type="button" class="ba-filtre ${this.filtre_ecart === cle ? "actif" : ""}" data-ecart="${cle}">${nom} (${n})</button>`;
+    this.$corps.html(`
+      <div class="ba-note">📦 ${d.en_cours ? __("Au {0} (l’année {1} n’est pas finie)", [ba_jour(d.date), this.annee]) : __("Au {0}", [ba_jour(d.date)])} :
+        ${__("la quantité de chaque article d’après le bilan (stock initial + factures d’achat − factures de vente, transformations et inventaires compris) face à la quantité dans ERPNext, tous dépôts réunis.")}
+        ${__("Écart = bilan − ERPNext : en plus, le bilan garde des unités qu’ERPNext n’a plus (livrées sans facture, par exemple) ; en moins, ERPNext en a que le bilan ne connaît pas (reçues sans facture d’achat).")}
+        ${d.initial_connu ? "" : `<br><b>${__("Le stock initial n’est pas saisi : le bilan ne part que des achats de l’année.")}</b>`}</div>
+      <div class="ba-cartes">
+        ${this.carte(__("Quantité au bilan"), ba_qte(t.qty_bilan), __("{0} articles, toutes unités confondues", [t.articles]), "")}
+        ${this.carte(__("Quantité dans ERPNext"), ba_qte(t.qty_erpnext), __("tous dépôts réunis"), "bleu")}
+        ${this.carte(__("En plus au bilan"), "+ " + ba_qte(t.en_plus.qty), __("{0} articles · {1} au coût moyen", [t.en_plus.articles, ba_dt(t.en_plus.valeur)]), "orange")}
+        ${this.carte(__("En moins au bilan"), "− " + ba_qte(t.en_moins.qty), __("{0} articles · {1} au coût moyen", [t.en_moins.articles, ba_dt(t.en_moins.valeur)]), "rouge")}
+        ${this.carte(__("Identiques"), String(t.identiques), __("articles à la même quantité des deux côtés"), "vert")}
+      </div>
+      <div class="ba-outils">
+        <input type="search" class="form-control ba-cherche" placeholder="${__("Chercher un article")}" value="${ba_esc(this.recherche_ecart || "")}">
+        <div class="ba-filtres">
+          ${f("differents", __("Avec un écart"), t.en_plus.articles + t.en_moins.articles)}${f("plus", __("En plus au bilan"), t.en_plus.articles)}
+          ${f("moins", __("En moins au bilan"), t.en_moins.articles)}${f("identiques", __("Identiques"), t.identiques)}${f("tous", __("Tous"), t.articles)}
+        </div>
+        <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="ecart_erpnext">⬇ ${__("Exporter (Excel)")}</button>
+      </div>
+      <div class="ba-table-ecart"></div>`);
+    this.peindre_table_ecart();
+  }
+
+  lignes_ecart() {
+    const q = this.recherche_ecart || "", f = this.filtre_ecart || "differents";
+    const garde = (l) => f === "tous" || (f === "plus" ? l.ecart > 0 : f === "moins" ? l.ecart < 0 : f === "identiques" ? ba_nul(l.ecart) : !ba_nul(l.ecart));
+    return this.cache.ecart_erpnext.lignes.filter((l) => garde(l) && (!q || (l.item_code + " " + l.nom).toLowerCase().includes(q)));
+  }
+
+  peindre_table_ecart() {
+    const ls = this.lignes_ecart(), vues = ls.slice(0, this.limite);
+    const q = (n) => `<td class="${ba_nul(n) ? "zero" : n < 0 ? "alerte" : ""}">${ba_nul(n) ? "–" : ba_qte(n)}</td>`;
+    const signe = (n, fmt) => (ba_nul(n) ? "–" : (n > 0 ? "+ " : "− ") + fmt(Math.abs(n)));
+    this.$corps.find(".ba-table-ecart").html(`<div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Article")}</th><th>${__("Unité")}</th>
+      <th>${__("Au bilan")}</th><th>${__("Dans ERPNext")}</th><th title="${__("Bilan − ERPNext")}">${__("Écart")}</th>
+      <th title="${__("Coût moyen pondéré de l’article à la fin de l’année, d’après le bilan.")}">${__("Coût moyen")}</th><th>${__("Valeur de l’écart")}</th></tr></thead>
+      <tbody>${vues.map((l) => `<tr class="ligne" data-article="${ba_esc(l.item_code)}"><td><b>${ba_esc(l.item_code)}</b> <span class="text-muted">${ba_esc(l.nom)}</span>
+          ${l.au_bilan ? "" : ` <span class="ba-pastille gris">${__("absent du bilan")}</span>`}</td><td>${ba_esc(l.unite)}</td>
+        ${q(l.qty_bilan)}${q(l.qty_erpnext)}<td class="${ba_nul(l.ecart) ? "zero" : ""}"><b>${signe(l.ecart, ba_qte)}</b></td>
+        <td class="${l.cout == null ? "zero" : ""}">${l.cout == null ? "–" : ba_dt(l.cout)}</td><td class="${l.valeur == null || ba_nul(l.valeur) ? "zero" : ""}">${l.valeur == null ? "–" : signe(l.valeur, ba_dt)}</td></tr>`).join("")
+        || `<tr><td colspan="7" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table></div>
+      ${ls.length > vues.length ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="plus-ecart">
+        ${__("Afficher la suite ({0} sur {1})", [vues.length, ls.length])}</button></div>` : ""}`);
+  }
+
   peindre_table_stock() {
     const ls = this.lignes_stock(), vues = ls.slice(0, this.limite);
     const q = (n, classe) => `<td class="${ba_nul(n) ? "zero" : classe || ""}">${ba_nul(n) ? "–" : ba_qte(n)}</td>`;
@@ -915,6 +970,10 @@ class BilanAnnuel {
       const d = this.cache.achats.depenses, par_ecriture = this.vue.depenses === "ecritures";
       titres = [...(par_ecriture ? ["Date", "Écriture", "Libellé", "Compte de charge"] : ["Compte de charge", "Lignes"]), "HT", "TVA", "TTC", ...d.sources.map((s) => BA_SOURCES[s])];
       lignes = this.filtrer(par_ecriture ? d.ecritures : d.lignes, this.q.depenses).map((l) => [...(par_ecriture ? [l.date, l.piece, l.libelle, l.compte] : [l.compte, l.ecritures]), n(l.ht), n(l.tva), n(l.ttc), ...d.sources.map((s) => n(l[s]))]);
+    } else if (quoi === "ecart_erpnext") {
+      titres = ["Code", "Article", "Unité", "Qté au bilan", "Qté dans ERPNext", "Écart (bilan − ERPNext)", "Coût moyen", "Valeur de l'écart"];
+      lignes = this.lignes_ecart().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_bilan), n(l.qty_erpnext), n(l.ecart),
+        l.cout == null ? "" : String(l.cout).replace(".", ","), l.valeur == null ? "" : n(l.valeur)]);
     } else {
       titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté transformée", "Écart d'inventaire", "Valeur de l'écart", "Qté sortie", "Qté finale", "Coût moyen final", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
       lignes = this.lignes_stock().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_initiale), n(l.qty_entree), n(l.qty_transfo), n(l.qty_ecart), n(l.valeur_ecart), n(l.qty_sortie), n(l.qty_finale),

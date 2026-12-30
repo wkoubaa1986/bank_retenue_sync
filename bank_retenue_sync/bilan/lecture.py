@@ -1112,6 +1112,26 @@ def quantites_erpnext(fin) -> dict:
         where s.is_cancelled = 0 group by s.item_code""", (fin,))}
 
 
+def ecart_erpnext(annee) -> dict:
+    """À la fin de l'année (aujourd'hui pour l'année en cours), l'écart en quantité entre le stock du bilan et celui
+    d'ERPNext, article par article, tous dépôts réunis (`regles.comparer_quantites`)."""
+    annee = cint(annee)
+    fin = min(getdate(bornes(annee)[1]), getdate())
+    s = stock(annee)
+    cible = quantites_erpnext(fin)
+    connus = {l["item_code"] for l in s["lignes"]}
+    fiches = {}
+    for paquet in _par_paquets([c for c, q in cible.items() if c not in connus and abs(q) > 1e-6]):
+        for it in frappe.db.sql("select name, item_name, stock_uom from `tabItem` where name in %s", (tuple(paquet),), as_dict=True):
+            fiches[it.name] = {"nom": it.item_name or "", "unite": it.stock_uom or ""}
+    res = R.comparer_quantites(s["lignes"], cible, fiches)
+    res["date"] = str(fin)
+    res["en_cours"] = fin < getdate(bornes(annee)[1])
+    res["stock_final"] = s["totaux"]["valeur_finale"]
+    res["initial_connu"] = s["initial"]["type"] != "aucun"
+    return res
+
+
 def initial_rapproche(depart, detail: bool = False):
     """L'année sur laquelle le stock initial de `depart` a été rapproché d'ERPNext, ou None. `detail` : la marque
     entière ({"annee", "part", "vise", "annee_visee"})."""

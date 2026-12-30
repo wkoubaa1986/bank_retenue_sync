@@ -1215,6 +1215,49 @@ def poser_retraits(lignes: list, retraits: dict) -> list:
     return res
 
 
+def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None) -> dict:
+    """À la fin de l'année, article par article : la quantité du bilan (d'après les factures) face à celle d'ERPNext.
+
+    `lignes` : celles de `valoriser` (`qty_finale`, `cout_moyen`) ; `erpnext` : {article: quantité, tous dépôts} ;
+    `fiches` : {article: {"nom", "unite"}} pour les articles qu'ERPNext a et que le bilan ne connaît pas.
+    `ecart` = bilan − ERPNext : positif, le bilan en garde plus qu'ERPNext ; négatif, il en a moins. `valeur` : l'écart
+    au coût moyen du bilan (None si le bilan n'a aucun coût pour l'article). Les articles à zéro des deux côtés sont
+    laissés de côté. Le plus gros écart d'abord (en valeur, puis en quantité).
+    """
+    par = {l["item_code"]: l for l in lignes}
+    res = []
+    tot = {"articles": 0, "identiques": 0, "qty_bilan": 0.0, "qty_erpnext": 0.0,
+           "en_plus": {"articles": 0, "qty": 0.0, "valeur": 0.0}, "en_moins": {"articles": 0, "qty": 0.0, "valeur": 0.0}}
+    for code in sorted(set(par) | set(erpnext)):
+        l = par.get(code) or {}
+        b, q = float(l.get("qty_finale") or 0), float(erpnext.get(code) or 0)
+        if abs(b) <= 1e-6 and abs(q) <= 1e-6:
+            continue
+        fiche = (fiches or {}).get(code) or {}
+        cout = l.get("cout_moyen")
+        ecart = round(b - q, 6)
+        valeur = round(ecart * cout, 3) if cout is not None else None
+        res.append({"item_code": code, "nom": l.get("nom") or fiche.get("nom") or "", "unite": l.get("unite") or fiche.get("unite") or "",
+                    "qty_bilan": round(b, 6), "qty_erpnext": round(q, 6), "ecart": ecart, "cout": cout, "valeur": valeur,
+                    "au_bilan": code in par})
+        tot["articles"] += 1
+        tot["qty_bilan"] += b
+        tot["qty_erpnext"] += q
+        if abs(ecart) <= 1e-6:
+            tot["identiques"] += 1
+            continue
+        x = tot["en_plus"] if ecart > 0 else tot["en_moins"]
+        x["articles"] += 1
+        x["qty"] += abs(ecart)
+        x["valeur"] += abs(valeur or 0.0)
+    for k in ("qty_bilan", "qty_erpnext"):
+        tot[k] = round(tot[k], 3)
+    for x in (tot["en_plus"], tot["en_moins"]):
+        x["qty"], x["valeur"] = round(x["qty"], 3), round(x["valeur"], 3)
+    res.sort(key=lambda r: (-abs(r["valeur"] or 0.0), -abs(r["ecart"]), r["item_code"]))
+    return {"lignes": res, "totaux": tot}
+
+
 def reporter(lignes: list) -> list:
     """Le stock final d'une année devient le stock initial de la suivante : quantité finale, au coût moyen.
 

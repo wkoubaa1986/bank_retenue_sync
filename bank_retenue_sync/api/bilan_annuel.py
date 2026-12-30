@@ -81,6 +81,13 @@ def stock(annee):
 
 
 @frappe.whitelist()
+def ecart_erpnext(annee):
+    """À la fin de l'année, l'écart en quantité entre le stock du bilan et celui d'ERPNext. Lecture seule."""
+    _acces()
+    return L.ecart_erpnext(annee)
+
+
+@frappe.whitelist()
 def detail_article(annee, article):
     _acces()
     return L.stock(annee, article=article)["detail"]

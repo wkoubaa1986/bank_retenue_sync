@@ -569,6 +569,22 @@ class TestStock(unittest.TestCase):
         self.assertEqual(r, {"A": 25.0})
         self.assertEqual(R.rapprocher_initial(saisi, [{"A": 80}, {"A": 70}], {"A": 10}), {"A": 60.0})
 
+    def test_ecart_en_quantite_avec_erpnext(self):
+        """Sa demande : à la fin de chaque année, l'écart en quantité entre le stock du bilan et celui d'ERPNext."""
+        lignes = [{"item_code": "A", "qty_finale": 10.0, "cout_moyen": 5.0, "nom": "Article A", "unite": "Pièce"},
+                  {"item_code": "B", "qty_finale": 3.0, "cout_moyen": 20.0, "nom": "Article B", "unite": "Pièce"},
+                  {"item_code": "C", "qty_finale": 4.0, "cout_moyen": None, "nom": "Article C", "unite": "Kg"},
+                  {"item_code": "Z", "qty_finale": 0.0, "cout_moyen": 1.0, "nom": "Rien", "unite": "Pièce"}]
+        r = R.comparer_quantites(lignes, {"A": 4, "B": 8, "C": 4, "E": 2, "Z": 0}, {"E": {"nom": "Que dans ERPNext", "unite": "Litre"}})
+        self.assertEqual([(l["item_code"], l["qty_bilan"], l["qty_erpnext"], l["ecart"], l["valeur"]) for l in r["lignes"]],
+                         [("B", 3.0, 8.0, -5.0, -100.0), ("A", 10.0, 4.0, 6.0, 30.0), ("E", 0.0, 2.0, -2.0, None), ("C", 4.0, 4.0, 0.0, None)])
+        e = r["lignes"][2]
+        self.assertEqual((e["nom"], e["unite"], e["au_bilan"]), ("Que dans ERPNext", "Litre", False))
+        t = r["totaux"]
+        self.assertEqual((t["articles"], t["identiques"], t["qty_bilan"], t["qty_erpnext"]), (4, 1, 17.0, 18.0))
+        self.assertEqual(t["en_plus"], {"articles": 1, "qty": 6.0, "valeur": 30.0})
+        self.assertEqual(t["en_moins"], {"articles": 2, "qty": 7.0, "valeur": 100.0})
+
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
                         [{"item_code": "A", "qty": 1, "date": "2025-01-05", "piece": "F1"}, {"item_code": "A", "qty": 2, "date": "2025-02-05", "piece": "F2"},
