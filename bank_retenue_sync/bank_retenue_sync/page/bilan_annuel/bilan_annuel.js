@@ -55,6 +55,7 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="devalider-ecart"]', (ev) => this.retirer_ecarts([$(ev.currentTarget).closest("tr").attr("data-article")]));
     this.$root.on("click", '[data-action="valider-affiches"]', () => this.valider_affiches());
     this.$root.on("click", '[data-action="devalider-tout"]', () => frappe.confirm(__("Retirer toutes vos validations de {0} ? Ces articles reprendront le calcul ordinaire.", [this.annee]), () => this.retirer_ecarts(null)));
+    this.$root.on("click", '[data-action="limite-ecarts"]', () => this.fixer_limite());
     this.$root.on("click", '[data-action="ia-envoyer"]', () => this.demander_ia(this.$corps.find(".ba-ia textarea").val()));
     this.$root.on("click", '[data-action="ia-exemple"]', (ev) => this.demander_ia($(ev.currentTarget).text()));
     this.$root.on("keydown", ".ba-ia textarea", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); this.demander_ia($(ev.currentTarget).val()); } });
@@ -736,6 +737,8 @@ class BilanAnnuel {
   // ─────────────── Stock du bilan face à ERPNext, en quantité, à la fin de l'année ───────────────
   peindre_ecart_erpnext() {
     const d = this.cache.ecart_erpnext, t = d.totaux, v = t.valides || { articles: 0, valeur: 0 };
+    const inv = d.inventaire || { net: 0, manquants: 0, trouves: 0, articles: 0, limite: null };
+    const hors = inv.limite && Math.abs(inv.net) > inv.limite + 0.01;
     this.filtre_ecart = this.filtre_ecart || "differents";
     const f = (cle, nom, n) => `<button type="button" class="ba-filtre ${this.filtre_ecart === cle ? "actif" : ""}" data-ecart="${cle}">${nom} (${n})</button>`;
     const signe = (n, fmt) => (ba_nul(n) ? "0" : (n > 0 ? "+ " : "− ") + fmt(Math.abs(n)));
@@ -754,7 +757,11 @@ class BilanAnnuel {
         ${this.carte(__("En plus au bilan"), "+ " + ba_qte(t.en_plus.qty), __("{0} articles · {1} au coût moyen", [t.en_plus.articles, ba_dt(t.en_plus.valeur)]), "orange")}
         ${this.carte(__("En moins au bilan"), "− " + ba_qte(t.en_moins.qty), __("{0} articles · {1} au coût moyen", [t.en_moins.articles, ba_dt(t.en_moins.valeur)]), "rouge")}
         ${this.carte(__("Identiques"), String(t.identiques), __("articles à la même quantité des deux côtés"), "vert")}
-        ${this.carte(__("Validés par vous"), String(v.articles), v.articles ? __("écart de fin d’année retenu : {0}", [signe(v.valeur, ba_dt)]) : __("aucun article pour l’instant"), v.articles ? "vert" : "")}
+        ${this.carte(__("Validés par vous"), String(v.articles), v.articles ? __("articles dont vous avez fixé la quantité de fin d’année") : __("aucun article pour l’instant"), v.articles ? "vert" : "")}
+        ${this.carte(__("Inventaire de fin {0} : valeur", [this.annee]), signe(inv.net, ba_dt),
+          (inv.articles ? __("manquants − {0} · trouvés + {1} · {2} articles", [ba_dt(inv.manquants), ba_dt(inv.trouves), inv.articles]) : __("aucun écart d’inventaire compté pour l’instant"))
+          + " · " + (inv.limite ? (hors ? __("hors de votre limite de ± {0}", [ba_dt(inv.limite)]) : __("dans votre limite de ± {0}", [ba_dt(inv.limite)])) : __("aucune limite fixée")),
+          hors ? "rouge" : inv.articles ? "vert" : "")}
       </div>
       <div class="ba-ia"></div>
       <div class="ba-outils">
@@ -765,6 +772,7 @@ class BilanAnnuel {
         </div>
         <button type="button" class="btn btn-primary btn-sm" data-action="valider-affiches" title="${__("Valide à la quantité d’ERPNext tous les articles en écart de la liste affichée (filtre et recherche compris).")}">✔ ${__("Valider les articles affichés")}</button>
         ${v.articles ? `<button type="button" class="btn btn-default btn-sm" data-action="devalider-tout">↩ ${__("Retirer mes validations ({0})", [v.articles])}</button>` : ""}
+        <button type="button" class="btn btn-default btn-sm" data-action="limite-ecarts" title="${__("La limite que vous vous donnez pour l’écart d’inventaire de l’année, en dinars. L’assistant la tient quand il prépare l’inventaire.")}">⚖ ${inv.limite ? __("Limite de l’écart : ± {0}", [ba_dt(inv.limite)]) : __("Fixer une limite à l’écart")}</button>
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="ecart_erpnext">⬇ ${__("Exporter (Excel)")}</button>
       </div>
       <div class="ba-table-ecart"></div>`);
@@ -828,12 +836,35 @@ class BilanAnnuel {
       (v) => this.valider_ecarts([{ item_code: code, qty: v.qty }]), `${code} — ${l.nom}`, __("Valider"));
   }
 
-  valider_affiches() {
+  async valider_affiches() {
     const ls = this.lignes_ecart().filter((l) => !ba_nul(l.ecart));
     if (!ls.length) return frappe.show_alert({ indicator: "orange", message: __("Aucun article en écart dans la liste affichée.") });
-    const valeur = ls.reduce((s, l) => s + (l.valeur || 0), 0);
-    frappe.confirm(__("Valider les {0} articles affichés à la quantité d’ERPNext ? Le bilan {1} constatera pour eux un écart de fin d’année de {2} au total. Vous pourrez retirer ces validations.", [ls.length, this.annee, (valeur > 0 ? "− " : "+ ") + ba_dt(Math.abs(valeur))]),
-      () => this.valider_ecarts(ls.map((l) => ({ item_code: l.item_code, qty: Math.max(l.qty_erpnext, 0) }))));
+    const lignes = ls.map((l) => ({ item_code: l.item_code, qty: Math.max(l.qty_erpnext, 0) }));
+    const e = (await frappe.call({ method: BA_API + "essayer_ecarts", args: { annee: this.annee, lignes: JSON.stringify(lignes) }, freeze: true, freeze_message: __("Calcul…") })).message;
+    frappe.confirm(__("Valider les {0} articles affichés à la quantité d’ERPNext ?", [ls.length]) + "<br><br>" + this.dire_essai(e) + "<br><br>" + __("Vous pourrez retirer ces validations."),
+      () => this.valider_ecarts(lignes));
+  }
+
+  // L'inventaire de fin d'année comme s'il était validé : calculé par le bilan, rien n'est écrit.
+  dire_essai(e) {
+    const signe = (n) => (ba_nul(n) ? "0" : (n > 0 ? "+ " : "− ") + ba_dt(Math.abs(n)));
+    const inv = e.inventaire || e, r = e.reste;
+    return `<b>${__("Inventaire de fin {0} : {1}", [this.annee, signe(inv.net)])}</b> (${__("manquants − {0} · trouvés + {1}", [ba_dt(inv.manquants), ba_dt(inv.trouves)])})`
+      + (e.limite ? " · " + (e.tenue ? `<span style="color:#15803d">✅ ${__("dans votre limite de ± {0}", [ba_dt(e.limite)])}</span>` : `<span style="color:#b91c1c">⚠️ ${__("hors de votre limite de ± {0}", [ba_dt(e.limite)])}${e.manque ? " " + __("(il manque {0} : acceptez plus d’unités, ou d’autres articles)", [ba_dt(e.manque)]) : ""}</span>`) : "")
+      + `<br>${__("Il resterait face à ERPNext : + {0} unités sur {1} articles, − {2} sur {3} ; {4} articles identiques. Stock final {5} : {6}.", [ba_qte(r.en_plus.qty), r.en_plus.articles, ba_qte(r.en_moins.qty), r.en_moins.articles, r.identiques, this.annee, ba_dt(e.stock_final)])}`
+      + (e.releves ? `<br>${__("{0} articles gardent plus que la quantité d’ERPNext : ils sont facturés l’année suivante.", [e.releves])}` : "")
+      + (e.laisses && e.laisses.articles ? `<br>${__("{0} unités laissées sur {1} articles pour tenir la limite.", [ba_qte(e.laisses.qty), e.laisses.articles])}` : "");
+  }
+
+  fixer_limite() {
+    const inv = this.cache.ecart_erpnext.inventaire || {};
+    frappe.prompt([{ fieldname: "montant", fieldtype: "Currency", label: __("Écart d’inventaire accepté pour {0} : ± … DT", [this.annee]), default: inv.limite || 4000,
+      description: __("L’écart d’inventaire net de l’année (trouvés − manquants) doit rester entre − ce montant et + ce montant. Laissez 0 pour ne plus avoir de limite.") }],
+      async (v) => {
+        await frappe.call({ method: BA_API + "limiter_ecarts", args: { annee: this.annee, montant: v.montant || 0 } });
+        this.cache = {};
+        this.aller("ecart_erpnext");
+      }, __("Limite de l’écart d’inventaire"), __("Enregistrer"));
   }
 
   // ── Valider les écarts : en le demandant à l'assistant ──
@@ -841,14 +872,17 @@ class BilanAnnuel {
     if (!this.ia || this.ia.annee !== this.annee) this.ia = { annee: this.annee, discussion: [], attente: false, proposition: null };
     const ia = this.ia, p = ia.proposition;
     const signe = (n, fmt) => (ba_nul(n) ? "0" : (n > 0 ? "+ " : "− ") + fmt(Math.abs(n)));
-    const exemples = [__("Quels groupes d’articles pèsent le plus dans l’écart ?"), __("Valide tout ce qui a été livré sans facture"), __("Valide les écarts de plus de 1 000 DT"), __("Valide la moitié de l’écart des cartouches")];
+    const exemples = [__("Prépare l’inventaire de fin d’année : rapproche au mieux d’ERPNext, écart dans ± 4 000 DT, jusqu’à 7 unités laissées par osmoseur domestique"), __("Quels groupes d’articles pèsent le plus dans l’écart ?"), __("Valide tout ce qui a été livré sans facture"), __("Valide la moitié de l’écart des cartouches")];
+    const marques = (l) => (l.releve ? ` <span class="ba-pastille gris" title="${__("Facturé l’année suivante : le bilan le garde jusqu’à sa facture.")}">${__("gardé pour {0}", [+this.annee + 1])}</span>` : "")
+      + (l.laisse ? ` <span class="ba-pastille en_attente" title="${__("Unités laissées pour tenir votre limite.")}">${__("{0} laissées", [ba_qte(l.laisse)])}</span>` : "");
     const proposition = !p ? "" : !p.lignes.length
       ? `<div class="ba-ia-prop">${__("Aucun article ne correspond à ces critères.")}${(p.inconnus || []).length ? " " + __("Codes inconnus : {0}.", [p.inconnus.map(ba_esc).join(", ")]) : ""}</div>`
       : `<div class="ba-ia-prop"><b>${__("Proposition : {0} articles · écart de fin d’année {1} unités · {2}", [p.totaux.articles, signe(p.totaux.qty, ba_qte), signe(p.totaux.valeur, ba_dt)])}</b>
+          ${p.essai ? `<div class="ba-ia-essai">${__("Si vous validez")} — ${this.dire_essai(p.essai)}</div>` : ""}
           <div class="ba-defile" style="max-height:300px;overflow:auto;margin:8px 0"><table class="ba-table"><thead><tr><th>${__("Article")}</th><th>${__("Au bilan")}</th><th>${__("Dans ERPNext")}</th>
-            <th>${__("Fin d’année proposée")}</th><th>${__("Écart")}</th><th>${__("Valeur")}</th></tr></thead><tbody>
+            <th>${__("Fin d’année retenue")}</th><th>${__("Écart d’inventaire")}</th><th>${__("Valeur")}</th></tr></thead><tbody>
             ${p.lignes.slice(0, 60).map((l) => `<tr><td><b>${ba_esc(l.item_code)}</b> <span class="text-muted">${ba_esc(l.nom)}</span></td><td>${ba_qte(l.qty_bilan)}</td><td>${ba_qte(l.qty_erpnext)}</td>
-              <td><b>${ba_qte(l.qty)}</b></td><td>${signe(l.ecart, ba_qte)}</td><td>${l.valeur == null ? "–" : signe(l.valeur, ba_dt)}</td></tr>`).join("")}
+              <td style="white-space:nowrap"><b>${ba_qte(l.qty)}</b>${marques(l)}</td><td>${signe(l.ecart, ba_qte)}</td><td>${l.valeur == null ? "–" : signe(l.valeur, ba_dt)}</td></tr>`).join("")}
             ${p.lignes.length > 60 ? `<tr><td colspan="6" class="text-muted">${__("… et {0} autres articles", [p.lignes.length - 60])}</td></tr>` : ""}</tbody></table></div>
           <button type="button" class="btn btn-primary btn-sm" data-action="ia-valider">✔ ${__("Valider ces {0} articles", [p.totaux.articles])}</button>
           <button type="button" class="btn btn-default btn-sm" data-action="ia-laisser">✖ ${__("Ne rien valider")}</button></div>`;
@@ -886,7 +920,8 @@ class BilanAnnuel {
   async valider_proposition() {
     const p = this.ia && this.ia.proposition;
     if (!p || !p.lignes.length) return;
-    this.ia.discussion.push({ role: "assistant", content: __("Validé : {0} articles, écart de fin d’année de {1}.", [p.totaux.articles, (p.totaux.valeur > 0 ? "+ " : "− ") + ba_dt(Math.abs(p.totaux.valeur))]) });
+    const net = p.essai ? p.essai.net : p.totaux.valeur;
+    this.ia.discussion.push({ role: "assistant", content: __("Validé : {0} articles, inventaire de fin d’année de {1}.", [p.totaux.articles, (net > 0 ? "+ " : "− ") + ba_dt(Math.abs(net))]) });
     this.ia.proposition = null;
     await this.valider_ecarts(p.lignes.map((l) => ({ item_code: l.item_code, qty: l.qty })));
   }

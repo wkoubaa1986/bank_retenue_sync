@@ -284,6 +284,37 @@ def valider_ecarts(annee, lignes):
 
 
 @frappe.whitelist()
+def essayer_ecarts(annee, lignes):
+    """Ce que donnerait la validation de ces articles, calculé par le bilan sans rien écrire : l'écart d'inventaire
+    de fin d'année (manquants, trouvés, net), ce qui resterait d'écart avec ERPNext, le stock final."""
+    _acces()
+    connus = L.articles_connus()
+    erp, cibles = None, {}
+    for l in frappe.parse_json(lignes) or []:
+        code = connus.get((l.get("item_code") or "").strip().lower())
+        if not code:
+            continue
+        q = l.get("qty")
+        if q in (None, ""):
+            if erp is None:
+                erp = L.quantites_erpnext(min(frappe.utils.getdate(L.bornes(annee)[1]), frappe.utils.getdate()))
+            q = max(flt(erp.get(code)), 0.0)
+        cibles[code] = max(flt(q), 0.0)
+    r = L.essayer_validations(annee, cibles)
+    limite = L.limite_ecarts(annee)
+    return {"articles": len(cibles), "releves": len(r["releves"]), "inventaire": r["inventaire"], "reste": r["erpnext"],
+            "stock_final": r["stock_final"], "limite": limite,
+            "tenue": limite is None or abs(r["inventaire"]["net"]) <= limite + 0.01}
+
+
+@frappe.whitelist()
+def limiter_ecarts(annee, montant=None):
+    """La limite que le propriétaire se donne pour l'écart d'inventaire net de l'année (± `montant` DT) ; vide : aucune."""
+    _acces()
+    return L.regler_limite_ecarts(annee, flt(montant))
+
+
+@frappe.whitelist()
 def retirer_ecarts(annee, articles=None):
     """Retire la validation de ces articles (toutes, sans `articles`) : ils reprennent le calcul ordinaire."""
     _acces()

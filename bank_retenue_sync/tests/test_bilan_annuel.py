@@ -958,6 +958,74 @@ class TestStock(unittest.TestCase):
                         correspondances=[{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}])
         self.assertEqual((v["correspondances"], len(v["sans_cout"])), ([], 1))
 
+    def test_assistant_tient_la_limite_de_l_ecart(self):
+        from bank_retenue_sync.bilan import assistant as A
+        # le net sort de la limite par le bas : on renonce aux manquants les plus chers à l'unité, juste ce qu'il faut
+        reels = {"OSMO": {"ecart": -10.0, "valeur": -2000.0}, "CART": {"ecart": -100.0, "valeur": -500.0},
+                 "POMPE": {"ecart": 20.0, "valeur": 400.0}}
+        a = A.ajuster(reels, -2100.0, 1500.0)
+        self.assertEqual(a, {"laisser": {"OSMO": 3.0}, "manque": 0.0})
+        # seuls les articles qu'il a désignés peuvent garder un écart, dans la limite qu'il a dite
+        a = A.ajuster(reels, -2100.0, 1500.0, {"OSMO": 2.0, "CART": None, "POMPE": None})
+        self.assertEqual(a, {"laisser": {"OSMO": 2.0}, "manque": 200.0})
+        a = A.ajuster(reels, -2100.0, 1500.0, {"OSMO": 2.0}, {"OSMO": 2.0})
+        self.assertEqual(a, {"laisser": {}, "manque": 600.0})
+        # trop haut : ce sont les trouvés qu'on réduit ; dans la limite : rien à faire
+        self.assertEqual(A.ajuster(reels, 350.0, 100.0)["laisser"], {"POMPE": 13.0})
+        self.assertEqual(A.ajuster(reels, -900.0, 1000.0), {"laisser": {}, "manque": 0.0})
+        # une quantité au poids n'est pas arrondie à l'unité
+        self.assertEqual(A.ajuster({"SEL": {"ecart": -10.5, "valeur": -105.0}}, -105.0, 80.0)["laisser"], {"SEL": 2.5})
+
+    def test_assistant_unites_laissees(self):
+        from bank_retenue_sync.bilan import assistant as A
+        l = {"item_code": "AP-M", "nom": "Osmoseur domestique", "groupe": "RO domestique avec pompe"}
+        regles = [{"articles": [], "groupes": ["RO domestique avec pompe"], "mots": [], "unites": 7},
+                  {"articles": ["AP-M"], "groupes": [], "mots": [], "unites": 3}, {"articles": [], "groupes": [], "mots": ["pompe booster"], "unites": 50}]
+        self.assertEqual(A.marge(l, regles), 7.0)
+        self.assertIsNone(A.marge({"item_code": "C-10", "nom": "Cartouche", "groupe": "Cartouches"}, regles))
+        self.assertIsNone(A.marge(l, []))
+        lignes = [{"item_code": "AP-M", "nom": "Osmoseur", "groupe": "RO domestique avec pompe", "qty_bilan": 719.0, "qty_erpnext": 672.0, "ecart": 47.0, "cout": 65.0, "valeur": 3055.0},
+                  {"item_code": "AP-P", "nom": "Osmoseur", "groupe": "RO domestique avec pompe", "qty_bilan": 286.0, "qty_erpnext": 280.0, "ecart": 6.0, "cout": 72.0, "valeur": 432.0},
+                  {"item_code": "PO-75", "nom": "Pompe", "groupe": "Pompes", "qty_bilan": 0.0, "qty_erpnext": 101.0, "ecart": -101.0, "cout": 21.0, "valeur": -2121.0}]
+        p = A.choisir(lignes, {"sens": "tous"}, {"mode": "erpnext"}, regles[:1])
+        # AP-M garde 7 unités d'écart ; AP-P, à 6 d'écart, n'est pas touché ; la pompe, hors règle, va à ERPNext
+        self.assertEqual({x["item_code"]: x["qty"] for x in p["lignes"]}, {"AP-M": 679.0, "PO-75": 101.0})
+
+    def test_assistant_propose_d_apres_le_calcul_du_bilan(self):
+        from bank_retenue_sync.bilan import assistant as A
+        lignes = [{"item_code": "OSMO", "nom": "Osmoseur", "groupe": "Osmoseurs", "qty_bilan": 20.0, "qty_erpnext": 10.0, "ecart": 10.0, "cout": 200.0, "valeur": 2000.0},
+                  {"item_code": "CART", "nom": "Cartouche", "groupe": "Cartouches", "qty_bilan": 300.0, "qty_erpnext": 200.0, "ecart": 100.0, "cout": 5.0, "valeur": 500.0},
+                  {"item_code": "POMPE", "nom": "Pompe", "groupe": "Pompes", "qty_bilan": 0.0, "qty_erpnext": 20.0, "ecart": -20.0, "cout": 20.0, "valeur": -400.0}]
+        couts, bilan, appels = {"OSMO": 200.0, "CART": 5.0, "POMPE": 20.0}, {"OSMO": 20.0, "CART": 300.0, "POMPE": 0.0}, []
+
+        def essayer(cibles):
+            """Le bilan : la cartouche est facturée l'année suivante, il en garde 250 au lieu de 200."""
+            appels.append(dict(cibles))
+            retenu = {c: (max(q, 250.0) if c == "CART" else q) for c, q in cibles.items()}
+            ls = {c: {"avant": bilan[c], "qty": q, "ecart": q - bilan[c], "valeur": (q - bilan[c]) * couts[c]} for c, q in retenu.items()}
+            manquants = -sum(x["valeur"] for x in ls.values() if x["valeur"] < 0)
+            trouves = sum(x["valeur"] for x in ls.values() if x["valeur"] > 0)
+            return {"lignes": ls, "releves": {c: q for c, q in retenu.items() if q != cibles[c]},
+                    "inventaire": {"manquants": manquants, "trouves": trouves, "net": trouves - manquants, "articles": len(ls)},
+                    "erpnext": {"identiques": 0}, "stock_final": 0.0}
+
+        tout, regle = {"sens": "tous"}, [{"articles": [], "groupes": ["Osmoseurs"], "mots": [], "unites": 7}]
+        # sans limite : les quantités d'ERPNext, la valeur est celle du bilan (relèvement compris), pas celle du tableau
+        p = A.proposer(lignes, tout, {"mode": "erpnext"}, None, None, essayer)
+        self.assertEqual((p["essai"]["net"], p["essai"]["releves"], p["essai"]["tenue"], len(appels)), (-1850.0, 1, True, 1))
+        self.assertEqual({x["item_code"]: (x["qty"], x["ecart"], x["releve"]) for x in p["lignes"]},
+                         {"OSMO": (10.0, -10.0, False), "CART": (250.0, -50.0, True), "POMPE": (20.0, 20.0, False)})
+        # limite ± 1 000 : il faut laisser 850 DT de manquants — 5 osmoseurs (le plus cher à l'unité)
+        p = A.proposer(lignes, tout, {"mode": "erpnext"}, regle, 1000, essayer)
+        self.assertEqual((p["essai"]["net"], p["essai"]["tenue"], p["essai"]["laisses"]), (-850.0, True, {"articles": 1, "qty": 5.0}))
+        self.assertEqual(next(x for x in p["lignes"] if x["item_code"] == "OSMO")["qty"], 15.0)
+        # limite ± 200 avec 7 osmoseurs au plus : elle ne peut pas être tenue, et la proposition le dit
+        p = A.proposer(lignes, tout, {"mode": "erpnext"}, regle, 200, essayer)
+        self.assertEqual((p["essai"]["net"], p["essai"]["tenue"], p["essai"]["manque"]), (-450.0, False, 250.0))
+        # sans limite, la règle s'applique telle quelle : 7 unités laissées sur l'osmoseur
+        p = A.proposer(lignes, tout, {"mode": "erpnext"}, regle, None, essayer)
+        self.assertEqual(next(x for x in p["lignes"] if x["item_code"] == "OSMO")["qty"], 17.0)
+
     def test_combler_les_negatifs(self):
         initial = [{"item_code": "A", "qty": 2, "valeur": 10.0}]
         sorties = [{"item_code": "A", "qty": 5}, {"item_code": "B", "qty": 4}]

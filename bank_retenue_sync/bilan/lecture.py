@@ -148,6 +148,86 @@ def tenir_validations(annee) -> list:
     return combler_negatifs(derniere, ajouter=False)["releves"]
 
 
+REGLE_LIMITE_ECARTS = "limite_ecarts"
+
+
+def limite_ecarts(annee):
+    """La limite que le propriétaire s'est donnée pour l'écart d'inventaire net de `annee`, en dinars (« dans
+    ± 4 000 DT »), ou None. Rangée dans la fiche de l'année : ligne {"regle": "limite_ecarts", "montant"}."""
+    c = next((c for c in reglages(annee)["transformations"] if c.get("regle") == REGLE_LIMITE_ECARTS), None)
+    return flt(c.get("montant")) if c and flt(c.get("montant")) > 0 else None
+
+
+def regler_limite_ecarts(annee, montant):
+    """Fixe la limite de l'écart d'inventaire net de l'année (± `montant` DT) ; vide ou 0 : plus de limite."""
+    liste = [c for c in reglages(annee)["transformations"] if c.get("regle") != REGLE_LIMITE_ECARTS]
+    if flt(montant) > 0:
+        liste.append({"regle": REGLE_LIMITE_ECARTS, "montant": round(flt(montant), 3)})
+    enregistrer(annee, transformations=liste)
+    return limite_ecarts(annee)
+
+
+def essayer_validations(annee, valides: dict) -> dict:
+    """Ce que donnerait la validation de ces quantités de fin d'année dans `annee` ({article: quantité}, en plus de
+    celles déjà validées) — SANS RIEN ÉCRIRE. C'est le calcul du bilan lui-même, relèvements compris : une quantité
+    qui ferait passer l'article en négatif une année suivante est relevée de ce qui manque, comme à la validation.
+
+    Rend {"valides": {article: quantité retenue}, "releves": {article: quantité relevée}, "lignes": {article:
+    {"avant", "qty", "ecart", "valeur"}} pour les articles demandés (l'écart d'inventaire constaté et sa valeur au
+    coût moyen), "inventaire": {"manquants", "trouves", "net", "articles"} (tous les écarts de l'année), "erpnext"
+    (ce qui resterait d'écart avec ERPNext, `regles.comparer_quantites`), "stock_final"}."""
+    annee = cint(annee)
+    derniere = max(min(max(annees()), getdate().year), annee)
+    depart = stock_initial(annee)[1]["depart"]
+    if not depart:
+        frappe.throw("Saisissez d'abord le stock initial.")
+    mouvements = {a: _mouvements(a) for a in range(depart, derniere + 1)}
+    mouvements[annee]["valides"] = {**mouvements[annee]["valides"], **{c: round(flt(q), 6) for c, q in (valides or {}).items()}}
+    corr = correspondances()
+    initial = R.absorber_ajouts(reglages(depart)["stock_initial"])[0]
+
+    def fixee(code, a):
+        for b in range(a - 1, depart - 1, -1):
+            if code in mouvements[b]["valides"] or mouvements[b].get("cible") is not None:
+                return b
+        return None
+
+    releves, vues = {}, {}
+    for _tour in range(16):
+        lignes, agi = initial, False
+        for a in range(depart, derniere + 1):
+            vues[a] = _valoriser(lignes, mouvements[a], corr)
+            for l in vues[a]["lignes"]:
+                b = fixee(l["item_code"], a) if l["qty_decouvert"] > 1e-6 else None
+                if b is None:
+                    continue
+                m, c = mouvements[b], l["item_code"]
+                q = m["valides"][c] if c in m["valides"] else max(flt((m.get("cible") or {}).get(c)), 0.0)
+                m["valides"][c] = round(q + l["qty_decouvert"], 6)
+                if b == annee:
+                    releves[c] = m["valides"][c]
+                agi = True
+            if agi:
+                break
+            lignes = R.reporter(vues[a]["lignes"])
+        if not agi:
+            break
+    v = vues[annee]
+    par = {l["item_code"]: l for l in v["lignes"]}
+    fin = min(getdate(bornes(annee)[1]), getdate())
+    return {
+        "valides": dict(mouvements[annee]["valides"]), "releves": releves,
+        "lignes": {c: {"avant": x["avant"], "qty": x["qty"], "ecart": round(flt((par.get(c) or {}).get("qty_ecart")), 6),
+                       "valeur": round(flt((par.get(c) or {}).get("valeur_ecart")), 3)}
+                   for c, x in v["valides"].items() if c in (valides or {})},
+        "inventaire": {"manquants": v["totaux"]["manquants"], "trouves": v["totaux"]["trouves"],
+                       "net": round(v["totaux"]["trouves"] - v["totaux"]["manquants"], 3),
+                       "articles": v["totaux"]["articles_manquants"] + v["totaux"]["articles_trouves"]},
+        "erpnext": R.comparer_quantites(v["lignes"], quantites_erpnext(fin))["totaux"],
+        "stock_final": v["totaux"]["valeur_finale"],
+    }
+
+
 def retirer_ecarts_valides(annee, articles=None) -> int:
     """Retire les validations de `articles` (toutes si None) : ces articles reprennent le calcul ordinaire."""
     liste = reglages(annee)["transformations"]
@@ -1341,6 +1421,10 @@ def ecart_erpnext(annee) -> dict:
             l["valide"] = dict(valides[c], valeur=round(valides[c]["ecart"] * l["cout"], 3) if l["cout"] is not None else None)
     res["totaux"]["valides"] = {"articles": len(valides),
                                 "valeur": round(sum((l.get("valide") or {}).get("valeur") or 0.0 for l in res["lignes"]), 3)}
+    # L'inventaire de fin d'année tel que le bilan le compte aujourd'hui : tous les écarts de l'année, au coût moyen.
+    ec = s["ecarts"]
+    res["inventaire"] = {"net": ec["net"], "manquants": ec["manquants"]["valeur"], "trouves": ec["trouves"]["valeur"],
+                         "articles": ec["manquants"]["articles"] + ec["trouves"]["articles"], "limite": limite_ecarts(annee)}
     return res
 
 
