@@ -1173,6 +1173,7 @@ def detail_initial(lignes: list) -> list:
     for l in lignes:
         x, q, v = a(l["item_code"]), float(l["qty"] or 0), float(l["valeur"] or 0)
         if l.get("ajout"):
+            q = max(q - float(l.get("retire") or 0), 0.0)      # un retrait négatif sur un ajout l'augmente
             x["ajoute"] += q
             x["total_ajoute"] += q * v
         else:

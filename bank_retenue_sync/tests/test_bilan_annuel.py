@@ -597,6 +597,13 @@ class TestStock(unittest.TestCase):
         # les lignes saisies portent le reste : (1 400 − 50 − 150) réparti sur 60 × 10 + 50 × 8
         self.assertAlmostEqual(d["B"]["valeur"], 8.0 * 1200 / 1000, places=5)
 
+    def test_detail_du_stock_initial_les_colonnes_se_recoupent(self):
+        fiche = [{"item_code": "A", "qty": 100, "valeur": 10.0, "retire": 30.0}, {"item_code": "B", "qty": 10, "valeur": 4.0},
+                 {"item_code": "B", "qty": 6, "valeur": 4.0, "ajout": True, "retire": -2.0}]
+        for l in R.detail_initial(fiche):
+            self.assertAlmostEqual(l["qty_saisie"] - l["retire"] + l["ajoute"], l["qty"], places=6)
+        self.assertEqual({l["item_code"]: l["ajoute"] for l in R.detail_initial(fiche)}, {"A": 0.0, "B": 8.0})
+
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
                         [{"item_code": "A", "qty": 1, "date": "2025-01-05", "piece": "F1"}, {"item_code": "A", "qty": 2, "date": "2025-02-05", "piece": "F2"},
