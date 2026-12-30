@@ -40,14 +40,19 @@ COMPTES_CARTE = ("carte technologique", "carte total")
 COMPTES_HORS_DEPENSES = ("depenses non declarees", "tva collectee", "timbre fiscal")
 
 
-def resultat(ventes_ht: float, achats_ht: float, depenses_ht: float, stock_initial: float, stock_final: float) -> dict:
+def resultat(ventes_ht: float, achats_ht: float, depenses_ht: float, stock_initial: float, stock_final: float,
+             ecarts_hors_resultat: float = 0.0) -> dict:
     """Bénéfice ou perte de l'année : ventes − achats − dépenses + variation de stock (stock final − stock initial).
 
     Un stock qui monte : des achats pas encore vendus, le résultat monte d'autant ; un stock qui baisse : l'inverse.
+    `ecarts_hors_resultat` : la part des écarts d'inventaire (trouvés − manquants, au coût moyen) que le propriétaire
+    a choisi de ne pas compter — elle est dans le stock final, on la retire de la variation.
     """
     avant = float(ventes_ht) - float(achats_ht) - float(depenses_ht)
-    variation = float(stock_final) - float(stock_initial)
-    return {"avant_stock": round(avant, 3), "variation": round(variation, 3), "resultat": round(avant + variation, 3)}
+    hors = float(ecarts_hors_resultat or 0)
+    variation = float(stock_final) - float(stock_initial) - hors
+    return {"avant_stock": round(avant, 3), "variation": round(variation, 3), "resultat": round(avant + variation, 3),
+            "ecarts_hors_resultat": round(hors, 3)}
 
 CENTIME = 0.0005
 
@@ -618,24 +623,22 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     système), `valeur` = ce qu'ERPNext donne à l'unité, `date` = le jour où il est constaté (le dernier inventaire de
     l'article). `correspondances` : [{"de", "qty_de", "vers", "qty_vers"}] — ce que le propriétaire a déclaré (« avec
     1 bidon on fait 25 litres ») : tant que `de` manque et que `vers` est trouvé en plus, l'écart est une
-    transformation, la valeur du manquant passe au trouvé. Le reste des écarts :
-    - manquant : sort au CMP du jour, c'est une perte (`totaux["manquants"]`) ;
-    - trouvé en plus : entre au CMP de l'article, c'est un gain (`totaux["trouves"]`) ; un article qui n'a
-      aucun coût (une machine montée, jamais achetée) prend la valeur que le propriétaire lui a fixée (`valeurs` :
-      {article: valeur unitaire}), sinon celle d'ERPNext — il est alors signalé (alerte « a_verifier », liste
-      `sans_cout`) tant qu'on n'a dit ni d'où il vient ni ce qu'il vaut.
+    transformation, la valeur du manquant passe au trouvé. Le reste des écarts, règle du propriétaire (30/12/2026) :
+    un inventaire ne change JAMAIS le coût moyen pondéré —
+    - manquant : sort au CMP du jour (`totaux["manquants"]`) ;
+    - trouvé en plus : entre au CMP du jour (`totaux["trouves"]`) ; un article qui n'a aucun coût (une machine
+      montée, jamais achetée) prend la valeur que le propriétaire lui a fixée (`valeurs` : {article: valeur
+      unitaire}), sinon celle d'ERPNext — il est alors signalé (alerte « a_verifier », liste `sans_cout`) tant qu'on
+      n'a dit ni d'où il vient ni ce qu'il vaut.
 
-    `gains` faux (choix du propriétaire : « ne compter un article trouvé en plus que s'il est expliqué ») : ce qu'une
-    correspondance n'explique pas et dont il n'a pas fixé la valeur entre en QUANTITÉ seulement, sans valeur. Aucun
-    gain n'est donc montré à l'inventaire ; il apparaît aux ventes suivantes (l'article coûte moins cher à l'unité).
-    Ce qui n'est pas compté est rendu à part (`non_comptes`, `totaux["trouves_non_comptes"]`).
-
-    `ecarts_comptes` faux (choix du propriétaire : « ne pas compter les écarts d'inventaire ») : les QUANTITÉS suivent
-    toujours l'inventaire, la VALEUR ne bouge plus. Un manquant sort en quantité et sa valeur reste sur ce qui reste
-    de l'article (`manquants_gardes`) ; un trouvé en plus entre sans valeur, comme avec `gains` faux. Ni perte ni gain
-    au jour de l'inventaire : l'effet se voit aux ventes suivantes. Seule exception : un article dont il ne reste
-    RIEN — sa valeur n'a plus rien pour la porter, elle sort quand même (`totaux["manquants"]`, liste `perdus`). Ce
-    que les correspondances expliquent et les valeurs qu'il a fixées comptent toujours.
+    Ce qui compte dans le RÉSULTAT est une autre question : `totaux["ecarts_hors_resultat"]` rend la part des écarts
+    (trouvés − manquants, au CMP) que le propriétaire a choisi de ne pas compter — à retirer de la variation de stock.
+    - `gains` faux (« ne compter un article trouvé en plus que s'il est expliqué ») : les trouvés qu'une
+      correspondance n'explique pas et dont il n'a pas fixé la valeur (`non_comptes`, `totaux["trouves_non_comptes"]`) ;
+    - `ecarts_comptes` faux (« ne pas compter les écarts d'inventaire ») : ceux-là et les manquants
+      (`manquants_gardes`, `totaux["manquants_gardes"]`).
+    Dans les deux cas un trouvé SANS aucun coût et sans valeur fixée entre en quantité seulement, sans valeur. Ce que
+    les correspondances expliquent et les valeurs qu'il a fixées comptent toujours.
 
     `suivre` : un article dont on veut la fiche de stock (`journal` : chaque mouvement, le stock et le CMP après lui).
     """
@@ -760,7 +763,7 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
 
     pertes = manquants = trouves = 0.0
     n_manquants = n_trouves = 0
-    appliquees, sans_cout, fixees, non_comptes, manquants_gardes, perdus, a_verifier = [], [], [], [], [], [], set()
+    appliquees, sans_cout, fixees, non_comptes, manquants_gardes, a_verifier = [], [], [], [], [], set()
     for date, _rang, _n, type_, d in sorted(mouvements, key=lambda m: m[:3]):
         if type_ == "achat":
             entrer(d["item_code"], float(d["qty"] or 0), float(d["montant"] or 0), date, "achat", d)
@@ -805,50 +808,37 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
                                "qty_vers": round(d["qty_vers"], 6), "valeur": round(v, 3)})
         elif type_ == "manquant":
             code, q = d["item_code"], d["qty"]
-            x, s = a(code), e(code)
+            x = a(code)
+            v = sortir(code, q, date, "inventaire")     # au CMP du jour, qui ne bouge pas
             x["qty_ecart"] -= q
-            n_manquants += 1
-            if not ecarts_comptes:
-                if s["q"] - q > 1e-9:               # la valeur reste sur les unités qui restent : leur coût monte
-                    v = min(q, max(s["q"], 0.0)) * (s["cmp"] or 0.0)
-                    s["q"] -= q
-                    s["cmp"] = max(s["v"], 0.0) / s["q"]
-                    manquants_gardes.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
-                    noter(code, date, "inventaire", -q, 0.0)
-                    continue
-                v = max(s["v"], 0.0)                # il ne reste rien : sa valeur n'a plus rien pour la porter
-                s["q"] -= q
-                if v <= 1e-9:
-                    noter(code, date, "inventaire", -q, 0.0)
-                    continue
-                s["v"] -= v
-                perdus.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
-                noter(code, date, "inventaire", -q, -v)
-            else:
-                v = sortir(code, q, date, "inventaire")
             x["valeur_ecart"] -= v
+            n_manquants += 1
             manquants += v
+            if not ecarts_comptes:
+                manquants_gardes.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
         elif type_ == "trouve":
             code, q = d["item_code"], d["qty"]
             x, s = a(code), e(code)
             compte = gains and ecarts_comptes
             if (s["cmp"] or 0.0) > 1e-9:
-                cout = s["cmp"]
+                cout, connu = s["cmp"], True            # au CMP du jour, qui ne bouge pas
             elif code in (valeurs or {}):
-                cout = max(float(valeurs[code] or 0), 0.0)
+                cout, connu = max(float(valeurs[code] or 0), 0.0), False
                 compte = True          # il a dit ce que l'article vaut : c'est une explication
                 fixees.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
             else:
-                cout = valeur_erp.get(code, 0.0)
+                cout, connu = valeur_erp.get(code, 0.0), False
                 a_verifier.add(code)
                 sans_cout.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3),
                                   "compte": compte})
             x["qty_ecart"] += q
             n_trouves += 1
             if not compte:
-                non_comptes.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
-                entrer(code, q, 0.0, date, "inventaire")
-                continue
+                non_comptes.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3),
+                                    "entre": connu})
+                if not connu:                           # aucun coût à préserver : il entre sans valeur
+                    entrer(code, q, 0.0, date, "inventaire")
+                    continue
             entrer(code, q, q * cout, date, "inventaire")
             x["valeur_ecart"] += q * cout
             trouves += q * cout
@@ -895,9 +885,12 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     tot["articles_non_comptes"] = len(non_comptes)
     tot["manquants_gardes"] = round(sum(l["montant"] for l in manquants_gardes), 3)
     tot["articles_manquants_gardes"] = len(manquants_gardes)
-    tot["articles_perdus"] = len(perdus)
+    tot["articles_perdus"] = 0
+    # Ce que le propriétaire ne veut pas voir dans le résultat : trouvés non comptés entrés au CMP − manquants non comptés.
+    tot["ecarts_hors_resultat"] = round(sum(l["montant"] for l in non_comptes if l["entre"])
+                                        - sum(l["montant"] for l in manquants_gardes), 3)
     return {"lignes": lignes, "totaux": tot, "sans_cout": sans_cout, "fixees": fixees, "correspondances": appliquees,
-            "non_comptes": non_comptes, "manquants_gardes": manquants_gardes, "perdus": perdus, "journal": journal}
+            "non_comptes": non_comptes, "manquants_gardes": manquants_gardes, "perdus": [], "journal": journal}
 
 
 def resumer_journal(journal: list) -> list:

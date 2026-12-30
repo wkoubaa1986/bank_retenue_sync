@@ -998,7 +998,7 @@ def resultat(annee) -> dict:
     s = stock(annee)
     t = s["totaux"]
     return {"ventes_ht": v["ht"], "achats_ht": a["ht"], "depenses_ht": d["ht"],
-            **R.resultat(v["ht"], a["ht"], d["ht"], t["valeur_initiale"], t["valeur_finale"]),
+            **R.resultat(v["ht"], a["ht"], d["ht"], t["valeur_initiale"], t["valeur_finale"], t.get("ecarts_hors_resultat") or 0.0),
             "stock": {"initial": t["valeur_initiale"], "final": t["valeur_finale"], "connu": s["initial"]["type"] != "aucun",
                       "origine": s["initial"]["type"], "sans_valeur": t["sans_valeur"], "negatifs": t["negatifs"]},
             "retire": {"postes": a.get("perso") or 0.0, "depenses": d.get("perso") or 0.0}}
@@ -1230,6 +1230,7 @@ def stock(annee, article: str | None = None) -> dict:
                         "lignes": sorted(({**x, "nom": nom(x["item_code"])} for x in v["non_comptes"]),
                                          key=lambda x: -x["montant"])[:200]},
         "net": round(v["totaux"]["trouves"] - v["totaux"]["manquants"], 3),
+        "hors_resultat": v["totaux"]["ecarts_hors_resultat"],
         "sans_cout": [{**x, "nom": nom(x["item_code"]), "unite": (noms.get(x["item_code"]) or {}).get("stock_uom") or ""}
                       for x in v["sans_cout"]],
         "valeur_sans_cout": v["totaux"]["trouves_sans_cout"],

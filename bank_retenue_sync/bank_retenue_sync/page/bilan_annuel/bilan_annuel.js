@@ -134,7 +134,7 @@ class BilanAnnuel {
         ${ligne(__("Achats HT"), "− " + ba_dt(r.achats_ht), ba_nul(r.retire.postes) ? __("factures d’achat de l’année") : __("factures d’achat de l’année, après {0} de postes non comptés", [ba_dt(r.retire.postes)]))}
         ${ligne(__("Dépenses HT"), "− " + ba_dt(r.depenses_ht), __("écritures de charge, sans « Dépenses non déclarées », « TVA collectee » ni « Timbre Fiscal »{0}", [ba_nul(r.retire.depenses) ? "" : __(" et sans {0} payés par vous-même", [ba_dt(r.retire.depenses)])]))}
         ${ligne(__("Résultat avant variation de stock"), ba_dt(r.avant_stock), "", "total")}
-        ${ligne(__("Variation de stock"), s.connu ? signe(r.variation) : "?", __("stock final {0} − stock initial {1}", [ba_dt(s.final), ba_dt(s.initial)])
+        ${ligne(__("Variation de stock"), s.connu ? signe(r.variation) : "?", __("stock final {0} − stock initial {1}", [ba_dt(s.final), ba_dt(s.initial)]) + (ba_nul(r.ecarts_hors_resultat) ? "" : " · " + __("écarts d’inventaire non comptés retirés : {0}", [signe(r.ecarts_hors_resultat)]))
           + (s.sans_valeur || s.negatifs ? " · " + __("{0} articles sans valeur, {1} en négatif", [s.sans_valeur, s.negatifs]) : ""))}
         ${ligne(__("Résultat de {0}", [this.annee]), s.connu ? ba_dt(r.resultat) : "?", s.connu ? mot(r.resultat) : "", "total")}
       </tbody></table></div>
@@ -491,7 +491,7 @@ class BilanAnnuel {
         ${this.carte(__("Achats de l’année (HT)"), ba_dt(t.valeur_entree), __("{0} lignes de factures d’achat", [d.entrees.lignes]), "bleu")}
         ${this.carte(__("Coût des ventes"), ba_dt(t.cout_sorties), __("ce que les articles vendus dans l’année vous ont coûté à l’achat : chaque vente sort au coût moyen pondéré du jour, recalculé à chaque achat"), "orange")}
         ${ec.manquants.articles || ec.trouves.articles ? this.carte(__("Écarts d’inventaire"), signe(ec.net),
-          ec.sans_ecarts ? __("non comptés : seules les transformations restent") : __("manquants − {0} · trouvés + {1}", [ba_dt(ec.manquants.valeur), ba_dt(ec.trouves.valeur)]),
+          (ec.sans_ecarts ? __("au coût moyen, hors résultat") + " · " : "") + __("manquants − {0} · trouvés + {1}", [ba_dt(ec.manquants.valeur), ba_dt(ec.trouves.valeur)]),
           ec.sans_ecarts ? "" : ec.sans_cout.length ? "orange" : "") : ""}
         ${this.carte(__("Stock final"), ba_dt(t.valeur_finale), __("{0} articles", [t.articles]), "vert")}
       </div>
@@ -561,13 +561,13 @@ class BilanAnnuel {
     const decides = iv.confirmes.length + iv.refuses.length;
     return `<div class="ba-titre">${__("Écarts d’inventaire")}</div>
       <div class="ba-note">📦 ${__("D’après les inventaires de l’année dans ERPNext, tous dépôts réunis (magasin, hall, véhicules, techniciens, défectueux).")}
-        ${ec.sans_ecarts ? __("Vous avez choisi de ne pas compter les écarts : des inventaires, il ne reste que les transformations (celles que vos reconditionnements prouvent, et celles qui y ressemblent tant que vous ne dites pas « vrai écart »). Les quantités suivent toujours l’inventaire, la valeur ne bouge plus.")
-          + " " + __("{0} articles manquants gardent leur valeur ({1}) sur les unités qui restent ; {2} articles trouvés en plus entrent sans valeur ({3}). Ni perte ni gain le jour de l’inventaire : l’effet se voit à la vente.", [ec.gardes.articles, ba_dt(ec.gardes.valeur), ec.non_comptes.articles, ba_dt(ec.non_comptes.valeur)])
-          + (ec.perdus.articles ? " " + __("{0} articles dont il ne reste rien sortent quand même : {1}.", [ec.perdus.articles, ba_dt(ec.perdus.valeur)]) : "")
-          : __("{0} articles manquants : ils sortent du stock à leur coût, {1} de perte.", [ec.manquants.articles, ba_dt(ec.manquants.valeur)])}
+        ${__("Un inventaire ne change jamais le coût moyen pondéré d’un article : ce qui manque sort à ce coût, ce qui est trouvé en plus entre à ce coût.")}
+        ${ec.sans_ecarts ? __("Vous avez choisi de ne pas compter les écarts : des inventaires, il ne reste dans le résultat que les transformations (celles que vos reconditionnements prouvent, et celles qui y ressemblent tant que vous ne dites pas « vrai écart »).")
+          + " " + __("{0} articles manquants sortent du stock pour {1} ; {2} articles trouvés en plus y entrent pour {3}. Le stock final en tient compte. Le résultat, lui, ne compte pas leur effet net de {4} — sauf les articles dont vous avez fixé la valeur ou déclaré la transformation.", [ec.manquants.articles, ba_dt(ec.manquants.valeur), ec.trouves.articles, ba_dt(ec.trouves.valeur), signe(ec.hors_resultat)])
+          : __("{0} articles manquants : ils sortent du stock à leur coût moyen, {1} de perte.", [ec.manquants.articles, ba_dt(ec.manquants.valeur)])}
         ${ec.sans_ecarts ? "" : ec.expliques_seuls
-          ? __("{0} articles trouvés en plus : seuls ceux que vous avez expliqués comptent, {1} de gain. {2} articles entrent en quantité sans valeur ({3} non comptés) : leur gain n’apparaîtra qu’à la vente.", [ec.trouves.articles, ba_dt(ec.trouves.valeur), ec.non_comptes.articles, ba_dt(ec.non_comptes.valeur)])
-          : __("{0} articles trouvés en plus : ils entrent à leur coût, {1} de gain.", [ec.trouves.articles, ba_dt(ec.trouves.valeur)])}
+          ? __("{0} articles trouvés en plus entrent à leur coût moyen pour {1} ; seuls ceux que vous avez expliqués comptent dans le résultat : {2} en sont retirés ({3} articles non comptés, dont ceux sans aucun coût, entrés sans valeur).", [ec.trouves.articles, ba_dt(ec.trouves.valeur), ba_dt(ec.hors_resultat), ec.non_comptes.articles])
+          : __("{0} articles trouvés en plus : ils entrent à leur coût moyen, {1} de gain.", [ec.trouves.articles, ba_dt(ec.trouves.valeur)])}
         <b>${__("Effet sur le stock final : {0}.", [signe(ec.net)])}</b></div>
       <div class="regl"><span>${__("Écarts d’inventaire")} : <b>${ec.sans_ecarts ? __("non comptés, sauf les transformations") : __("comptés (perte et gain)")}</b></span>
         <button type="button" class="btn ${ec.sans_ecarts ? "btn-default" : "btn-primary"} btn-xs" data-action="compter-ecarts" data-compter="${ec.sans_ecarts ? 1 : 0}">${ec.sans_ecarts ? "↩ " + __("Compter de nouveau les écarts") : "🚫 " + __("Ne pas compter les écarts")}</button></div>
@@ -745,8 +745,8 @@ class BilanAnnuel {
         <span class="text-muted">${__("déclaré par vous : {0} {1} → {2} {3}, {4} de valeur", [ba_qte(c.qty_de), ba_esc(c.de), ba_qte(c.qty_vers), ba_esc(c.vers), ba_dt(c.valeur)])}</span></div>`).join("");
     const ecart = d.ecart ? `<div class="ba-facture"><div class="tete"><b>${__("Inventaire")}</b></div><div class="regl"><span></span>
       <span>${d.ecart.qty > 0 ? "+" : "−"} ${ba_qte(Math.abs(d.ecart.qty))}</span><b>${ba_dt(Math.abs(d.ecart.valeur))}</b>
-      <span class="text-muted">${d.ecart.qty > 0 ? (d.ecart.a_verifier ? __("trouvés en plus, sans aucun coût : valeur estimée d’après le prix de vente, à vérifier") : __("trouvés en plus : entrés au coût de l’article (gain)"))
-        : ba_nul(d.ecart.valeur) ? __("manquants : sortis en quantité, leur valeur reste sur les unités qui restent") : __("manquants : sortis au coût de l’article (perte)")}</span></div></div>` : "";
+      <span class="text-muted">${d.ecart.qty > 0 ? (d.ecart.a_verifier ? __("trouvés en plus, sans aucun coût : valeur estimée d’après le prix de vente, à vérifier") : __("trouvés en plus : entrés au coût moyen pondéré de l’article, qui ne change pas"))
+        : __("manquants : sortis au coût moyen pondéré de l’article, qui ne change pas")}</span></div></div>` : "";
     const noms = { initial: __("Stock initial"), achat: __("Achat"), vente: __("Ventes"), transformation: __("Transformation"), inventaire: __("Inventaire"),
       regularisation: __("Ventes faites sans stock : coût corrigé au prix de cet achat") };
     const signe = (n, f) => (ba_nul(n) ? "–" : (n > 0 ? "+ " : "− ") + f(Math.abs(n)));

@@ -270,9 +270,15 @@ class TestDepenses(unittest.TestCase):
         self.assertIn("tva collectee", R.COMPTES_HORS_DEPENSES)                    # reversée à l'État : pas une charge
         self.assertIn(R.nom_compte("Timbre Fiscal - A&S"), R.COMPTES_HORS_DEPENSES)   # le timbre des factures, pareil
         # le stock a monté de 30 000 : des achats pas encore vendus, le résultat monte d'autant
-        self.assertEqual(R.resultat(200000, 100000, 60000, 20000, 50000), {"avant_stock": 40000.0, "variation": 30000.0, "resultat": 70000.0})
+        self.assertEqual(R.resultat(200000, 100000, 60000, 20000, 50000),
+                         {"avant_stock": 40000.0, "variation": 30000.0, "resultat": 70000.0, "ecarts_hors_resultat": 0.0})
         # le stock a baissé : le résultat baisse, jusqu'à la perte
-        self.assertEqual(R.resultat(200000, 100000, 60000, 50000, 5000), {"avant_stock": 40000.0, "variation": -45000.0, "resultat": -5000.0})
+        self.assertEqual(R.resultat(200000, 100000, 60000, 50000, 5000),
+                         {"avant_stock": 40000.0, "variation": -45000.0, "resultat": -5000.0, "ecarts_hors_resultat": 0.0})
+        # écarts d'inventaire non comptés : 2 000 de manquants de plus que de trouvés, sortis du stock au coût moyen —
+        # le stock final les a perdus, le résultat ne les compte pas
+        self.assertEqual(R.resultat(200000, 100000, 60000, 20000, 48000, -2000),
+                         {"avant_stock": 40000.0, "variation": 30000.0, "resultat": 70000.0, "ecarts_hors_resultat": -2000.0})
 
     def test_la_tva_d_une_depense_suit_le_hors_taxe(self):
         self.assertEqual(R.tva_de_la_charge({"Fournitures": 300.0, "Entretien": 100.0}, 76.0), {"Fournitures": 57.0, "Entretien": 19.0})
@@ -512,11 +518,11 @@ class TestStock(unittest.TestCase):
         # compté : les 2 manquants sortent au CMP du 30/06, c'est une perte
         v = R.valoriser([], entrees, sorties, ecarts=ecart)
         self.assertEqual((v["totaux"]["manquants"], v["lignes"][0]["cout_sorties"], v["lignes"][0]["valeur_finale"]), (20.0, 40.0, 40.0))
-        # non compté : la valeur reste sur les 6 qui restent (80 ÷ 6) ; seule la vente d'après l'inventaire coûte plus cher
-        v = R.valoriser([], entrees, sorties, ecarts=ecart, ecarts_comptes=False)
-        a = v["lignes"][0]
-        self.assertEqual(a["cout_sorties"], round(2 * 10 + 2 * 80 / 6, 3))
-        self.assertEqual((a["qty_finale"], a["valeur_finale"], v["totaux"]["manquants"]), (4.0, round(4 * 80 / 6, 3), 0.0))
+        self.assertEqual((v["lignes"][0]["cout_moyen"], v["totaux"]["ecarts_hors_resultat"]), (10.0, 0.0), "le coût moyen ne bouge pas")
+        # non compté : même stock, même coût moyen ; seule la perte de 20 est tenue hors du résultat
+        n = R.valoriser([], entrees, sorties, ecarts=ecart, ecarts_comptes=False)
+        self.assertEqual(n["lignes"], v["lignes"])
+        self.assertEqual((n["totaux"]["manquants"], n["totaux"]["ecarts_hors_resultat"]), (20.0, -20.0))
 
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
@@ -572,8 +578,9 @@ class TestStock(unittest.TestCase):
         t = R.transformations_d_inventaire(inv, {}, groupes, {"INV-1": "ecart"})
         self.assertEqual((t["retire"], [x["piece"] for x in t["refuses"]], t["probables"], t["pieces"]), ({}, ["INV-1"], [], []))
 
-    def test_ecarts_non_comptes_la_valeur_ne_bouge_pas(self):
-        """Son choix : les quantités suivent l'inventaire, ni perte ni gain. Sauf l'article dont il ne reste rien."""
+    def test_ecarts_non_comptes_sortent_au_cout_moyen_hors_resultat(self):
+        """Sa règle : un inventaire ne change pas le coût moyen pondéré, ce qui sort ou entre le fait à ce coût. Son
+        choix « ne pas compter les écarts » ne touche que le résultat (`ecarts_hors_resultat`)."""
         initial = [{"item_code": "A", "qty": 10, "valeur": 100}, {"item_code": "B", "qty": 4, "valeur": 50},
                    {"item_code": "C", "qty": 5, "valeur": 20}]
         ecarts = [{"item_code": "A", "qty": -4, "valeur": 100}, {"item_code": "B", "qty": -4, "valeur": 50},
@@ -582,19 +589,23 @@ class TestStock(unittest.TestCase):
                         ecarts=ecarts, ecarts_comptes=False)
         par = {l["item_code"]: l for l in v["lignes"]}
         t = v["totaux"]
-        self.assertEqual((par["A"]["qty_finale"], par["A"]["valeur_ecart"]), (3.0, 0.0))
-        self.assertAlmostEqual(par["A"]["cout_moyen"], 1000 / 6, places=5, msg="la valeur des 4 manquants reste sur les 6 qui restent")
-        self.assertEqual((par["B"]["qty_finale"], par["B"]["valeur_ecart"]), (0.0, -200.0), "il ne reste rien de B : sa valeur sort")
-        self.assertEqual((par["C"]["qty_finale"], par["C"]["cout_moyen"], par["C"]["cout_sorties"]), (0.0, 10.0, 100.0))
+        self.assertEqual((par["A"]["qty_finale"], par["A"]["valeur_ecart"], par["A"]["cout_moyen"]), (3.0, -400.0, 100.0),
+                         "les 4 manquants sortent à 100, le coût moyen reste 100")
+        self.assertEqual((par["A"]["cout_sorties"], par["A"]["valeur_finale"]), (300.0, 300.0))
+        self.assertEqual((par["B"]["qty_finale"], par["B"]["valeur_ecart"]), (0.0, -200.0))
+        self.assertEqual((par["C"]["qty_finale"], par["C"]["cout_moyen"], par["C"]["valeur_ecart"], par["C"]["cout_sorties"]),
+                         (0.0, 20.0, 100.0, 200.0), "les 5 trouvés entrent à 20, le coût moyen reste 20")
+        # N n'a aucun coût à préserver : non compté, il entre sans valeur
         self.assertEqual((par["N"]["qty_finale"], par["N"]["valeur_finale"], par["N"]["alertes"]), (1.0, 0.0, ["a_verifier"]))
-        self.assertEqual((t["manquants"], t["trouves"], t["negatifs"], t["sans_valeur"]), (200.0, 0.0, 0, 0))
-        self.assertEqual((t["manquants_gardes"], t["articles_manquants_gardes"], t["articles_perdus"]), (400.0, 1, 1))
+        self.assertEqual((t["manquants"], t["trouves"], t["negatifs"], t["sans_valeur"]), (600.0, 100.0, 0, 0))
+        self.assertEqual((t["manquants_gardes"], t["articles_manquants_gardes"], t["articles_perdus"]), (600.0, 2, 0))
         self.assertEqual((t["trouves_non_comptes"], t["articles_non_comptes"]), (240.0, 2))
-        self.assertEqual([x["item_code"] for x in v["perdus"]], ["B"])
+        self.assertEqual(t["ecarts_hors_resultat"], 100.0 - 600.0, "C entré pour 100, A et B sortis pour 600 : rien de cela au résultat")
+        self.assertEqual(v["perdus"], [])
         self.assertAlmostEqual(t["valeur_initiale"] + t["valeur_ecart"] - t["cout_sorties"] - t["valeur_finale"], 0.0, places=2)
-        # par défaut, rien ne change : un manquant est une perte, un trouvé en plus un gain
+        # écarts comptés : mêmes valeurs dans le stock, et tout va au résultat (perte et gain)
         d = R.valoriser(initial, [], [], ecarts=ecarts)["totaux"]
-        self.assertEqual((d["manquants"], d["trouves"], d["manquants_gardes"], d["articles_perdus"]), (600.0, 240.0, 0, 0))
+        self.assertEqual((d["manquants"], d["trouves"], d["manquants_gardes"], d["ecarts_hors_resultat"]), (600.0, 240.0, 0, 0.0))
 
     def test_ecarts_non_comptes_ce_qui_est_explique_compte(self):
         """Une transformation déclarée et une valeur fixée restent comptées quand les écarts ne le sont plus."""
@@ -696,20 +707,22 @@ class TestStock(unittest.TestCase):
         lignes, info = R.absorber_ajouts([{"item_code": "A", "qty": 1, "valeur": 10}, {"item_code": "B", "qty": 1, "valeur": 30, "ajout": True}])
         self.assertEqual((info["taux"], lignes[0]["valeur"]), (1.0, 0.0))
 
-    def test_trouves_non_expliques_entrent_sans_valeur(self):
-        """Son choix « ne compter que ce qui est expliqué » : la quantité entre, pas la valeur ; le gain attend la vente."""
+    def test_trouves_non_expliques_hors_resultat(self):
+        """Son choix « ne compter que ce qui est expliqué » : le trouvé entre au coût moyen de l'article, qui ne bouge
+        pas, mais son gain n'est pas compté au résultat. Un article sans aucun coût entre sans valeur."""
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 20}], [], [{"item_code": "A", "qty": 5}],
                         ecarts=[{"item_code": "A", "qty": 10, "valeur": 0}, {"item_code": "M", "qty": 1, "valeur": 900},
                                 {"item_code": "F", "qty": 2, "valeur": 50}],
                         valeurs={"F": 300}, gains=False)
         par = {l["item_code"]: l for l in v["lignes"]}
-        self.assertEqual((par["A"]["qty_ecart"], par["A"]["valeur_ecart"], par["A"]["cout_moyen"]), (10.0, 0.0, 10.0))
-        self.assertEqual((par["A"]["cout_sorties"], par["A"]["valeur_finale"]), (50.0, 150.0))
+        self.assertEqual((par["A"]["qty_ecart"], par["A"]["valeur_ecart"], par["A"]["cout_moyen"]), (10.0, 200.0, 20.0))
+        self.assertEqual((par["A"]["cout_sorties"], par["A"]["valeur_finale"]), (100.0, 300.0))
         self.assertEqual((par["M"]["qty_finale"], par["M"]["valeur_finale"], par["M"]["alertes"]), (1.0, 0.0, ["a_verifier"]))
         self.assertEqual(par["F"]["valeur_ecart"], 600.0, "une valeur qu'il a fixée est une explication : elle compte")
         t = v["totaux"]
-        self.assertEqual((t["trouves"], t["trouves_non_comptes"], t["articles_non_comptes"], t["trouves_sans_cout"]), (600.0, 1100.0, 2, 0.0))
-        self.assertEqual([x["item_code"] for x in v["non_comptes"]], ["A", "M"])
+        self.assertEqual((t["trouves"], t["trouves_non_comptes"], t["articles_non_comptes"], t["trouves_sans_cout"]), (800.0, 1100.0, 2, 0.0))
+        self.assertEqual(t["ecarts_hors_resultat"], 200.0, "les 10 de A, entrés au coût moyen ; M n'est pas entré en valeur")
+        self.assertEqual([(x["item_code"], x["entre"]) for x in v["non_comptes"]], [("A", True), ("M", False)])
         self.assertEqual((t["negatifs"], t["sans_valeur"]), (0, 0))
 
     def test_correspondance_compte_meme_si_les_gains_ne_comptent_pas(self):
@@ -718,9 +731,10 @@ class TestStock(unittest.TestCase):
                         correspondances=[{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}], gains=False)
         par = {l["item_code"]: l for l in v["lignes"]}
         self.assertEqual((par["LITRE"]["qty_transfo"], par["LITRE"]["valeur_transfo"]), (25.0, 250.0))
-        self.assertEqual((par["LITRE"]["qty_ecart"], par["LITRE"]["valeur_ecart"]), (5.0, 0.0), "les 5 litres de trop n'apportent rien")
-        self.assertEqual(par["LITRE"]["valeur_finale"], 250.0)
-        self.assertEqual(v["totaux"]["trouves_non_comptes"], 50.0, "5 litres au coût venu du bidon")
+        self.assertEqual((par["LITRE"]["qty_ecart"], par["LITRE"]["valeur_ecart"], par["LITRE"]["cout_moyen"]), (5.0, 50.0, 10.0),
+                         "les 5 litres de trop entrent au coût moyen venu du bidon, qui ne bouge pas")
+        self.assertEqual(par["LITRE"]["valeur_finale"], 300.0)
+        self.assertEqual((v["totaux"]["trouves_non_comptes"], v["totaux"]["ecarts_hors_resultat"]), (50.0, 50.0), "mais pas dans le résultat")
 
     def test_valeur_estimee_d_apres_le_prix_de_vente(self):
         """Un article sans coût : prix de vente HT × la part du coût dans le prix, de son groupe s'il compte assez d'articles."""
