@@ -532,6 +532,7 @@ class BilanAnnuel {
           <button type="button" class="ba-filtre" data-filtre="tous">${__("Tous")} (${t.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="negatif">${__("Stock négatif")} (${t.negatifs})</button>
           <button type="button" class="ba-filtre" data-filtre="sans_valeur">${__("Sortis sans valeur")} (${t.sans_valeur})</button>
+          ${t.avances ? `<button type="button" class="ba-filtre" data-filtre="avance" title="${__("Articles vendus avant un achat dont la facture est déjà saisie mais datée de l’année suivante. La facture reste dans son année : l’article finit celle-ci en négatif, au prix de cet achat, sans rien ajouter au stock initial ; l’achat le couvre à sa date.")}">${__("Vendus avant l’achat")} (${t.avances})</button>` : ""}
           <button type="button" class="ba-filtre" data-filtre="decouvert" title="${__("Articles dont le stock passe sous zéro à une date de l’année : plus de ventes, de transformations ou de manquants que de stock initial et d’achats à cette date. La vente sort au dernier coût connu, puis prend le prix de l’achat qui la couvre.")}">${__("En négatif en cours d’année")} (${t.decouverts || 0})</button>
           <button type="button" class="ba-filtre" data-filtre="manquant">${__("Manquants à l’inventaire")} (${ec.manquants.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="trouve">${__("Trouvés en plus")} (${ec.trouves.articles})</button>
@@ -743,7 +744,7 @@ class BilanAnnuel {
         <span class="text-muted">${ba_esc(l.nom)}</span></td>${q(l.qty_initiale)}${q(l.qty_entree)}
         <td class="${ba_nul(l.qty_transfo) ? "zero" : ""}">${ba_nul(l.qty_transfo) ? "–" : (l.qty_transfo > 0 ? "+ " : "− ") + ba_qte(Math.abs(l.qty_transfo))}</td>
         <td class="${ba_nul(l.qty_ecart) ? "zero" : ""}">${ba_nul(l.qty_ecart) ? "–" : (l.qty_ecart > 0 ? "+ " : "− ") + ba_qte(Math.abs(l.qty_ecart))}</td>${q(l.qty_sortie)}
-        ${q(l.qty_finale, l.qty_finale < 0 ? "alerte" : "")}
+        ${(l.alertes || []).includes("avance") ? `<td title="${__("Vendu avant l’achat : la facture d’achat est déjà saisie, datée de l’année suivante.")}">🕓 ${ba_qte(l.qty_finale)}</td>` : q(l.qty_finale, l.qty_finale < 0 ? "alerte" : "")}
         ${l.cout_moyen != null ? ((l.alertes || []).includes("a_verifier")
             ? `<td title="${__("Trouvé à l’inventaire sans aucun coût : valeur estimée d’après le prix de vente, à vérifier.")}">⚠️ ${ba_dt(l.cout_moyen)}</td>` : `<td>${ba_dt(l.cout_moyen)}</td>`)
           : (l.alertes || []).includes("sans_valeur") ? `<td class="alerte">${__("sans valeur")}</td>`
@@ -807,12 +808,13 @@ class BilanAnnuel {
       <span class="text-muted">${d.ecart.qty > 0 ? (d.ecart.a_verifier ? __("trouvés en plus, sans aucun coût : valeur estimée d’après le prix de vente, à vérifier") : __("trouvés en plus : entrés au coût moyen pondéré de l’article, qui ne change pas"))
         : __("manquants : sortis au coût moyen pondéré de l’article, qui ne change pas")} · ${__("tous les inventaires de l’année réunis, constatés à la fin de l’année")}</span></div></div>` : "";
     const noms = { initial: __("Stock initial"), achat: __("Achat"), vente: __("Ventes"), transformation: __("Transformation"), inventaire: __("Inventaire"),
-      regularisation: __("Ventes faites sans stock : coût corrigé au prix de cet achat") };
+      regularisation: __("Ventes faites sans stock : coût corrigé au prix de cet achat"),
+      avance: __("Vendu avant l’achat : coût pris au prix de la facture datée de l’année suivante") };
     const signe = (n, f) => (ba_nul(n) ? "–" : (n > 0 ? "+ " : "− ") + f(Math.abs(n)));
     const evo = (d.evolution || []).map((l) => `<tr><td>${l.type === "vente" && l.au && l.au !== l.date ? __("du {0} au {1}", [ba_jour(l.date), ba_jour(l.au)]) : l.date ? ba_jour(l.date) : ""}</td>
       <td style="text-align:left;white-space:normal"><b>${noms[l.type] || ba_esc(l.type)}</b>
         <span class="text-muted">${l.type === "vente" ? __("{0} lignes de factures", [l.n]) : [l.tiers, l.piece].filter(Boolean).map(ba_esc).join(" · ")}</span></td>
-      <td>${l.type === "regularisation" ? "" : signe(l.qty, ba_qte)}</td><td>${l.prix != null && l.type !== "regularisation" ? ba_dt(l.prix) : ""}</td>
+      <td>${["regularisation", "avance"].includes(l.type) ? "" : signe(l.qty, ba_qte)}</td><td>${l.prix != null && !["regularisation", "avance"].includes(l.type) ? ba_dt(l.prix) : ""}</td>
       <td>${signe(l.valeur, ba_dt)}</td><td class="${l.stock < 0 ? "alerte" : ""}">${ba_qte(l.stock)}</td><td><b>${l.cmp != null ? ba_dt(l.cmp) : "–"}</b></td></tr>`).join("");
     const lg = d.ligne || {};
     const evolution = evo ? `<div class="ba-facture"><div class="tete"><b>${__("Évolution du stock et du coût moyen pondéré (CMP)")}</b></div>
@@ -821,7 +823,8 @@ class BilanAnnuel {
         ${lg.qty_decouvert > 0 ? `<br>⚠️ ${__("Vendu sans stock jusqu’à {0} unités : ces ventes sortent au dernier coût connu, puis prennent le prix de l’achat qui les couvre.", [ba_qte(lg.qty_decouvert)])}` : ""}</div>
       <div class="ba-defile" style="max-height:420px;overflow:auto"><table class="ba-table"><thead><tr><th>${__("Date")}</th><th style="text-align:left">${__("Mouvement")}</th><th>${__("Quantité")}</th>
         <th>${__("Prix / coût unitaire")}</th><th>${__("Valeur")}</th><th>${__("Stock après")}</th><th>${__("CMP après")}</th></tr></thead><tbody>${evo}</tbody></table></div></div>` : "";
-    $td.html(`${d.ajout ? `<div class="ba-note">➕ ${__("Ajouté au stock initial de {0} pour combler le négatif : {1} à {2} l’unité.", [d.ajout.annee, ba_qte(d.ajout.qty), ba_dt(d.ajout.valeur)])}</div>` : ""}
+    $td.html(`${d.avance && lg.qty_avance > 0 ? `<div class="ba-note">🕓 ${__("Vendu avant l’achat (quantité : {0}). La facture {1} ({2}) est datée du {3} : elle reste dans son année, l’article finit {4} en négatif au prix de cet achat ({5} l’unité), sans ajout au stock initial.", [ba_qte(lg.qty_avance), ba_esc(d.avance.piece), ba_esc(d.avance.tiers || ""), ba_jour(d.avance.date), this.annee, ba_dt(d.avance.prix)])}</div>` : ""}
+      ${d.ajout ? `<div class="ba-note">➕ ${__("Ajouté au stock initial de {0} pour combler le négatif : {1} à {2} l’unité.", [d.ajout.annee, ba_qte(d.ajout.qty), ba_dt(d.ajout.valeur)])}</div>` : ""}
       ${evolution}
       <div class="ba-facture"><div class="tete"><b>${__("Entrées (factures d’achat)")}</b></div>${e || `<div class="regl text-muted">${__("Aucune facture d’achat cette année.")}</div>`}</div>
       ${tr ? `<div class="ba-facture"><div class="tete"><b>${__("Transformations")}</b>${d.transfo && !ba_nul(d.transfo.valeur) ? ` <span class="text-muted">${d.transfo.valeur > 0 ? __("valeur reçue : {0}", [ba_dt(d.transfo.valeur)]) : __("valeur partie : {0}", [ba_dt(-d.transfo.valeur)])}</span>` : ""}</div>${tr}</div>` : ""}

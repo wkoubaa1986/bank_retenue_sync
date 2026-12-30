@@ -604,6 +604,34 @@ class TestStock(unittest.TestCase):
             self.assertAlmostEqual(l["qty_saisie"] - l["retire"] + l["ajoute"], l["qty"], places=6)
         self.assertEqual({l["item_code"]: l["ajoute"] for l in R.detail_initial(fiche)}, {"A": 0.0, "B": 8.0})
 
+    def test_vendu_avant_un_achat_date_de_l_annee_suivante(self):
+        avances = {"N": {"qty": 10, "prix": 193.253, "date": "2027-01-02", "piece": "FA-1", "tiers": "VODA"}}
+        v = R.valoriser([], [], [{"item_code": "N", "qty": 1, "date": "2026-12-29"}], avances=avances)
+        l = v["lignes"][0]
+        self.assertEqual((l["qty_finale"], l["qty_avance"], l["qty_decouvert"], l["alertes"]), (-1.0, 1.0, 0.0, ["avance"]))
+        self.assertEqual((l["cout_sorties"], l["valeur_finale"], l["cout_moyen"]), (193.253, -193.253, 193.253))
+        self.assertEqual((v["totaux"]["negatifs"], v["totaux"]["decouverts"], v["totaux"]["avances"], v["totaux"]["sans_valeur"]), (0, 0, 1, 0))
+        # rien ne se perd : initial + achats − coût des ventes − final = 0
+        self.assertAlmostEqual(0 + 0 - v["totaux"]["cout_sorties"] - v["totaux"]["valeur_finale"], 0.0, places=3)
+        # l'année suivante repart de −1 ; l'achat du 02/01 le couvre, sans coût en double
+        report = R.reporter(v["lignes"])
+        self.assertEqual(report, [{"item_code": "N", "qty": -1.0, "valeur": 193.253, "avance": True}])
+        s = R.valoriser(report, [{"item_code": "N", "qty": 10, "montant": 1932.53, "date": "2027-01-02"}], [])["lignes"][0]
+        self.assertEqual((s["qty_finale"], s["valeur_finale"], s["cout_sorties"], s["qty_decouvert"], s["alertes"]), (9.0, 1739.277, 0.0, 0.0, []))
+
+    def test_avance_ne_couvre_que_la_fin_d_annee(self):
+        avances = {"N": {"qty": 1, "prix": 50.0}}
+        # sans la facture de l'an prochain : négatif ordinaire
+        l = R.valoriser([], [], [{"item_code": "N", "qty": 1, "date": "2026-12-29"}])["lignes"][0]
+        self.assertEqual((l["alertes"], l["qty_decouvert"], l["valeur_finale"]), (["sans_valeur", "negatif", "decouvert"], 1.0, 0.0))
+        # vendu 3, l'achat de l'an prochain n'en couvre qu'un : il en manque encore deux
+        l = R.valoriser([], [], [{"item_code": "N", "qty": 3, "date": "2026-12-29"}], avances=avances)["lignes"][0]
+        self.assertEqual((l["qty_avance"], l["qty_decouvert"], "negatif" in l["alertes"]), (1.0, 2.0, True))
+        # un découvert en cours d'année, couvert par un achat de l'année, n'est pas excusé par l'achat de l'an prochain
+        l = R.valoriser([], [{"item_code": "N", "qty": 2, "montant": 80.0, "date": "2026-06-01"}],
+                        [{"item_code": "N", "qty": 2, "date": "2026-03-01"}, {"item_code": "N", "qty": 1, "date": "2026-12-29"}], avances=avances)["lignes"][0]
+        self.assertEqual((l["qty_finale"], l["qty_avance"], l["qty_decouvert"]), (-1.0, 1.0, 2.0))
+
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
                         [{"item_code": "A", "qty": 1, "date": "2025-01-05", "piece": "F1"}, {"item_code": "A", "qty": 2, "date": "2025-02-05", "piece": "F2"},

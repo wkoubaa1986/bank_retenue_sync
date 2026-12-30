@@ -730,6 +730,27 @@ def entrees(annee, coefficients: dict | None = None) -> dict:
     return {"lignes": lignes, "hors_stock": hors_stock}
 
 
+def achats_avances(annee) -> dict:
+    """Ce qui est acheté par une facture SAISIE au plus tard à la fin de `annee` mais DATÉE après (le fournisseur a
+    daté sa facture de l'année suivante, la marchandise est déjà là). Par article : {"qty", "prix", "date", "piece",
+    "tiers"}. La facture reste dans son année ; un article vendu avant elle finit `annee` en négatif d'autant, sans
+    ajout au stock initial (choix du propriétaire, 30/12/2026 ; `regles.valoriser`, `avances`)."""
+    fin = bornes(annee)[1]
+    res = {}
+    for r in frappe.db.sql("""select i.parent, p.posting_date, p.supplier_name, i.item_code, i.qty, i.stock_qty, i.base_net_amount
+        from `tabPurchase Invoice Item` i join `tabPurchase Invoice` p on p.name = i.parent
+        join `tabItem` it on it.name = i.item_code and it.is_stock_item = 1
+        where p.docstatus = 1 and p.posting_date > %s and date(p.creation) <= %s order by p.posting_date, p.name, i.idx""",
+            (fin, fin), as_dict=True):
+        x = res.setdefault(r.item_code, {"qty": 0.0, "montant": 0.0, "date": str(r.posting_date), "piece": r.parent,
+                                         "tiers": r.supplier_name})
+        x["qty"] += flt(r.stock_qty) or flt(r.qty)
+        x["montant"] += flt(r.base_net_amount)
+    for x in res.values():
+        x["prix"] = round(x["montant"] / x["qty"], 6) if x["qty"] > 1e-9 else 0.0
+    return res
+
+
 SOURCES_COMPOSITION = ("facture", "livraison", "commande", "commande_entete", "composition_actuelle")
 
 
@@ -939,7 +960,7 @@ def _mouvements(annee) -> dict:
             e["valeur"] = round(valeur_erpnext(e["item_code"], debut), 6)
     return {"imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
             "transformations": transformations(annee) + inv["pieces"], "ecarts": ecarts, "inventaires": inv,
-            "prix": prix_de_vente(annee), "groupes": groupes}
+            "prix": prix_de_vente(annee), "groupes": groupes, "avances": achats_avances(annee)}
 
 
 TVA_TARIF = 1.19        # les listes de prix sont TTC ; les factures donnent le prix HT directement
@@ -972,7 +993,7 @@ def _valoriser(lignes, m: dict, corr: dict, suivre: str | None = None) -> dict:
     def passer(ecarts):
         return R.valoriser(lignes, m["entrees"]["lignes"], m["sorties"]["lignes"], m["transformations"], ecarts,
                            corr["liste"], corr["valeurs"], gains=not corr.get("expliques_seuls"),
-                           ecarts_comptes=not corr.get("sans_ecarts"), suivre=suivre)
+                           ecarts_comptes=not corr.get("sans_ecarts"), suivre=suivre, avances=m.get("avances"))
 
     v = passer(m["ecarts"])
     est = R.estimer_valeurs([x["item_code"] for x in v["sans_cout"]], v["lignes"], m.get("prix") or {}, m.get("groupes") or {})
@@ -1066,6 +1087,9 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
     ajouts = {l["item_code"]: dict(l) for l in saisi if l.get("ajout")}
     avant = len(ajouts)
     mouvements = {a: _mouvements(a) for a in range(depart, annee + 1)}
+    # Vendu avant un achat déjà saisi, daté de l'année suivante : l'ajout fait pour lui n'a plus lieu d'être ; ce qui
+    # manquerait quand même est rajouté plus bas.
+    repris = {c: ajouts.pop(c) for a in mouvements for c in mouvements[a].get("avances") or {} if c in ajouts}
     corr = correspondances()
     debut = bornes(depart)[0]
     valeurs, rendus = {}, {}
@@ -1094,7 +1118,8 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
         R.combler(ajouts, [dict(l, qty_decouvert=reste[l["item_code"]]) for l in manques if l["item_code"] in reste],
                   valeur_de, saisies)
     enregistrer(depart, stock_initial=base + [ajouts[c] for c in sorted(ajouts)])
-    return {"depart": depart, "articles": len(ajouts), "nouveaux": len(ajouts) - avant,
+    return {"depart": depart, "articles": len(ajouts), "nouveaux": max(len(ajouts) - avant, 0),
+            "repris": sorted(c for c in repris if c not in ajouts),
             "valeur": round(sum(x["qty"] * x["valeur"] for x in ajouts.values()), 3),
             "rendus": {"articles": len(rendus), "qty": round(sum(rendus.values()), 3)}, "restants": restants,
             "sans_valeur": sorted(c for c, x in ajouts.items() if x["valeur"] <= 1e-9)}
@@ -1337,6 +1362,7 @@ def stock(annee, article: str | None = None) -> dict:
         resultat["detail"] = {
             "evolution": R.resumer_journal(v["journal"]),
             "ligne": par.get(article),
+            "avance": m["avances"].get(article),
             "transformations": [{"date": t["date"], "piece": t["piece"], "type": t["type"], "qty": round(l["qty"], 3)}
                                 for t in tr for l in t["lignes"] if l["item_code"] == article],
             "ajout": next(({"qty": l["qty"], "valeur": l["valeur"], "annee": origine["depart"]} for l in ajouts if l["item_code"] == article), None),

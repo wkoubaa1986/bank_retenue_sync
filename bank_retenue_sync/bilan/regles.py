@@ -594,7 +594,8 @@ def composants(qty: float, composition: list, pour: float = 1.0) -> list:
 
 def valoriser(initial: list, entrees: list, sorties: list, transformations: list | None = None,
               ecarts: list | None = None, correspondances: list | None = None, valeurs: dict | None = None,
-              gains: bool = True, ecarts_comptes: bool = True, suivre: str | None = None) -> dict:
+              gains: bool = True, ecarts_comptes: bool = True, suivre: str | None = None,
+              avances: dict | None = None) -> dict:
     """Le stock d'après les factures, article par article, au coût moyen pondéré (CMP) suivi dans l'ordre des dates.
 
     `initial` : [{"item_code", "qty", "valeur" (unitaire)}] ; `entrees` : [{"item_code", "qty", "montant", "date"}]
@@ -643,6 +644,14 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
 
     `qty_mini` : le stock le plus bas de l'article dans l'année (au départ, ou après un mouvement) ; négatif, il
     a été vendu ou consommé sans stock à cette date : `qty_decouvert` = ce qu'il manquait, alerte « decouvert ».
+
+    `avances` : {article: {"qty", "prix", "date", "piece", "tiers"}} — ce qui est acheté par une facture déjà saisie
+    mais DATÉE de l'année suivante. Choix du propriétaire (30/12/2026) : la facture reste dans son année ; l'article
+    vendu avant elle finit l'année en négatif, dans la limite de ce que cet achat couvre, sans rien ajouter au stock
+    initial. Ces unités (`qty_avance`) sortent au prix de cet achat (« le prix de l'achat qui les couvre ») : le coût
+    de la vente reste dans l'année de la vente, la valeur finale de l'article est négative d'autant, et l'année
+    suivante repart de là (`reporter`, ligne « avance »). Alerte « avance » au lieu de « negatif » ; `qty_decouvert`
+    ne compte pas ces unités si le point le plus bas de l'année est sa fin.
 
     `suivre` : un article dont on veut la fiche de stock (`journal` : chaque mouvement, le stock et le CMP après lui).
     """
@@ -709,6 +718,7 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
         noter(code, date, type_, -qty, -v, source)
         return v
 
+    reports = {}        # vendu l'an dernier avant un achat daté de cette année : le stock repart en négatif
     for l in initial:
         x, s = a(l["item_code"]), e(l["item_code"])
         q, v = float(l["qty"] or 0), float(l["qty"] or 0) * float(l["valeur"] or 0)
@@ -716,6 +726,9 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
         x["valeur_initiale"] += v
         s["q"] += q
         s["v"] += v
+        if l.get("avance") and q < -1e-9:
+            reports[l["item_code"]] = reports.get(l["item_code"], 0.0) - q
+            s["cmp"] = float(l["valeur"] or 0)
     for code, s in etat.items():
         s["mini"] = s["q"]
         if s["q"] > 1e-9:
@@ -857,22 +870,38 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
 
     lignes = []
     tot = {"valeur_initiale": 0.0, "valeur_entree": 0.0, "valeur_transfo": 0.0, "valeur_ecart": 0.0, "cout_sorties": 0.0,
-           "valeur_finale": 0.0, "sans_valeur": 0, "negatifs": 0, "decouverts": 0, "articles": 0}
+           "valeur_finale": 0.0, "sans_valeur": 0, "negatifs": 0, "decouverts": 0, "avances": 0, "articles": 0}
     for code in sorted(art):
         x, s = art[code], e(code)
         finale = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"] - x["qty_sortie"]
+        # Vendu avant un achat déjà saisi, daté de l'année suivante : ces unités prennent le prix de cet achat.
+        av, x["qty_avance"], prix_avance = (avances or {}).get(code), 0.0, 0.0
+        if av and finale < -1e-6 and s["q"] < -1e-9:
+            couvert, prix_avance = min(-s["q"], float(av.get("qty") or 0)), float(av.get("prix") or 0)
+            if couvert > 1e-9:
+                regul = couvert * prix_avance - s["v"] * couvert / s["q"]
+                x["cout_sorties"] += regul
+                s["v"] -= regul
+                if prix_avance > 1e-9:
+                    s["cmp"] = prix_avance
+                x["qty_avance"] = round(couvert, 6)
+                noter(code, av.get("date"), "avance", 0.0, -regul, av)
+        tolere = x["qty_avance"] if s["mini"] >= s["q"] - 1e-6 else 0.0      # seulement si le plus bas est la fin d'année
         x["qty_mini"] = round(s["mini"], 6)
-        x["qty_decouvert"] = max(-s["mini"], 0.0)
+        x["qty_decouvert"] = max(-s["mini"] - max(tolere, reports.get(code, 0.0)), 0.0)
         x["cout_moyen"] = round(s["cmp"], 6) if s["cmp"] is not None else None
         x["qty_finale"] = round(finale, 6)
         x["cout_sorties"] = round(x["cout_sorties"], 3)
         x["cout_sortie"] = round(x["cout_sorties"] / x["qty_sortie"], 6) if abs(x["qty_sortie"]) > 1e-9 else None
-        x["valeur_finale"] = round(max(s["v"], 0.0), 3) if finale > 1e-6 else 0.0
+        x["valeur_finale"] = round(max(s["v"], 0.0), 3) if finale > 1e-6 else round(-x["qty_avance"] * prix_avance, 3)
         alertes = []
         if s["cmp"] is None and abs(x["qty_sortie"]) > 1e-9:
             alertes.append("sans_valeur")
             tot["sans_valeur"] += 1
-        if finale < -1e-6:
+        if finale < -1e-6 and x["qty_avance"] >= -finale - 1e-6:
+            alertes.append("avance")
+            tot["avances"] += 1
+        elif finale < -1e-6:
             alertes.append("negatif")
             tot["negatifs"] += 1
         if x["qty_decouvert"] > 1e-6:
@@ -1298,7 +1327,11 @@ def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None) 
 def reporter(lignes: list) -> list:
     """Le stock final d'une année devient le stock initial de la suivante : quantité finale, au coût moyen.
 
-    Un article fini à zéro ou en négatif (plus de sorties facturées que de stock connu) repart de zéro.
+    Un article fini à zéro ou en négatif (plus de sorties facturées que de stock connu) repart de zéro — sauf ce qui
+    a été vendu avant un achat déjà saisi, daté de l'année suivante (`qty_avance`) : il repart en négatif d'autant, au
+    prix de cet achat, et l'achat le couvre à sa date (ligne « avance »).
     """
-    return [{"item_code": l["item_code"], "qty": l["qty_finale"], "valeur": l["cout_moyen"]}
-            for l in lignes if l["qty_finale"] > 1e-6 and l["cout_moyen"] is not None]
+    return ([{"item_code": l["item_code"], "qty": l["qty_finale"], "valeur": l["cout_moyen"]}
+             for l in lignes if l["qty_finale"] > 1e-6 and l["cout_moyen"] is not None]
+            + [{"item_code": l["item_code"], "qty": -l["qty_avance"], "valeur": l["cout_moyen"], "avance": True}
+               for l in lignes if l["qty_finale"] < -1e-6 and l.get("qty_avance", 0) > 1e-6 and l["cout_moyen"] is not None])
