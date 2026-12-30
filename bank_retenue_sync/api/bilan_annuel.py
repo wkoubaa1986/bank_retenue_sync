@@ -275,9 +275,12 @@ def compter_trouves(annee, expliques_seuls):
 @frappe.whitelist()
 def valider_ecarts(annee, lignes):
     """Le propriétaire valide la quantité de fin d'année d'articles (`lignes` : [{"item_code", "qty"}] ; sans `qty`,
-    celle d'ERPNext) : le bilan constate pour eux un écart d'inventaire de fin d'année. N'écrit rien dans ERPNext."""
+    celle d'ERPNext) : le bilan constate pour eux un écart d'inventaire de fin d'année. Si une quantité validée
+    faisait passer l'article en négatif l'année suivante (livré une année, facturé la suivante), elle est relevée de ce
+    qui manque (`releves`). N'écrit rien dans ERPNext."""
     _acces()
-    return L.valider_ecarts(annee, frappe.parse_json(lignes) or [])
+    n = L.valider_ecarts(annee, frappe.parse_json(lignes) or [])
+    return {"valides": n, "releves": L.tenir_validations(annee) if n else []}
 
 
 @frappe.whitelist()

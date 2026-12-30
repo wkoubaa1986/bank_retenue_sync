@@ -138,6 +138,16 @@ def valider_ecarts(annee, lignes: list) -> int:
     return len(nouveaux)
 
 
+def tenir_validations(annee) -> list:
+    """Après une validation dans `annee` : si une année suivante existe, relève les quantités fixées qui feraient
+    passer un article en négatif plus tard (`combler_negatifs`, sans toucher au stock initial). Rend ces relèvements."""
+    annee = cint(annee)
+    derniere = min(max(annees()), getdate().year)
+    if derniere <= annee or not stock_initial(derniere)[1]["depart"]:
+        return []
+    return combler_negatifs(derniere, ajouter=False)["releves"]
+
+
 def retirer_ecarts_valides(annee, articles=None) -> int:
     """Retire les validations de `articles` (toutes si None) : ces articles reprennent le calcul ordinaire."""
     liste = reglages(annee)["transformations"]
@@ -1172,8 +1182,14 @@ def ajouts_initiaux(depart) -> list:
     return [l for l in reglages(depart)["stock_initial"] if l.get("ajout")] if depart else []
 
 
-def combler_negatifs(annee, defaire: bool = False) -> dict:
+def combler_negatifs(annee, defaire: bool = False, ajouter: bool = True) -> dict:
     """Complète le stock initial saisi pour qu'aucun article ne passe en négatif, à aucune date, jusqu'à `annee`.
+
+    Un article dont la quantité de fin d'année est FIXÉE dans une année d'avant (validée par le propriétaire, ou
+    année finie aux quantités d'ERPNext) ne peut pas être réparé par le stock initial : cette fin d'année-là ne bouge
+    pas. C'est donc elle qu'on relève, de ce qui manque l'année suivante (ce qui a été livré une année et facturé la
+    suivante doit rester au bilan jusqu'à sa facture) — `releves` : [{"annee", "item_code", "qty"}].
+    `ajouter` faux : seulement ces relèvements, sans toucher au stock initial (après une validation).
 
     Là où il manque du stock, on rend d'abord ce que le rapprochement avait ôté (`retire`), puis on ajoute le reste.
     Les ajouts sont rangés à part de l'inventaire saisi (lignes « ajout » de la fiche de l'année de départ) : on les
@@ -1195,7 +1211,8 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
     mouvements = {a: _mouvements(a) for a in range(depart, annee + 1)}
     # Vendu avant un achat déjà saisi, daté de l'année suivante : l'ajout fait pour lui n'a plus lieu d'être ; ce qui
     # manquerait quand même est rajouté plus bas.
-    repris = {c: ajouts.pop(c) for a in mouvements for c in mouvements[a].get("avances") or {} if c in ajouts}
+    repris = ({c: ajouts.pop(c) for a in mouvements for c in mouvements[a].get("avances") or {} if c in ajouts}
+              if ajouter else {})
     corr = correspondances()
     debut = bornes(depart)[0]
     valeurs, rendus = {}, {}
@@ -1206,28 +1223,51 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
             valeurs[code] = valeur_erpnext(code, debut)
         return valeurs[code]
 
-    restants = 0
-    for _tour in range(12):
-        lignes, manques = R.absorber_ajouts(base + list(ajouts.values()))[0], []
+    def fixee(code, a):
+        """L'année d'avant `a` la plus proche où la quantité de fin d'année de l'article est fixée, ou None."""
+        for b in range(a - 1, depart - 1, -1):
+            if code in mouvements[b]["valides"] or mouvements[b].get("cible") is not None:
+                return b
+        return None
+
+    restants, releves = 0, {}
+    for _tour in range(16):
+        lignes, agi, restants = R.absorber_ajouts(base + list(ajouts.values()))[0], False, 0
         for a in range(depart, annee + 1):
             v = _valoriser(lignes, mouvements[a], corr)
             manques = [l for l in v["lignes"] if l["qty_decouvert"] > 1e-6]
-            if manques:                        # l'année la plus ancienne d'abord : les suivantes en dépendent
+            tenus = [(l, fixee(l["item_code"], a)) for l in manques]
+            for l, b in tenus:
+                if b is None:
+                    continue
+                m, c = mouvements[b], l["item_code"]
+                q = m["valides"][c] if c in m["valides"] else max(flt((m.get("cible") or {}).get(c)), 0.0)
+                m["valides"][c] = releves[(b, c)] = round(q + l["qty_decouvert"], 6)
+                agi = True
+            if agi:                            # l'année la plus ancienne d'abord : les suivantes en dépendent
                 break
+            libres = [l for l, b in tenus if b is None]
+            if libres and ajouter:
+                base, reste, rendu = R.rendre_retraits(base, {l["item_code"]: l["qty_decouvert"] for l in libres})
+                for c, q in rendu.items():
+                    rendus[c] = round(rendus.get(c, 0.0) + q, 6)
+                R.combler(ajouts, [dict(l, qty_decouvert=reste[l["item_code"]]) for l in libres if l["item_code"] in reste],
+                          valeur_de, saisies)
+                agi = True
+                break
+            restants += len(libres)
             lignes = R.reporter(v["lignes"])
-        restants = len(manques)
-        if not manques:
+        if not agi:
             break
-        base, reste, rendu = R.rendre_retraits(base, {l["item_code"]: l["qty_decouvert"] for l in manques})
-        for c, q in rendu.items():
-            rendus[c] = round(rendus.get(c, 0.0) + q, 6)
-        R.combler(ajouts, [dict(l, qty_decouvert=reste[l["item_code"]]) for l in manques if l["item_code"] in reste],
-                  valeur_de, saisies)
-    enregistrer(depart, stock_initial=base + [ajouts[c] for c in sorted(ajouts)])
+    if ajouter:
+        enregistrer(depart, stock_initial=base + [ajouts[c] for c in sorted(ajouts)])
+    for b in sorted({b for b, _c in releves}):
+        valider_ecarts(b, [{"item_code": c, "qty": q} for (bb, c), q in releves.items() if bb == b])
     return {"depart": depart, "articles": len(ajouts), "nouveaux": max(len(ajouts) - avant, 0),
             "repris": sorted(c for c in repris if c not in ajouts),
             "valeur": round(sum(x["qty"] * x["valeur"] for x in ajouts.values()), 3),
             "rendus": {"articles": len(rendus), "qty": round(sum(rendus.values()), 3)}, "restants": restants,
+            "releves": [{"annee": b, "item_code": c, "qty": q} for (b, c), q in sorted(releves.items())],
             "sans_valeur": sorted(c for c, x in ajouts.items() if x["valeur"] <= 1e-9)}
 
 

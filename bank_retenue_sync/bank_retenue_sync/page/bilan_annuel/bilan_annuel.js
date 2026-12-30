@@ -806,8 +806,10 @@ class BilanAnnuel {
   // ── Valider les écarts : à la main ──
   async valider_ecarts(lignes, dit) {
     if (!lignes.length) return frappe.show_alert({ indicator: "orange", message: __("Aucun article à valider.") });
-    const n = (await frappe.call({ method: BA_API + "valider_ecarts", args: { annee: this.annee, lignes: JSON.stringify(lignes) }, freeze: true, freeze_message: __("Calcul…") })).message;
-    frappe.show_alert({ indicator: "green", message: dit || __("{0} articles validés : leur quantité de fin d’année est retenue dans le bilan {1}.", [n, this.annee]) }, 8);
+    const r = (await frappe.call({ method: BA_API + "valider_ecarts", args: { annee: this.annee, lignes: JSON.stringify(lignes) }, freeze: true, freeze_message: __("Calcul…") })).message;
+    const releves = (r.releves || []).length;
+    frappe.show_alert({ indicator: releves ? "orange" : "green", message: (dit || __("{0} articles validés : leur quantité de fin d’année est retenue dans le bilan {1}.", [r.valides, this.annee]))
+      + (releves ? " " + __("{0} d’entre eux gardent plus que la quantité demandée : ils ont été facturés l’année suivante, et seraient passés en négatif.", [releves]) : "") }, releves ? 15 : 8);
     this.cache = {};
     this.aller("ecart_erpnext");
   }
@@ -918,6 +920,7 @@ class BilanAnnuel {
       frappe.show_alert({ indicator: "green", message: defaire ? __("Ajouts retirés.")
         : __("{0} articles complétés dans le stock initial de {1}, pour {2}.", [r.articles, r.depart, ba_dt(r.valeur)])
           + ((r.rendus || {}).articles ? " " + __("{0} unités rendues à {1} articles que le rapprochement avait réduits.", [ba_qte(r.rendus.qty), r.rendus.articles]) : "")
+          + ((r.releves || []).length ? " " + __("{0} quantités de fin d’année fixées ont été relevées, pour des articles facturés l’année suivante.", [r.releves.length]) : "")
           + (r.restants ? " " + __("{0} articles passent encore en négatif : relancez.", [r.restants]) : "")
           + (r.sans_valeur.length ? " " + __("Sans valeur dans ERPNext : {0}.", [r.sans_valeur.join(", ")]) : "") }, 10);
       this.cache = {};
