@@ -934,6 +934,15 @@ class BilanAnnuel {
     if (!lignes.length) return frappe.show_alert({ indicator: "orange", message: __("Aucun article à valider.") });
     const r = (await frappe.call({ method: BA_API + "valider_ecarts", args: { annee: this.annee, lignes: JSON.stringify(lignes) }, freeze: true, freeze_message: __("Calcul…") })).message;
     const releves = (r.releves || []).length;
+    // Il a écrit lui-même une quantité que le bilan ne peut pas tenir : le dire en clair, avec le chiffre gardé.
+    const garde = lignes.length === 1 && lignes[0].qty != null ? (r.releves || []).find((x) => +x.annee === +this.annee && x.item_code === lignes[0].item_code && x.qty > +lignes[0].qty + 1e-6) : null;
+    if (garde) {
+      const suivante = +this.annee + 1;
+      frappe.msgprint({ title: __("{0} reste à {1}", [garde.item_code, ba_qte(garde.qty)]), indicator: "orange",
+        message: __("Vous avez demandé {0} en fin {1}, mais le bilan garde {2}.", [ba_qte(+lignes[0].qty), this.annee, ba_qte(garde.qty)]) + "<br><br>"
+          + __("En {0}, les factures de vente sortent plus de cet article que ce stock : avec moins de {1} en fin {2}, il passerait en négatif en {0}, ce que votre règle interdit.", [suivante, ba_qte(garde.qty), this.annee]) + "<br><br>"
+          + __("Pour le diminuer, faites-le dans l’inventaire de fin {0} : choisissez l’année {0}, puis ce même écran.", [suivante]) });
+    }
     frappe.show_alert({ indicator: releves ? "orange" : "green", message: (dit || __("{0} articles validés : leur quantité de fin d’année est retenue dans le bilan {1}.", [r.valides, this.annee]))
       + (releves ? " " + __("{0} d’entre eux gardent plus que la quantité demandée : ils ont été facturés l’année suivante, et seraient passés en négatif.", [releves]) : "") }, releves ? 15 : 8);
     this.cache = {};
