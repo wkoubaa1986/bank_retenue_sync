@@ -499,6 +499,9 @@ class BilanAnnuel {
         ${ec.manquants.articles || ec.trouves.articles ? this.carte(__("Écarts d’inventaire"), signe(ec.net),
           (ec.sans_ecarts ? __("au coût moyen, hors résultat") + " · " : "") + __("manquants − {0} · trouvés + {1}", [ba_dt(ec.manquants.valeur), ba_dt(ec.trouves.valeur)]),
           ec.sans_ecarts ? "" : ec.sans_cout.length ? "orange" : "") : ""}
+        ${tr.pieces || tr.declarees || tr.inventaires ? this.carte(__("Transformations"), ba_dt(tr.valeur),
+          __("valeur passée d’un article à l’autre, à sa date · {0} écritures d’ERPNext, {1} inventaires reconnus, {2} déclarées · {3} articles consommés, {4} produits", [tr.pieces, tr.inventaires, tr.declarees, tr.consommes, tr.produits])
+            + " · " + (ba_nul(tr.pertes) ? __("effet sur le stock : 0") : __("effet sur le stock : − {0} (consommé sans rien produire)", [ba_dt(tr.pertes)])), "") : ""}
         ${this.carte(__("Stock final"), ba_dt(t.valeur_finale), __("{0} articles", [t.articles]), "vert")}
       </div>
       <div class="ba-outils">
