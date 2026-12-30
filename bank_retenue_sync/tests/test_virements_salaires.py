@@ -43,6 +43,16 @@ class TestNom(unittest.TestCase):
                           "COM VIR TN AUTRE BQ", "REGLEMENT CB", "VIR TIERS"):
             self.assertIsNone(O.ordre_en_attente_pour(debit(operation=operation), self.ordres))
 
+    def test_un_nom_plus_complet_d_un_cote(self):
+        # Vrais libellés : « Salaire Akram » a été viré à « AKRAM MORCHEDI » en août et en septembre 2026.
+        for employe, libelle, attendu in (
+                ("Salaire Akram", "AKRAM MORCHEDI", True), ("Sadok Bouziri", "SADOK BEN ALI BOUZIRI", True),
+                ("MOHAMED AMINE FERCHICHI", "AMINE FERCHICHI", True), ("Salaire Koubaâ Néjib", "WASSIM KOUBAA", False),
+                ("MOHAMED AMINE FERCHICHI", "MOHAMED BEJAOUI", False), ("MOHAMED AMINE FERCHICHI", "MOHAMED", False),
+                ("Salma Ben Saïd", "NIZAR BELGUITH", False)):
+            m = debit(operation="VIREMENT TN MM BQ " + libelle)
+            self.assertIs(O._salaire_compatible(ordre(employe), m), attendu, (employe, libelle))
+
     def test_millime_et_fenetre_inclusifs(self):
         self.assertIsNone(O.ordre_en_attente_pour(debit(700.001), self.ordres))
         self.assertIsNone(O.ordre_en_attente_pour(debit(jour=date(2027, 1, 6)), self.ordres))
@@ -55,6 +65,17 @@ class TestNom(unittest.TestCase):
         with patch.object(frappe, "db", Mock(**{"get_value.return_value": None})):
             choix, _ = O._choisir_debit(self.ordres[0], [debit(), m], set(), 7)
             self.assertEqual(choix[0], m)
+
+
+class TestDebutDuSuivi(unittest.TestCase):
+    def test_une_fiche_de_novembre_2026_ne_fait_pas_de_virement(self):
+        # Hedi, novembre 2026 : fiche de 135 DT sans ordre, salaire déjà complété en espèces le 30/11.
+        s = C._Salaire("E", "Hedi", dict(REGLE), dict(fiche="F", docstatus=1, a_payer=135, modifie_le="2026-11-30"), montant=135)
+        with patch.object(C, "_salaires", return_value=[s]), patch.object(C, "_appliquer") as appliquer:
+            self.assertEqual(C._traiter_mois(date(2026, 11, 1), date(2026, 12, 30), insert=False), [])
+            appliquer.assert_not_called()
+            C._traiter_mois(MOIS, date(2027, 1, 5), insert=False)     # décembre : rattrapé en janvier
+        self.assertEqual(C._etat(s, date(2026, 11, 28), JOUR), ("Sans ordre de virement", 0))
 
 
 class TestPeriode(unittest.TestCase):

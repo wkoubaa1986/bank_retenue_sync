@@ -24,6 +24,9 @@ from bank_retenue_sync.expenses import engine, journal, ordres
 
 DECLENCHEUR_CALENDRIER = "Calendrier"
 ANNULATION_PAIE = "Annulation automatique après contrôle de la paie."
+#: Premier mois où le virement suit la fiche. Avant, un salaire a pu être payé autrement (Hedi, novembre 2026 : fiche de
+#: 135 DT sans ordre) : le rattrapage ne doit pas en refaire un « virement à faire ».
+DEBUT_SUIVI = date(2026, 12, 1)
 
 
 def fin_de_mois(d: date) -> date:
@@ -324,6 +327,8 @@ def _etat(s, echeance, jour):
         if flt(o.montant, 3) != s.montant:
             return f"Ordre à vérifier · {dinars(o.montant)} au lieu de {dinars(s.montant)}", s.montant
         return "À faire · " + dinars(s.montant), s.montant
+    if echeance < DEBUT_SUIVI:
+        return "Sans ordre de virement", 0
     if jour < echeance:
         return "Prévu le " + echeance.strftime("%d/%m"), s.montant
     return "Aucun ordre · à vérifier", s.montant
@@ -455,7 +460,7 @@ def _traiter_mois(premier, jour, *, insert=True, selection=None, rattrapage=Fals
         elif not s.ordre:
             # L’ordre sans fiche reste dû le jour prévu. Pour le mois précédent, ne rattraper
             # que les fiches créées ou validées tardivement, jusqu’au dernier jour du mois suivant.
-            if premier < get_first_day(jour, d_months=-1):
+            if premier < max(DEBUT_SUIVI, get_first_day(jour, d_months=-1)):
                 continue
             if premier < get_first_day(jour) and not (s.fiche and getdate(s.fiche["modifie_le"]) >= d):
                 continue

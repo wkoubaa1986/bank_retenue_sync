@@ -670,7 +670,7 @@ class TestCalendrier(unittest.TestCase):
                 mock.patch.object(calendrier.engine, "build_lines", side_effect=lambda r, m: m) as lignes, \
                 mock.patch.object(calendrier.journal, "_company_of", return_value="A&S"), \
                 mock.patch.object(calendrier.journal, "build_journal_entry"):
-            res = calendrier.process_calendrier(jour=date(2026, 6, 28), insert=False, rows=[regle])
+            res = calendrier.process_calendrier(jour=date(2027, 6, 28), insert=False, rows=[regle])
             return res[0], [a.args[1] for a in lignes.call_args_list]
 
     def test_le_virement_du_salaire_perd_l_avance_mise_sur_la_fiche(self):

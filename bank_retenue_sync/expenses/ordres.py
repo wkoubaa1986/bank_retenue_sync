@@ -106,13 +106,14 @@ def _salaire_compatible(ordre, mouvement):
         return False
     if not nom:
         return True
-    # Les anciens ordres ont « Salaire » dans le bénéficiaire. Tolérer les accents et
-    # l’inversion prénom/nom, jamais un prénom commun ou un tiers portant le même patronyme.
+    # Les anciens ordres ont « Salaire » dans le bénéficiaire. Tolérer les accents, l’inversion prénom/nom et un nom
+    # plus complet d’un côté (« Akram » payé à « AKRAM MORCHEDI », « Sadok Bouziri » à « SADOK BEN ALI BOUZIRI »),
+    # jamais un prénom commun ou un tiers portant le même patronyme.
     for libelle in (ordre.get("beneficiaire"), ordre.get("libelle")):
         attendu = _mots(re.sub(r"\s+\d{2}-\d{4}$", "", libelle or ""))
         if attendu[:1] == ["SALAIRE"]:
             attendu = attendu[1:]
-        if sorted(nom) == sorted(attendu):
+        if attendu and (set(attendu) <= set(nom) or (len(set(nom)) > 1 and set(nom) <= set(attendu))):
             return True
     return False
 
