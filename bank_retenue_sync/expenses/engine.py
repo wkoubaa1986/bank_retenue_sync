@@ -79,13 +79,18 @@ def seed_defaults(overwrite: bool = False) -> int:
 
 # ------------------------------------------------------------------ appariement
 
+def _salaire_calendaire(row):
+    return row.get("type") == "Salaire" and row.get("declencheur") == "Calendrier"
+
+
 def rule_matches(row: dict, m: dict) -> tuple:
     """Ce mouvement releve-t-il de cette ligne de configuration ? -> (bool, raison si non).
 
-    Les deux criteres sont CUMULATIFS quand ils sont tous deux renseignes : le montant fige d'un
-    salaire et le nom dans le libelle se confirment mutuellement, ce qui neutralise l'instabilite
-    de casse des noms constatee en base.
+    Montant et mots clés sont cumulatifs. Le salaire est réservé à son ordre de paiement,
+    y compris lorsque le net de la fiche diffère du montant des Réglages.
     """
+    if _salaire_calendaire(row):
+        return False, "salaire à rapprocher de son ordre de paiement"
     if not (m.get("debit") or 0):
         return False, "mouvement au credit"
 
@@ -207,6 +212,8 @@ def process_rule(row: dict, movements: list, context=None, insert: bool = True) 
     """
     from bank_retenue_sync.expenses import ordres as O
 
+    if _salaire_calendaire(row):
+        return []
     out = []
     toutes = load_rules()
     # Les ordres de paiement en attente, lus une fois : un debit qu'un ordre attend n'est

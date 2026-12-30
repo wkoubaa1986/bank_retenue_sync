@@ -138,7 +138,7 @@ class TestRattachementTraite(BaseTraite):
                 self.assertEqual(ordres.confirmer_par_banque([self.doc])["vires"], 0)
                 self.assertEqual(self.ordre.statut, "En attente")
                 # Salaire, loyer : l'ordre est confirmé comme avant le rattachement des traites.
-                with patch.dict(self.ordre, type_depense="Salaire"):
+                with patch.dict(self.ordre, type_depense="Salaire"), patch.dict(self.doc, operation="VIR TN AUTRE BQ"):
                     self.assertEqual(ordres.confirmer_par_banque([self.doc])["vires"], 1)
                     self.assertEqual((self.ordre.statut, self.ordre.mouvement), ("Vire", self.doc.name))
                 self.ordre.update(statut="En attente", mouvement=None)

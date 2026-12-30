@@ -16,6 +16,8 @@ debit de 1700 pourrait solder les trois.
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import timedelta
 
 import frappe
@@ -67,8 +69,8 @@ def ordres_en_attente(date_max=None) -> list:
 
 
 def _date_prevue(ordre):
-    """Sans échéance, une traite n’a pas de fenêtre. getdate(None) donnerait aujourd’hui."""
-    if ordre.get("type_depense") == TYPE_TRAITE and not ordre.get("date_prevue"):
+    """Sans échéance, pas de fenêtre. getdate(None) donnerait aujourd’hui."""
+    if ordre.get("type_depense") in (TYPE_TRAITE, "Salaire") and not ordre.get("date_prevue"):
         return None
     return getdate(ordre.get("date_prevue"))
 
@@ -81,12 +83,48 @@ def _montant_et_banque_traite(ordre, mouvement):
             and bool(reglement.compte_debit_traite(ordre, mouvement)))
 
 
+def _mots(texte):
+    texte = unicodedata.normalize("NFKD", (texte or "").upper())
+    return re.findall(r"[^\W_]+", "".join(c for c in texte if not unicodedata.combining(c)))
+
+
+def _nom_virement(mouvement):
+    """Nom éventuel après le préfixe bancaire. None exclut notamment les commissions et les cartes."""
+    mots = " ".join(_mots(mouvement.get("operation")))
+    if not mots:
+        return []
+    prefixe = re.match(r"^VIR(?:EMENT)?\b(?: (?:TN|TUNISIE))?(?: (?:MM|MEME|AUTRE) (?:BQ|BANQUE))?\b", mots)
+    return mots[prefixe.end():].split() if prefixe else None
+
+
+def _salaire_compatible(ordre, mouvement):
+    debit = flt(mouvement.get("debit"), 3)
+    if debit <= 0 or debit != flt(ordre.get("montant"), 3) or flt(mouvement.get("credit")):
+        return False
+    nom = _nom_virement(mouvement)
+    if nom is None:
+        return False
+    if not nom:
+        return True
+    # Les anciens ordres ont « Salaire » dans le bénéficiaire. Tolérer les accents et
+    # l’inversion prénom/nom, jamais un prénom commun ou un tiers portant le même patronyme.
+    for libelle in (ordre.get("beneficiaire"), ordre.get("libelle")):
+        attendu = _mots(re.sub(r"\s+\d{2}-\d{4}$", "", libelle or ""))
+        if attendu[:1] == ["SALAIRE"]:
+            attendu = attendu[1:]
+        if sorted(nom) == sorted(attendu):
+            return True
+    return False
+
+
 def _debit_compatible(ordre, mouvement):
     """Un lien explicite réserve le débit à sa traite. Le registre ordinaire n’en porte pas."""
     from bank_retenue_sync.bank import registry
     from bank_retenue_sync.expenses import reglement
 
     cible = mouvement.get("ordre_traite")
+    if ordre.get("type_depense") == "Salaire" and not _salaire_compatible(ordre, mouvement):
+        return False
     if ordre.get("type_depense") != TYPE_TRAITE:
         return (not cible and mouvement.get("banque") in (None, "", registry.BANQUE_DEFAUT)
                 and mouvement.get("compte_banque") in (None, "", reglement.BANK_ACCOUNT))
@@ -285,8 +323,13 @@ def _choisir_debit(ordre, debits, consommes, fenetre):
         and abs(flt(m["debit"], 3) - flt(ordre.montant, 3)) <= TOLERANCE_MONTANT
     ]
     compatibles = [m for m in candidats if _debit_compatible(ordre, m)]
-    for m in sorted(compatibles, key=lambda m: abs((getdate(m["date"]) - prevue).days)):
-        cle = registry.movement_key(m, m.get("banque"))
+
+    def priorite(m):
+        # Réserver d’abord le débit nominatif à son salarié, même si un débit anonyme est plus proche.
+        return (ordre.type_depense == "Salaire" and not _nom_virement(m), abs((getdate(m["date"]) - prevue).days))
+
+    for m in sorted(compatibles, key=priorite):
+        cle = (m.get("cle") if ordre.type_depense == "Salaire" else None) or registry.movement_key(m, m.get("banque"))
         if cle in consommes:
             continue
         consommes.add(cle)
@@ -353,10 +396,19 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
                     out["vires" if detail["statut"] == STATUT_VIRE else "en_attente"] += 1
                     out["detail"].append(detail)
                 continue
+            if o.type_depense == "Salaire":
+                # La fiche peut avoir changé depuis la lecture des ordres en attente.
+                actuel = frappe.get_doc(DOCTYPE, o.name, for_update=True)
+                if (actuel.statut != STATUT_ATTENTE or actuel.mouvement or actuel.journal_entry != o.journal_entry
+                        or actuel.type_depense != o.type_depense or actuel.date_prevue != o.date_prevue
+                        or not _debit_compatible(actuel, m)):
+                    continue
             frappe.db.set_value(DOCTYPE, o.name, valeurs)
             out["vires"] += 1
             if regler_ecritures and o.journal_entry and frappe.db.exists(
                     "Journal Entry", o.journal_entry):
+                if o.type_depense == "Salaire":
+                    frappe.db.savepoint("reglement_salaire")
                 try:
                     res = reglement.regler(
                         {"name": o.journal_entry, "montant": flt(o.montant, 3)}, m,
@@ -365,6 +417,8 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
                     detail["je_anticipee"] = res.get("je_ancienne")
                     frappe.db.set_value(DOCTYPE, o.name, "journal_entry", res.get("je"))
                 except Exception as e:
+                    if o.type_depense == "Salaire":
+                        frappe.db.rollback(save_point="reglement_salaire")
                     # Le statut « Vire » est acquis : l'argent est bien parti. Un echec de
                     # recreation ne doit pas le remettre en cause, mais il doit se voir.
                     detail["erreur_reglement"] = str(e)[:160]

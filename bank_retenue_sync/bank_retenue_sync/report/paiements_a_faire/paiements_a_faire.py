@@ -171,18 +171,28 @@ def _virements_a_faire(filters) -> list:
                              where b.parent = je.name and b.account in %%(banques)s)
            order by je.posting_date""" % " and ".join(conditions), params, as_dict=1)
 
+    salaires = [r.name for r in rows if r.cheque_no.startswith("Salaire")]
+    ordres = {
+        o.journal_entry: o for o in frappe.db.get_all(
+            "BRS Ordre de Paiement", filters={"journal_entry": ["in", salaires], "type_depense": "Salaire"},
+            fields=["journal_entry", "beneficiaire", "statut"])
+    } if salaires else {}
     aujourdhui = getdate(nowdate())
     out = []
     for r in rows:
         prefixe = next((p for p in PREFIXES if (r.cheque_no or "").startswith(p)), None)
         if not prefixe:
             continue
+        ordre = ordres.get(r.name)
+        if ordre and ordre.statut == "Vire":
+            # Même si le transfert comptable a échoué, l’argent est déjà parti.
+            continue
         out.append({
             "date": r.posting_date,
             "retard": (aujourdhui - getdate(r.posting_date)).days,
             "reference": r.cheque_no,
             "type_depense": TYPES.get(prefixe, prefixe),
-            "beneficiaire": r.party or _("(interne)"),
+            "beneficiaire": (ordre and ordre.beneficiaire) or r.party or _("(interne)"),
             "montant": flt(r.montant, 3),
             "journal_entry": r.name,
             "contrepartie": r.account,

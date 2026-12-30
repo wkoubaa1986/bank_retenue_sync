@@ -34,24 +34,15 @@ class TestOrdreEnAttentePour(unittest.TestCase):
 
 
 class TestMoteurLaisseLeMouvementALOrdre(unittest.TestCase):
-    """process_rule sur la vraie regle de salaire, sans rien inserer (insert=False)."""
+    """Un débit ne produit plus de salaire, même en l’absence d’ordre."""
 
     def setUp(self):
-        import frappe
-        from bank_retenue_sync.expenses import engine as E
+        from bank_retenue_sync.expenses import defaults, engine as E
         self.E = E
-        rows = E.load_rules(only=["salaire_koubaa_nejib"])
-        if not rows:
-            self.skipTest("regle salaire_koubaa_nejib absente")
-        self.row = rows[0]
+        self.row = dict(next(r for r in defaults.DEFAULTS if r["type"] == "Salaire"), actif=1)
         self.m = {"date": date(2026, 10, 1), "debit": float(self.row["montant"]), "credit": 0,
                   "reference": "FT-TEST-DOUBLON", "operation": "VIR TN AUTRE BQ",
                   "operation_norm": "VIR TN AUTRE BQ"}
-        frappe.db.savepoint("doublon")
-
-    def tearDown(self):
-        import frappe
-        frappe.db.rollback(save_point="doublon")
 
     def _contexte(self, ordres):
         class Ctx:
@@ -60,12 +51,9 @@ class TestMoteurLaisseLeMouvementALOrdre(unittest.TestCase):
             ordres_en_attente = ordres
         return Ctx()
 
-    def test_skipped_tant_qu_un_ordre_attend_le_debit(self):
+    def test_ni_proposition_ni_creation_avec_ou_sans_ordre(self):
         ordres = [{"name": "OP-TEST", "libelle": "Salaire Koubaâ Néjib 09-2026",
                    "montant": self.row["montant"], "date_prevue": date(2026, 9, 28)}]
-        out = self.E.process_rule(self.row, [self.m], context=self._contexte(ordres), insert=False)
-        self.assertEqual([o["status"] for o in out], ["skipped"], out)
-        self.assertIn("OP-TEST", out[0]["raison"])
-        # Sans ordre en attente, le moteur ferait son travail (dry-run) : la garde est bien la seule cause.
-        out = self.E.process_rule(self.row, [self.m], context=self._contexte([]), insert=False)
-        self.assertEqual([o["status"] for o in out], ["created"], out)
+        self.assertEqual(self.E.find_rules_for(self.m, [self.row]), [])
+        for attentes in (ordres, []):
+            self.assertEqual(self.E.process_rule(self.row, [self.m], context=self._contexte(attentes)), [])

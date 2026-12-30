@@ -73,3 +73,5 @@ bank_retenue_sync.patches.retenues_recurrentes_loyer_honoraires
 bank_retenue_sync.patches.honoraires_virement_ft26363ttmrz
 # Bilan annuel : les fiches 2025 et 2026 exactement comme sur le dev (inventaire de fin 2025 valide, stock initial rapproche, regles) ; rien si une fiche a ete modifiee en prod a la main (30/12/2026).
 bank_retenue_sync.patches.bilan_annuel_copie_du_dev
+# Salaires de décembre 2026 · uniquement les fiches actives sans ordre, écriture ni débit déjà rattaché.
+bank_retenue_sync.patches.salaires_decembre_2026

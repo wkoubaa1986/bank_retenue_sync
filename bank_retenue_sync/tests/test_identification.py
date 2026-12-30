@@ -363,18 +363,16 @@ class TestDepensesRecurrentes(unittest.TestCase):
                     template_reference="Recharge Carte Total {reference}",
                     idempotence="Reference bancaire")
 
-    SALAIRE_REEL = {"cle": "salaire_reel", "libelle": "Salaire", "actif": 1,
+    SALAIRE_REEL = {"cle": "salaire_reel", "libelle": "Salaire", "actif": 1, "type": "Salaire", "declencheur": "Calendrier",
                     "montant": 1700.0, "tolerance": 0.001, "motifs_libelle": "",
                     "bank_rule": "virement_emis", "compte_charge": "Salaire - A&S",
                     "compte_banque": "STE430127B - Zitouna - A&S", "taux_tva": 0,
                     "periodicite": "Mensuel", "mode_paiement": "Virement",
                     "template_reference": "Salaire {mm}-{yyyy}", "idempotence": "Les deux"}
 
-    def test_salaire_reconnu_sur_le_montant_seul(self):
-        # Cas REEL : le releve abrege en « VIR TN AUTRE BQ », sans aucun nom de beneficiaire.
-        # Le montant est alors le seul discriminant possible.
+    def test_salaire_reserve_a_son_ordre_meme_au_montant_des_reglages(self):
         m = mv("VIR TN AUTRE BQ", debit=1700.0)
-        self.assertTrue(engine.rule_matches(self.SALAIRE_REEL, m)[0])
+        self.assertFalse(engine.rule_matches(self.SALAIRE_REEL, m)[0])
 
     def test_salaire_ne_capte_pas_un_virement_voisin(self):
         m = mv("VIR TN AUTRE BQ", debit=1700.5)
@@ -387,9 +385,9 @@ class TestDepensesRecurrentes(unittest.TestCase):
                          "com_virement")
 
     def test_les_deux_prets_ne_se_confondent_pas(self):
-        ijara = dict(self.SALAIRE_REEL, cle="ijara", montant=0, motifs_libelle="IJARA",
+        ijara = dict(self.SALAIRE_REEL, type="Prêt", cle="ijara", montant=0, motifs_libelle="IJARA",
                      bank_rule="pret_principal")
-        chiraet = dict(self.SALAIRE_REEL, cle="chiraet", montant=0, motifs_libelle="CHIRAET",
+        chiraet = dict(self.SALAIRE_REEL, type="Prêt", cle="chiraet", montant=0, motifs_libelle="CHIRAET",
                        bank_rule="pret_principal")
         m_ijara = mv("PAIEMENT PRINCIPAL IJARA TAMOUIL MOUADDET", debit=646.516)
         m_chiraet = mv("PAIEMENT PRINCIPAL TAMOUIL CHIRAET", debit=13504.704)
@@ -658,11 +656,16 @@ class TestCalendrier(unittest.TestCase):
         self.assertEqual(calendrier.echeances_du_jour(date(2026, 7, 15), rows), [])
 
     def _prevu(self, avances):
-        """Le virement de salaire prevu a blanc, avec ces avances mises sur la fiche de paie."""
+        """Sans fiche, le montant de repli perd les avances décidées."""
         from unittest import mock
+        import frappe
+        from customization_app import paie
         from bank_retenue_sync.expenses import calendrier
-        regle = dict(self.SALAIRE, type="Salaire", compte_charge="Salaire - A&S", compte_banque="B")
-        with mock.patch.object(calendrier, "avances_retenues", return_value=avances), \
+        regle = dict(self.SALAIRE, type="Salaire", compte_charge="Salaire - A&S", compte_banque="B", compte_attente="A")
+        with mock.patch.object(paie, "est_responsable", return_value=True), \
+                mock.patch.object(frappe, "db", mock.Mock(**{"exists.return_value": False, "get_values.return_value": []})), \
+                mock.patch.object(frappe, "get_all", return_value=[]), \
+                mock.patch.object(calendrier, "avances_retenues", return_value=avances), \
                 mock.patch.object(calendrier.engine, "build_reference", return_value="Essai avance 06-2026"), \
                 mock.patch.object(calendrier.engine, "build_lines", side_effect=lambda r, m: m) as lignes, \
                 mock.patch.object(calendrier.journal, "_company_of", return_value="A&S"), \
