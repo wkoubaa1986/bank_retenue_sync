@@ -1225,13 +1225,22 @@ def rapprocher_initial(annee, defaire: bool = False, vise=None, annee_visee=None
     info = R.absorber_ajouts(nouveau)[1]
     enregistrer(depart, stock_initial=nouveau, transformations=marques + [marque])
     apres = chaine(nouveau, annee)
+    combles = len({l["item_code"] for v in apres for l in v["lignes"] if l["qty_decouvert"] > 1e-6})
+    if combles:
+        # un rapprochement ne laisse aucun article passer en négatif : les retraits d'avant, qu'on vient d'effacer,
+        # pouvaient en couvrir un — on complète le stock initial (le total ne change pas)
+        combler_negatifs(annee)
+        nouveau = reglages(depart)["stock_initial"]
+        info = R.absorber_ajouts(nouveau)[1]
+        apres = chaine(nouveau, annee)
     return {"depart": depart, "annee": annee, "date": str(fin), **info, "part": round(part, 6),
             "vise": marque.get("vise"), "annee_visee": marque.get("annee_visee"),
             "atteint": apres[marque["annee_visee"] - depart]["totaux"]["valeur_finale"] if marque.get("annee_visee") else None,
             "finals": {str(depart + i): v["totaux"]["valeur_finale"] for i, v in enumerate(apres)},
             "avant": round(sum(max(q, 0.0) for q in finales[-1].values()), 3),
             "apres": round(sum(max(l["qty_finale"], 0.0) for l in apres[-1]["lignes"]), 3),
-            "erpnext": round(sum(max(q, 0.0) for q in cible.values()), 3), "negatifs": apres[-1]["totaux"]["negatifs"]}
+            "erpnext": round(sum(max(q, 0.0) for q in cible.values()), 3), "negatifs": apres[-1]["totaux"]["negatifs"],
+            "decouverts": sum(1 for v in apres for l in v["lignes"] if l["qty_decouvert"] > 1e-6), "combles": combles}
 
 
 def stock(annee, article: str | None = None) -> dict:
