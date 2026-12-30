@@ -1438,6 +1438,16 @@ def ecart_erpnext(annee) -> dict:
             l["valide"] = dict(valides[c], valeur=round(valides[c]["ecart"] * l["cout"], 3) if l["cout"] is not None else None)
     res["totaux"]["valides"] = {"articles": len(valides),
                                 "valeur": round(sum((l.get("valide") or {}).get("valeur") or 0.0 for l in res["lignes"]), 3)}
+    # Jusqu'où la quantité de fin d'année peut descendre sans que l'article passe en négatif l'année suivante : ce
+    # qu'il a aujourd'hui, moins le point le plus bas de son stock l'année suivante (`plancher`).
+    suivante = annee + 1
+    res["suivante"] = suivante if suivante <= min(max(annees()), getdate().year) else None
+    if res["suivante"]:
+        minis = {l["item_code"]: l["qty_mini"] for l in
+                 _valoriser(R.reporter(s["lignes"]), _mouvements(suivante), correspondances())["lignes"]}
+        for l in res["lignes"]:
+            m = minis.get(l["item_code"])
+            l["plancher"] = round(max(l["qty_bilan"] - max(flt(m), 0.0), 0.0), 6) if m is not None else 0.0
     # L'inventaire de fin d'année tel que le bilan le compte aujourd'hui : tous les écarts de l'année, au coût moyen.
     ec = s["ecarts"]
     res["inventaire"] = {"net": ec["net"], "manquants": ec["manquants"]["valeur"], "trouves": ec["trouves"]["valeur"],

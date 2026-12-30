@@ -796,16 +796,18 @@ class BilanAnnuel {
     return `<table class="ba-table"><thead><tr><th>${__("Article")}</th><th>${__("Avant inventaire")}</th><th>${__("Dans ERPNext")}</th>
         <th>${__("Retenu après inventaire")}</th><th title="${__("Ce que l’inventaire ajoute (+) ou retire (−) du stock du bilan.")}">${__("Écart d’inventaire")}</th>
         <th>${__("Valeur de l’écart")}</th><th title="${__("Quantité retenue × coût moyen pondéré : ce que l’article vaut dans le stock final.")}">${__("Valeur retenue")}</th>
-        <th title="${__("Quantité retenue − quantité d’ERPNext.")}">${__("Reste face à ERPNext")}</th>${actions ? "<th></th>" : ""}</tr></thead><tbody>
+        <th title="${__("Quantité retenue − quantité d’ERPNext.")}">${__("Reste face à ERPNext")}</th>
+        ${actions ? `<th title="${__("Jusqu’où vous pouvez descendre avec le crayon : en dessous, l’article passerait en négatif l’année suivante, et le bilan remet ce minimum tout seul.")}">${__("Minimum possible")}</th><th></th>` : ""}</tr></thead><tbody>
       <tr style="font-weight:700;background:var(--subtle-fg,#f3f4f6)"><td>${__("Total ({0} articles)", [total.articles])}</td><td></td><td></td><td></td><td></td>
-        <td>${signe(total.valeur, ba_dt)}</td><td>${ba_dt(total.retenue)}</td><td></td>${actions ? "<td></td>" : ""}</tr>
+        <td>${signe(total.valeur, ba_dt)}</td><td>${ba_dt(total.retenue)}</td><td></td>${actions ? "<td></td><td></td>" : ""}</tr>
       ${lignes.map((l) => `<tr ${actions ? `class="ligne" data-article="${ba_esc(l.item_code)}"` : ""}><td><b>${ba_esc(l.item_code)}</b> <span class="text-muted">${ba_esc(l.nom)}</span></td>
         <td>${q(l.avant)}</td><td>${q(l.erp)}</td><td style="white-space:nowrap"><b>${q(l.qty)}</b>${marques(l)}</td>
         <td class="${ba_nul(l.ecart) ? "zero" : ""}"><b>${signe(l.ecart, ba_qte)}</b></td><td class="${ba_nul(l.valeur) ? "zero" : ""}">${l.valeur == null ? "–" : signe(l.valeur, ba_dt)}</td>
         <td>${retenue(l) == null ? "–" : ba_dt(retenue(l))}</td><td class="${ba_nul(l.qty - l.erp) ? "zero" : ""}">${signe(l.qty - l.erp, ba_qte)}</td>
-        ${actions ? `<td style="white-space:nowrap"><button type="button" class="btn btn-default btn-xs" data-action="saisir-ecart" title="${__("Changer la quantité")}">✏️</button>
+        ${actions ? `<td class="${l.plancher != null && l.qty > l.plancher + 1e-6 ? "" : "zero"}" title="${l.plancher != null && l.qty > l.plancher + 1e-6 ? __("Vous pouvez encore retirer {0}.", [ba_qte(l.qty - l.plancher)]) : __("Déjà au minimum.")}">${l.plancher == null ? "–" : ba_qte(l.plancher)}${l.plancher != null && l.qty > l.plancher + 1e-6 ? "" : " 🔒"}</td>
+          <td style="white-space:nowrap"><button type="button" class="btn btn-default btn-xs" data-action="saisir-ecart" title="${__("Changer la quantité")}">✏️</button>
           <button type="button" class="btn btn-default btn-xs" data-action="devalider-ecart" title="${__("Retirer ma validation")}">↩</button></td>` : ""}</tr>`).join("")
-        || `<tr><td colspan="${actions ? 9 : 8}" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table>`;
+        || `<tr><td colspan="${actions ? 10 : 8}" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table>`;
   }
 
   // Quantité retenue × coût moyen ; un article trouvé que le bilan ne connaissait pas prend le coût de son écart.
@@ -959,7 +961,8 @@ class BilanAnnuel {
     const l = this.cache.ecart_erpnext.lignes.find((x) => x.item_code === code);
     if (!l) return;
     frappe.prompt([{ fieldname: "qty", fieldtype: "Float", reqd: 1, label: __("Quantité de fin d’année à retenir"), default: l.valide ? l.valide.qty : Math.max(l.qty_erpnext, 0),
-      description: __("Au bilan aujourd’hui : {0} · dans ERPNext : {1}. Le bilan constatera en fin d’année l’écart qui mène à la quantité que vous écrivez.", [ba_qte(l.qty_bilan), ba_qte(l.qty_erpnext)]) }],
+      description: __("Au bilan aujourd’hui : {0} · dans ERPNext : {1}. Le bilan constatera en fin d’année l’écart qui mène à la quantité que vous écrivez.", [ba_qte(l.qty_bilan), ba_qte(l.qty_erpnext)])
+        + (l.plancher == null ? "" : "<br><b>" + __("Minimum possible : {0}.", [ba_qte(l.plancher)]) + "</b> " + __("En dessous, l’article passerait en négatif en {0} : le bilan remettra tout seul ce minimum.", [+this.annee + 1])) }],
       (v) => this.valider_ecarts([{ item_code: code, qty: v.qty }]), `${code} — ${l.nom}`, __("Valider"));
   }
 
