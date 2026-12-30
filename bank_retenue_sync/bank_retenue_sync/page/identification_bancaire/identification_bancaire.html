@@ -6,6 +6,10 @@
               border: 1px solid var(--border-color); font-size: 13px; }
   .ib-alert.show { display: block; }
 
+  .ib-avances { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; justify-content: space-between;
+                margin-bottom: 12px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border-color);
+                background: var(--card-bg, var(--fg-color)); font-size: 13px; }
+
   /* --- KPI ------------------------------------------------------------ */
   .ib-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
              gap: 10px; margin-bottom: 14px; }
@@ -162,6 +166,9 @@
     <div class="ib-banque" data-role="titre-solde" data-banque="BIAT" style="display:none">BIAT</div>
     <div class="ib-solde" data-role="solde-biat" style="display:none"></div>
   </div>
+
+  <!-- Avances payees dont la facture n est pas arrivee (30/12/2026). Masque quand il n y en a pas. -->
+  <div class="ib-avances" data-role="avances" style="display:none"></div>
 
   <div class="ib-kpis" data-role="kpis"></div>
   <div class="ib-cover" data-role="cover"></div>

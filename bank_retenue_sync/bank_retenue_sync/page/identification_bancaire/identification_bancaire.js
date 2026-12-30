@@ -125,6 +125,7 @@ class IdentificationBancaire {
     this.load();
     this._load_solde();
     this._load_solde_biat();
+    this._load_avances();
   }
 
   _m(fn) {
@@ -288,6 +289,7 @@ class IdentificationBancaire {
       if ($sel.val() !== banque && $sel.find(`option[value="${banque}"]`).length) $sel.val(banque).trigger("change");
     });
     this.$root.on("click", '[data-action="decomposer"]', () => this._decomposer_ecart());
+    this.$root.on("click", '[data-action="facture-avance"]', () => this._facture_avance());
     this.$root.on("click", '[data-action="rapprochement"]', () => this._rapprochement());
     this.$root.on("click", '[data-action="capturer"]', () =>
       frappe.confirm(
@@ -2703,6 +2705,99 @@ class IdentificationBancaire {
       });
   }
 
+  /** 💼 Avances payées dont la facture n'est pas arrivée (30/12/2026) : une ligne, rien quand il n'y en a pas. */
+  async _load_avances() {
+    const $b = this.$root.find('[data-role="avances"]');
+    let x = {};
+    try { x = (await frappe.call({ method: this._m("avances_en_attente") })).message || {}; }
+    catch (e) { $b.hide(); return; }
+    this._avances = x;
+    const liste = x.avances || [];
+    if (!liste.length) { $b.hide().empty(); return; }
+    const esc = frappe.utils.escape_html;
+    const noms = [...new Set(liste.map((a) => a.beneficiaire || a.ecriture))];
+    $b.html(`<span>💼 ${liste.length > 1 ? __("{0} avances attendent leur facture", [liste.length]) : __("Une avance attend sa facture")} :
+        <b>${format_number(flt(x.total, 3), null, 3)}</b> <span class="text-muted">${esc(noms.slice(0, 4).join(", "))}${noms.length > 4 ? "…" : ""}</span></span>
+      <button class="btn btn-xs btn-default" data-action="facture-avance">${__("La facture est arrivée")}</button>`).css("display", "flex");
+  }
+
+  /** La facture d'une avance : charge et TVA, moins la retenue, moins l'avance ; le reste attend son paiement. */
+  _facture_avance() {
+    const x = this._avances || {};
+    const liste = x.avances || [];
+    if (!liste.length) return;
+    const esc = frappe.utils.escape_html;
+    const money = (v) => format_number(flt(v || 0, 3), null, 3);
+    const cle_nom = (a) => (a.beneficiaire || "").trim().replace(/\s+/g, " ").toLowerCase();
+    let choix = new Set(liste.filter((a) => cle_nom(a) === cle_nom(liste[0])).map((a) => a.ecriture));
+    const d = new frappe.ui.Dialog({
+      title: __("La facture de l'avance est arrivée"),
+      fields: [
+        { fieldtype: "HTML", fieldname: "liste" },
+        { fieldtype: "Data", fieldname: "numero", label: __("N° de la facture"), reqd: 1 },
+        { fieldtype: "Date", fieldname: "date", label: __("Date de la facture"), reqd: 1 },
+        { fieldtype: "Link", fieldname: "compte", options: "Account", reqd: 1, label: __("Compte de charge"),
+          default: x.charge_par_defaut, get_query: () => ({ filters: { is_group: 0, disabled: 0, root_type: "Expense" } }) },
+        { fieldtype: "Column Break" },
+        { fieldtype: "Float", fieldname: "ttc", label: __("Montant TTC (timbre compris)"), reqd: 1, precision: 3, onchange: () => maj() },
+        { fieldtype: "Float", fieldname: "tva", label: __("Dont TVA"), precision: 3, onchange: () => maj() },
+        { fieldtype: "Float", fieldname: "retenue", label: __("Retenue à la source"), precision: 3, onchange: () => maj(),
+          description: __("0 s'il n'y en a pas. Le certificat TEJ se fait à part.") },
+        { fieldtype: "Section Break" },
+        { fieldtype: "HTML", fieldname: "resultat" },
+      ],
+      primary_action_label: __("Enregistrer la facture"),
+      primary_action: async (v) => {
+        if (!choix.size) { frappe.msgprint(__("Cochez l'avance que cette facture solde.")); return; }
+        const r = await frappe.call({
+          method: this._m("imputer_avance"), freeze: true,
+          args: { ecritures: [...choix], numero: v.numero, date: v.date, ttc: v.ttc, tva: v.tva || 0, retenue: v.retenue || 0, compte_charge: v.compte },
+        });
+        const y = r.message || {};
+        d.hide();
+        frappe.show_alert({ message: __("Facture enregistrée ({0}). {1}", [
+          `<a href="/app/journal-entry/${encodeURIComponent(y.ecriture)}" target="_blank">${esc(y.ecriture)}</a>`,
+          y.reste_a_payer ? __("Reste à payer : {0}.", [money(y.reste_a_payer)]) : __("Rien ne reste à payer.")]), indicator: "green" }, 12);
+        this._load_avances();
+      },
+    });
+    const maj = () => {
+      const v = d.get_values(true) || {};
+      const net = flt(flt(v.ttc) - flt(v.retenue), 3);
+      const dispo = flt(liste.filter((a) => choix.has(a.ecriture)).reduce((t, a) => t + flt(a.reste), 0), 3);
+      const deduit = Math.max(0, Math.min(net, dispo));
+      const ligne = (l, m, fort) => `<tr><td>${fort ? `<b>${l}</b>` : l}</td><td class="num">${fort ? `<b>${money(m)}</b>` : money(m)}</td></tr>`;
+      d.fields_dict.resultat.$wrapper.html(flt(v.ttc) > 0 ? `<table class="ib-rat"><tbody>
+          ${ligne(__("À payer pour cette facture"), net)}${ligne(__("Avance déduite"), -deduit)}
+          ${ligne(__("Reste à payer"), flt(net - deduit, 3), true)}
+          ${dispo - deduit > 0.0005 ? ligne(__("Avance encore disponible"), flt(dispo - deduit, 3)) : ""}</tbody></table>
+        ${net - deduit > 0.0005 ? `<div class="text-muted" style="font-size:12px;margin-top:4px">${__(
+          "Le reste attend dans « {0} » : quand vous le virerez, choisissez ce compte dans « ✍️ Créer l'écriture ».", [esc(x.compte_reste)])}</div>` : ""}` : "");
+    };
+    const dessiner = () => {
+      const nom = choix.size ? cle_nom(liste.find((a) => choix.has(a.ecriture))) : null;
+      d.fields_dict.liste.$wrapper.html(`<table class="ib-rat"><tbody>${liste.map((a) => {
+        const autre = nom !== null && cle_nom(a) !== nom;
+        return `<tr><td style="width:26px"><input type="checkbox" data-avance="${esc(a.ecriture)}" ${choix.has(a.ecriture) ? "checked" : ""}></td>
+          <td${autre ? ' class="text-muted"' : ""}><b>${esc(a.beneficiaire || "")}</b><div class="text-muted">${esc(frappe.datetime.str_to_user(a.date))} · ${esc(a.ecriture)}</div></td>
+          <td class="num">${money(a.reste)}${flt(a.reste) < flt(a.montant) ? `<div class="text-muted">${__("sur {0}", [money(a.montant)])}</div>` : ""}</td></tr>`;
+      }).join("")}</tbody></table>`);
+      maj();
+    };
+    // Une facture ne solde que les avances d'un même bénéficiaire : en cocher un autre remplace le choix.
+    d.$wrapper.on("change", "[data-avance]", (e) => {
+      const a = liste.find((l) => l.ecriture === $(e.currentTarget).attr("data-avance"));
+      if (!e.currentTarget.checked) choix.delete(a.ecriture);
+      else {
+        choix = new Set([...choix].filter((n) => cle_nom(liste.find((l) => l.ecriture === n)) === cle_nom(a)));
+        choix.add(a.ecriture);
+      }
+      dessiner();
+    });
+    d.show();
+    dessiner();
+  }
+
   /** ✍️ Mouvement que rien n'identifie (10/12/2026), reçu ou payé : l'opérateur choisit la contrepartie (les
       comptes déjà utilisés pour ce genre de mouvement sont proposés) ; le serveur crée et valide l'écriture
       — reçu : Dr banque / Cr compte ; payé : Dr compte / Cr banque —, qui cite la référence bancaire, puis
@@ -2718,20 +2813,48 @@ class IdentificationBancaire {
       title: recu ? __("Créer l'écriture de ce mouvement reçu") : __("Créer l'écriture de ce mouvement payé"),
       fields: [
         { fieldtype: "HTML", fieldname: "entete" },
-        { fieldtype: "Link", fieldname: "compte", options: "Account", reqd: 1,
+        { fieldtype: "Check", fieldname: "avance", hidden: recu ? 1 : 0, onchange: () => maj(),
+          label: __("C'est une avance : la facture viendra plus tard"),
+          description: __("L'argent est parti, mais ce n'est pas encore une dépense. Ex. : 1 500 DT avancés au commissaire aux comptes.") },
+        { fieldtype: "Autocomplete", fieldname: "beneficiaire", label: __("Payée à"),
+          options: x.beneficiaires_avance || [], ignore_validation: 1, depends_on: "eval:doc.avance",
+          mandatory_depends_on: "eval:doc.avance", onchange: () => maj() },
+        { fieldtype: "Link", fieldname: "compte", options: "Account", depends_on: "eval:!doc.avance",
+          mandatory_depends_on: "eval:!doc.avance",
           label: recu ? __("Compte en face (crédité)") : __("Compte en face (débité)"),
           get_query: () => ({ filters: { is_group: 0, disabled: 0, name: ["!=", x.compte_banque] } }),
           onchange: () => maj() },
         { fieldtype: "Data", fieldname: "party_type", hidden: 1 },
         { fieldtype: "Dynamic Link", fieldname: "party", options: "party_type", label: __("Tiers"),
           depends_on: "eval:doc.party_type" },
-        { fieldtype: "Small Text", fieldname: "motif", reqd: 1, label: __("Ce que c'est"),
+        // Obligatoire hors avance, contrôlé au clic : un « mandatory_depends_on » redessine le champ pendant la frappe
+        // et en mange les premières lettres (vu le 30/12/2026).
+        { fieldtype: "Small Text", fieldname: "motif", label: recu ? __("Ce que c'est") : __("Ce que c'est (facultatif pour une avance)"),
           description: (recu ? __("Ex. : déblocage de la provision BLOCAVANCE.")
             : __("Ex. : acompte sur le financement IS2634300015.")) + " " + __("Écrit dans la remarque de l'écriture.") },
         { fieldtype: "HTML", fieldname: "apercu" },
       ],
       primary_action_label: __("Créer et valider l'écriture"),
       primary_action: async (v) => {
+        if (v.avance) {
+          const ra = await frappe.call({
+            method: this._m("creer_avance"), freeze: true, freeze_message: __("Écriture et reclassement…"),
+            args: { cle, beneficiaire: v.beneficiaire, motif: v.motif || "" },
+          });
+          const a = ra.message || {};
+          d.hide();
+          frappe.show_alert({ message: __("Avance de {0} à {1} enregistrée ({2}). Elle attend sa facture.",
+            [money(a.montant), esc(a.beneficiaire), `<a href="/app/journal-entry/${encodeURIComponent(a.ecriture)}" target="_blank">${esc(a.ecriture)}</a>`]),
+            indicator: "green" }, 12);
+          this.load();
+          this._load_solde();
+          this._load_avances();
+          return;
+        }
+        if (!(v.motif || "").trim()) {
+          frappe.msgprint(__("Dites en quelques mots ce qu'est ce mouvement."));
+          return;
+        }
         const res = await frappe.call({
           method: this._m("creer_ecriture_sans_piece"), freeze: true, freeze_message: __("Écriture et reclassement…"),
           args: { cle, compte: v.compte, motif: v.motif || "", party: v.party || null },
@@ -2750,9 +2873,11 @@ class IdentificationBancaire {
       },
     });
     const maj = async () => {
-      const compte = d.get_value("compte");
+      const avance = !recu && d.get_value("avance");
+      d.fields_dict.entete.$wrapper.find("[data-hors-avance]").toggle(!avance);
+      const compte = avance ? "Avances sur dépenses - A&S" : d.get_value("compte");
       let type = "";
-      if (compte) {
+      if (compte && !avance) {
         const a = await frappe.db.get_value("Account", compte, "account_type");
         type = ({ Receivable: "Customer", Payable: "Supplier" })[(a.message || {}).account_type] || "";
       }
@@ -2767,7 +2892,8 @@ class IdentificationBancaire {
         <table class="ib-rat" style="margin-top:4px"><tbody>${recu ? l_banque + l_compte : l_compte + l_banque}</tbody></table>
         <div class="text-muted" style="font-size:12px;margin-top:4px">${__(
           "Datée du {0}, elle cite la référence {1} : c'est par elle que le mouvement passera « Identifié ».",
-          [esc(frappe.datetime.str_to_user(mv.date)), esc(mv.reference || "")])}</div>` : "");
+          [esc(frappe.datetime.str_to_user(mv.date)), esc(mv.reference || "")])}${avance ? "<br>" + __(
+          "Ni charge ni TVA pour l'instant : elles viendront avec la facture, et l'avance sera déduite de ce qui reste à payer.") : ""}</div>` : "");
     };
     const proposes = (x.comptes || []).map((c) => `<button class="btn btn-xs btn-default" data-propose="${esc(c.compte)}"
         style="margin:2px 4px 0 0">${esc(c.compte)} <span class="text-muted">(${c.nb})</span></button>`).join("");
@@ -2786,8 +2912,8 @@ class IdentificationBancaire {
         · <span class="text-muted">${esc(mv.reference || "")}</span> · <b>${money(mv.montant)}</b>
         · ${recu ? __("reçu") : __("payé")}</div>
       ${x.conseil ? `<div style="margin:6px 0;padding:6px 8px;border-radius:6px;background:var(--yellow-highlight-color, #fff7d6);font-size:12.5px">💡 ${esc(x.conseil)}</div>` : ""}
-      ${bloc_depense}
-      ${proposes ? `<div style="margin:6px 0 4px;font-size:12.5px">${__("Déjà utilisés pour ce genre de mouvement :")}<br>${proposes}</div>` : ""}
+      <div data-hors-avance>${bloc_depense}</div>
+      ${proposes ? `<div data-hors-avance style="margin:6px 0 4px;font-size:12.5px">${__("Déjà utilisés pour ce genre de mouvement :")}<br>${proposes}</div>` : ""}
       <div class="text-muted" style="font-size:12px;margin-top:4px">${__(
         "Déjà saisi ailleurs sans la référence (caisse, paiement) ? Fermez et utilisez 🔗 Rattacher : une écriture ici le compterait deux fois.")}</div>`);
     d.fields_dict.entete.$wrapper.find("[data-propose]").on("click", async (e) => {

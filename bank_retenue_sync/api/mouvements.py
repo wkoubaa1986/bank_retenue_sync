@@ -16,7 +16,7 @@ from frappe import _
 from frappe.utils import flt, get_datetime
 
 from bank_retenue_sync.bank import classify as C, registry, rules as R
-from bank_retenue_sync.expenses import ordres
+from bank_retenue_sync.expenses import avances, ordres
 
 DOCTYPE = registry.DOCTYPE
 SETTINGS = "Bank Retenue Sync Settings"
@@ -900,11 +900,12 @@ def preparer_ecriture_sans_piece(cle: str) -> dict:
                           "sens": "Credit" if flt(doc.credit, 3) > 0 else "Debit",
                           "statut": doc.statut, "raison": doc.raison},
             "compte_banque": banque, "comptes": contreparties_habituelles(regles, banque),
-            "depenses": _depenses_recurrentes(doc), "conseil": CONSEILS.get(doc.regle or "", "")}
+            "depenses": _depenses_recurrentes(doc), "conseil": CONSEILS.get(doc.regle or "", ""),
+            "beneficiaires_avance": avances.beneficiaires() if flt(doc.debit, 3) > 0 else []}
 
 
 def ecrire_sans_piece(cle: str, compte: str, motif: str = "", party: str | None = None,
-                      origine: str | None = None):
+                      origine: str | None = None, beneficiaire: str | None = None):
     """Le coeur de « ✍️ Créer l'écriture » : l'ecriture d'un mouvement que rien n'identifie, validee,
     citant la reference bancaire (c'est par elle que la classification la retrouve). Recu :
     Dr banque / Cr `compte` ; paye : Dr `compte` / Cr banque. Ni controle de role, ni commit, ni
@@ -946,6 +947,8 @@ def ecrire_sans_piece(cle: str, compte: str, motif: str = "", party: str | None 
     lignes = [ligne_banque, contrepartie] if recu else [contrepartie, ligne_banque]
     je = J.build_journal_entry(COMPANY, doc.date, lignes, remark=remarque,
                                cheque_no=doc.reference, cheque_date=doc.date)
+    if beneficiaire:
+        je.pay_to_recd_from = beneficiaire
     je.flags.ignore_permissions = True
     je.insert()
     je.submit()
@@ -968,6 +971,51 @@ def creer_ecriture_sans_piece(cle: str, compte: str, motif: str = "", party: str
     return {"ecriture": je.name, "compte": compte, "montant": flt(je.total_debit, 3),
             "sens": "Credit" if flt(row.credit, 3) > 0 else "Debit",
             "statut": row.statut, "raison": row.raison, "document": row.document_name}
+
+
+# ── Avance sur une dépense : l'argent part avant la facture (30/12/2026, commissaire aux comptes 1 500) ──
+
+@frappe.whitelist(methods=["POST"])
+def creer_avance(cle: str, beneficiaire: str, motif: str = "") -> dict:
+    """« C'est une avance » dans la fenêtre d'un mouvement payé : Dr « Avances sur dépenses » / Cr banque. Ce n'est
+    pas une charge : elle attend sa facture (`imputer_avance`)."""
+    _guard(write=True)
+    frappe.only_for("Accounts Manager")
+    beneficiaire = " ".join(str(beneficiaire or "").split())[:140]
+    if len(beneficiaire) < 3:
+        frappe.throw(_("Dites à qui l'avance a été payée."))
+    if flt(frappe.db.get_value(DOCTYPE, cle, "debit"), 3) <= 0:
+        frappe.throw(_("Une avance se crée sur un mouvement payé, pas reçu."))
+    compte = avances.assurer_compte()
+    motif = " ".join(str(motif or "").split())
+    je = ecrire_sans_piece(cle, compte, _("Avance à {0}{1}").format(beneficiaire, f" : {motif}" if motif else ""),
+                           beneficiaire=beneficiaire)
+    frappe.db.commit()
+    C.run(persist=True)
+    return {"ecriture": je.name, "compte": compte, "montant": flt(je.total_debit, 3), "beneficiaire": beneficiaire,
+            "statut": frappe.db.get_value(DOCTYPE, cle, "statut")}
+
+
+@frappe.whitelist()
+def avances_en_attente() -> dict:
+    """Les avances payées dont la facture n'est pas arrivée."""
+    _guard()
+    liste = avances.ouvertes()
+    return {"avances": liste, "total": flt(sum(a["reste"] for a in liste), 3),
+            "charge_par_defaut": avances.CHARGE_PAR_DEFAUT, "compte_reste": avances.COMPTE_RESTE}
+
+
+@frappe.whitelist(methods=["POST"])
+def imputer_avance(ecritures, numero: str, date: str, ttc, tva=0, retenue=0, compte_charge: str | None = None) -> dict:
+    """La facture de l'avance est arrivée : l'écriture de la facture, l'avance déduite."""
+    _guard(write=True)
+    frappe.only_for("Accounts Manager")
+    ecritures = json.loads(ecritures) if isinstance(ecritures, str) else (ecritures or [])
+    if not ecritures:
+        frappe.throw(_("Choisissez l'avance que cette facture solde."))
+    je, reste = avances.imputer(ecritures, numero, date, ttc, tva, retenue, compte_charge)
+    frappe.db.commit()
+    return {"ecriture": je.name, "reste_a_payer": reste}
 
 
 @frappe.whitelist()
