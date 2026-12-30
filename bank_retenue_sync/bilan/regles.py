@@ -1159,6 +1159,42 @@ def absorber_ajouts(lignes: list) -> tuple:
             + [rendue(l) for l in ajouts if reste(l) > 1e-9 or not l.get("retire")], info)
 
 
+def detail_initial(lignes: list) -> list:
+    """Le stock initial d'une fiche, article par article : ce qui a été saisi, ce que le rapprochement a retiré, ce
+    qui a été ajouté pour ne jamais passer en négatif, et ce qui est retenu pour le calcul (`absorber_ajouts` : le
+    total retenu est celui de l'inventaire saisi). Quantités et valeurs unitaires ; `total_saisi` et `total` en valeur.
+    """
+    art = {}
+
+    def a(code):
+        return art.setdefault(code, {"item_code": code, "qty_saisie": 0.0, "total_saisi": 0.0, "retire": 0.0, "ajoute": 0.0,
+                                     "total_ajoute": 0.0, "qty": 0.0, "total": 0.0})
+
+    for l in lignes:
+        x, q, v = a(l["item_code"]), float(l["qty"] or 0), float(l["valeur"] or 0)
+        if l.get("ajout"):
+            x["ajoute"] += q
+            x["total_ajoute"] += q * v
+        else:
+            x["qty_saisie"] += q
+            x["total_saisi"] += q * v
+            x["retire"] += float(l.get("retire") or 0)
+    for l in absorber_ajouts(lignes)[0]:
+        x = a(l["item_code"])
+        x["qty"] += float(l["qty"] or 0)
+        x["total"] += float(l["qty"] or 0) * float(l["valeur"] or 0)
+    res = []
+    for code in sorted(art):
+        x = art[code]
+        res.append({"item_code": code, "qty_saisie": round(x["qty_saisie"], 6),
+                    "valeur_saisie": round(x["total_saisi"] / x["qty_saisie"], 6) if x["qty_saisie"] > 1e-9 else None,
+                    "total_saisi": round(x["total_saisi"], 3), "retire": round(x["retire"], 6), "ajoute": round(x["ajoute"], 6),
+                    "valeur_ajout": round(x["total_ajoute"] / x["ajoute"], 6) if x["ajoute"] > 1e-9 else None,
+                    "qty": round(x["qty"], 6), "valeur": round(x["total"] / x["qty"], 6) if x["qty"] > 1e-9 else None,
+                    "total": round(x["total"], 3)})
+    return res
+
+
 def rapprocher_initial(lignes: list, finales: list, cible: dict, marges: list | None = None) -> dict:
     """Ce qu'il faut ôter du stock initial pour que le bilan finisse près des quantités d'ERPNext (`cible` : {article:
     quantité}). `lignes` : le stock initial sans retrait ; `finales` : [{article: quantité finale}] de chaque année de

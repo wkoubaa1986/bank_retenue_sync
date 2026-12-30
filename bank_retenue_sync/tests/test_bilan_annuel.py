@@ -585,6 +585,18 @@ class TestStock(unittest.TestCase):
         self.assertEqual(t["en_plus"], {"articles": 1, "qty": 6.0, "valeur": 30.0})
         self.assertEqual(t["en_moins"], {"articles": 2, "qty": 7.0, "valeur": 100.0})
 
+    def test_detail_du_stock_initial_pour_l_export(self):
+        fiche = [{"item_code": "A", "qty": 100, "valeur": 10.0, "retire": 40.0}, {"item_code": "B", "qty": 50, "valeur": 8.0},
+                 {"item_code": "A", "qty": 5, "valeur": 10.0, "ajout": True}, {"item_code": "N", "qty": 2, "valeur": 75.0, "ajout": True}]
+        d = {l["item_code"]: l for l in R.detail_initial(fiche)}
+        self.assertEqual((d["A"]["qty_saisie"], d["A"]["valeur_saisie"], d["A"]["total_saisi"], d["A"]["retire"], d["A"]["ajoute"]), (100.0, 10.0, 1000.0, 40.0, 5.0))
+        self.assertEqual((d["A"]["qty"], d["B"]["qty"], d["N"]["qty"]), (65.0, 50.0, 2.0))
+        self.assertEqual((d["N"]["qty_saisie"], d["N"]["valeur_saisie"], d["N"]["valeur_ajout"], d["N"]["total"]), (0.0, None, 75.0, 150.0))
+        # le total retenu est celui de l'inventaire saisi : 1 000 + 400
+        self.assertAlmostEqual(sum(l["total"] for l in d.values()), 1400.0, places=2)
+        # les lignes saisies portent le reste : (1 400 − 50 − 150) réparti sur 60 × 10 + 50 × 8
+        self.assertAlmostEqual(d["B"]["valeur"], 8.0 * 1200 / 1000, places=5)
+
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
                         [{"item_code": "A", "qty": 1, "date": "2025-01-05", "piece": "F1"}, {"item_code": "A", "qty": 2, "date": "2025-02-05", "piece": "F2"},

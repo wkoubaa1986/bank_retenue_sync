@@ -54,6 +54,7 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="suite"]', (ev) => { const z = $(ev.currentTarget).attr("data-zone"); this.lim[z] += 600; this.repeindre(z); });
     this.$root.on("click", '[data-action="exporter"]', (ev) => this.exporter($(ev.currentTarget).attr("data-quoi")));
     this.$root.on("click", '[data-action="stock-initial"]', () => this.saisir_stock_initial());
+    this.$root.on("click", '[data-action="exporter-initial"]', () => this.exporter_initial());
     this.$root.on("click", '[data-action="combler"]', () => this.combler(false));
     this.$root.on("click", '[data-action="decombler"]', () => this.combler(true));
     this.$root.on("click", '[data-action="rapprocher"]', (ev) => this.rapprocher($(ev.currentTarget).attr("data-defaire") === "1", $(ev.currentTarget).attr("data-depart")));
@@ -501,6 +502,7 @@ class BilanAnnuel {
       </div>
       <div class="ba-outils">
         <button type="button" class="btn btn-primary btn-sm" data-action="stock-initial">📋 ${sans_initial ? __("Saisir le stock initial") : reporte ? __("Saisir un autre stock initial pour {0}", [this.annee]) : __("Modifier le stock initial")}</button>
+        ${sans_initial ? "" : `<button type="button" class="btn btn-default btn-sm" data-action="exporter-initial" title="${__("Article par article : ce que vous avez saisi, ce que le rapprochement a retiré, ce qui a été ajouté, et la quantité et la valeur retenues pour le calcul.")}">⬇ ${__("Stock initial (Excel)")}</button>`}
         ${!sans_initial && (t.negatifs || t.sans_valeur || t.decouverts) ? `<button type="button" class="btn btn-default btn-sm" data-action="combler" title="${__("Complète le stock initial pour qu’aucun article ne passe en négatif, à aucune date, sans changer son total.")}">➕ ${__("Combler les négatifs")} (${(t.decouverts || 0)})</button>` : ""}
         ${aj.articles ? `<button type="button" class="btn btn-default btn-sm" data-action="decombler">↩ ${__("Retirer les ajouts")}</button>` : ""}
         ${sans_initial ? "" : `<button type="button" class="btn btn-default btn-sm" data-action="rapprocher" data-defaire="0" data-depart="${d.initial.depart}">🎯 ${d.initial.rapproche ? __("Changer le rapprochement") : __("Rapprocher des quantités d’ERPNext")}</button>`}
@@ -950,6 +952,23 @@ class BilanAnnuel {
   }
 
   // ─────────────── Export ───────────────
+  // Le stock initial retenu, article par article : saisi, retiré par le rapprochement, ajouté, retenu.
+  async exporter_initial() {
+    const d = (await frappe.call({ method: BA_API + "detail_stock_initial", args: { annee: this.annee }, freeze: true })).message;
+    const n = (x, dec) => (x == null ? "" : String(Math.round((+x || 0) * (dec || 1000)) / (dec || 1000)).replace(".", ","));
+    const titres = ["Code", "Article", "Unité", "Qté saisie", "Valeur unitaire saisie", "Valeur saisie", "Qté retirée (rapprochement)", "Qté ajoutée (jamais en négatif)",
+      "Valeur unitaire de l'ajout", "Qté retenue", "Valeur unitaire retenue", "Valeur retenue"];
+    const lignes = d.lignes.map((l) => [l.item_code, l.nom, l.unite, n(l.qty_saisie), n(l.valeur_saisie, 1e6), n(l.total_saisi), n(l.retire), n(l.ajoute),
+      n(l.valeur_ajout, 1e6), n(l.qty), n(l.valeur, 1e6), n(l.total)]);
+    const cellule = (c) => `"${String(c == null ? "" : c).replace(/"/g, '""')}"`;
+    const csv = "\ufeff" + [titres, ...lignes].map((l) => l.map(cellule).join(";")).join("\r\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    a.download = `bilan-${this.annee}-stock-initial.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  }
+
   exporter(quoi) {
     const n = (x) => String(Math.round((+x || 0) * 1000) / 1000).replace(".", ",");
     let titres = [], lignes = [];

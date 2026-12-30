@@ -81,6 +81,13 @@ def stock(annee):
 
 
 @frappe.whitelist()
+def detail_stock_initial(annee):
+    """Le stock initial retenu, article par article (saisi, retiré, ajouté, retenu), pour l'export. Lecture seule."""
+    _acces()
+    return L.detail_stock_initial(annee)
+
+
+@frappe.whitelist()
 def ecart_erpnext(annee):
     """À la fin de l'année, l'écart en quantité entre le stock du bilan et celui d'ERPNext. Lecture seule."""
     _acces()

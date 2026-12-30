@@ -1112,6 +1112,27 @@ def quantites_erpnext(fin) -> dict:
         where s.is_cancelled = 0 group by s.item_code""", (fin,))}
 
 
+def detail_stock_initial(annee) -> dict:
+    """Le stock initial retenu pour `annee`, article par article, pour l'exporter. Année saisie : ce qui a été saisi,
+    retiré, ajouté et retenu (`regles.detail_initial`). Année reportée : le stock final calculé de l'année d'avant."""
+    annee = cint(annee)
+    lignes, origine = stock_initial(annee)
+    if origine["type"] == "saisi":
+        res = R.detail_initial(reglages(annee)["stock_initial"])
+    else:
+        res = [{"item_code": l["item_code"], "qty_saisie": None, "valeur_saisie": None, "total_saisi": None, "retire": 0.0, "ajoute": 0.0,
+                "valeur_ajout": None, "qty": round(flt(l["qty"]), 6), "valeur": round(flt(l["valeur"]), 6),
+                "total": round(flt(l["qty"]) * flt(l["valeur"]), 3)} for l in sorted(lignes, key=lambda l: l["item_code"])]
+    fiches = {}
+    for paquet in _par_paquets([l["item_code"] for l in res]):
+        for it in frappe.db.sql("select name, item_name, stock_uom from `tabItem` where name in %s", (tuple(paquet),), as_dict=True):
+            fiches[it.name] = it
+    for l in res:
+        it = fiches.get(l["item_code"]) or {}
+        l["nom"], l["unite"] = it.get("item_name") or "", it.get("stock_uom") or ""
+    return {"lignes": res, **origine, "total": round(sum(l["total"] for l in res), 3)}
+
+
 def ecart_erpnext(annee) -> dict:
     """À la fin de l'année (aujourd'hui pour l'année en cours), l'écart en quantité entre le stock du bilan et celui
     d'ERPNext, article par article, tous dépôts réunis (`regles.comparer_quantites`)."""
