@@ -301,17 +301,32 @@ def essayer_ecarts(annee, lignes):
             q = max(flt(erp.get(code)), 0.0)
         cibles[code] = max(flt(q), 0.0)
     r = L.essayer_validations(annee, cibles)
-    limite = L.limite_ecarts(annee)
+    limite = L.regles_inventaire(annee)["limite"]
     return {"articles": len(cibles), "releves": len(r["releves"]), "inventaire": r["inventaire"], "reste": r["erpnext"],
             "stock_final": r["stock_final"], "limite": limite,
             "tenue": limite is None or abs(r["inventaire"]["net"]) <= limite + 0.01}
 
 
 @frappe.whitelist()
-def limiter_ecarts(annee, montant=None):
-    """La limite que le propriétaire se donne pour l'écart d'inventaire net de l'année (± `montant` DT) ; vide : aucune."""
+def regler_inventaire(annee, montant=None, unites=None, groupes=None):
+    """Les règles que le propriétaire se donne pour l'inventaire de fin d'année : l'écart net dans ± `montant` DT, et
+    jusqu'à `unites` unités d'écart avec ERPNext laissées par article des groupes d'articles `groupes`."""
     _acces()
-    return L.regler_limite_ecarts(annee, flt(montant))
+    return L.regler_inventaire(annee, flt(montant), flt(unites), frappe.parse_json(groupes) if groupes else [])
+
+
+@frappe.whitelist()
+def preparer_inventaire(annee):
+    """L'inventaire de fin d'année proposé d'après ses règles, sans l'assistant et SANS RIEN ÉCRIRE : chaque article
+    en écart est ramené à la quantité d'ERPNext, sauf ce qui doit rester pour l'année suivante (facturé plus tard) et
+    les unités laissées pour tenir la limite. Calculé par le bilan (`assistant.proposer`)."""
+    _acces()
+    from bank_retenue_sync.bilan import assistant
+    d = L.ecart_erpnext(annee)
+    p = assistant.proposer(d["lignes"], {"sens": "tous"}, {"mode": "erpnext"}, L.laisser_inventaire(annee), d["inventaire"]["limite"],
+                           lambda cibles: L.essayer_validations(annee, cibles))
+    p["avant"] = {"stock_final": d["stock_final"], "identiques": d["totaux"]["identiques"], "articles": d["totaux"]["articles"]}
+    return p
 
 
 @frappe.whitelist()

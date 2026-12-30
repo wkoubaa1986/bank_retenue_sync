@@ -151,20 +151,37 @@ def tenir_validations(annee) -> list:
 REGLE_LIMITE_ECARTS = "limite_ecarts"
 
 
-def limite_ecarts(annee):
-    """La limite que le propriétaire s'est donnée pour l'écart d'inventaire net de `annee`, en dinars (« dans
-    ± 4 000 DT »), ou None. Rangée dans la fiche de l'année : ligne {"regle": "limite_ecarts", "montant"}."""
-    c = next((c for c in reglages(annee)["transformations"] if c.get("regle") == REGLE_LIMITE_ECARTS), None)
-    return flt(c.get("montant")) if c and flt(c.get("montant")) > 0 else None
+def regles_inventaire(annee) -> dict:
+    """Les règles que le propriétaire s'est données pour l'inventaire de fin d'année : {"limite" (± DT, ou None),
+    "unites", "groupes"} — il accepte de laisser jusqu'à `unites` unités d'écart avec ERPNext par article des groupes
+    d'articles `groupes` (« jusqu'à 7 par osmoseur domestique »). Même ligne de la fiche que la limite."""
+    c = next((c for c in reglages(annee)["transformations"] if c.get("regle") == REGLE_LIMITE_ECARTS), None) or {}
+    groupes = [g for g in c.get("groupes") or [] if g]
+    return {"limite": flt(c.get("montant")) if flt(c.get("montant")) > 0 else None,
+            "unites": flt(c.get("unites")) if groupes and flt(c.get("unites")) > 0 else 0.0,
+            "groupes": groupes if flt(c.get("unites")) > 0 else []}
 
 
-def regler_limite_ecarts(annee, montant):
-    """Fixe la limite de l'écart d'inventaire net de l'année (± `montant` DT) ; vide ou 0 : plus de limite."""
+def laisser_inventaire(annee) -> list:
+    """Les règles d'inventaire sous la forme que lit `assistant.proposer` (`laisser`)."""
+    r = regles_inventaire(annee)
+    return [{"articles": [], "groupes": r["groupes"], "mots": [], "unites": r["unites"]}] if r["groupes"] else []
+
+
+def regler_inventaire(annee, montant=None, unites=None, groupes=None) -> dict:
+    """Enregistre les règles de l'inventaire de fin d'année (`regles_inventaire`) ; montant vide ou 0 : pas de limite."""
     liste = [c for c in reglages(annee)["transformations"] if c.get("regle") != REGLE_LIMITE_ECARTS]
+    connus = set(frappe.get_all("Item Group", pluck="name"))
+    groupes = [g for g in groupes or [] if g in connus]
+    ligne = {"regle": REGLE_LIMITE_ECARTS}
     if flt(montant) > 0:
-        liste.append({"regle": REGLE_LIMITE_ECARTS, "montant": round(flt(montant), 3)})
+        ligne["montant"] = round(flt(montant), 3)
+    if groupes and flt(unites) > 0:
+        ligne.update(unites=round(flt(unites), 3), groupes=sorted(groupes))
+    if len(ligne) > 1:
+        liste.append(ligne)
     enregistrer(annee, transformations=liste)
-    return limite_ecarts(annee)
+    return regles_inventaire(annee)
 
 
 def essayer_validations(annee, valides: dict) -> dict:
@@ -1396,7 +1413,7 @@ def ecart_erpnext(annee) -> dict:
     for paquet in _par_paquets([c for c, q in cible.items() if c not in connus and abs(q) > 1e-6]):
         for it in frappe.db.sql("select name, item_name, stock_uom from `tabItem` where name in %s", (tuple(paquet),), as_dict=True):
             fiches[it.name] = {"nom": it.item_name or "", "unite": it.stock_uom or ""}
-    res = R.comparer_quantites(s["lignes"], cible, fiches)
+    res = R.comparer_quantites(s["lignes"], cible, fiches, garder=set(s["valides"]))
     res["date"] = str(fin)
     res["en_cours"] = fin < getdate(bornes(annee)[1])
     res["stock_final"] = s["totaux"]["valeur_finale"]
@@ -1424,7 +1441,7 @@ def ecart_erpnext(annee) -> dict:
     # L'inventaire de fin d'année tel que le bilan le compte aujourd'hui : tous les écarts de l'année, au coût moyen.
     ec = s["ecarts"]
     res["inventaire"] = {"net": ec["net"], "manquants": ec["manquants"]["valeur"], "trouves": ec["trouves"]["valeur"],
-                         "articles": ec["manquants"]["articles"] + ec["trouves"]["articles"], "limite": limite_ecarts(annee)}
+                         "articles": ec["manquants"]["articles"] + ec["trouves"]["articles"], **regles_inventaire(annee)}
     return res
 
 

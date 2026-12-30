@@ -124,8 +124,10 @@ def tableau(lignes: list, annee, date, limite: int = 700, inventaire: dict | Non
              len(plus), _n(sum(l["ecart"] for l in plus)), _n(sum(l.get("valeur") or 0 for l in plus)),
              len(moins), _n(-sum(l["ecart"] for l in moins)), _n(-sum(l.get("valeur") or 0 for l in moins)),
              sum(1 for l in vues if l.get("valide"))),
-         *(["Écart d'inventaire net de l'année aujourd'hui : %s DT. Limite fixée pour l'année : %s." % (
-             _n(inventaire.get("net")), ("± %s DT" % _n(inventaire["limite"])) if inventaire.get("limite") else "aucune")]
+         *(["Écart d'inventaire net de l'année aujourd'hui : %s DT. Limite fixée pour l'année : %s. Unités qu'il accepte déjà de laisser : %s." % (
+             _n(inventaire.get("net")), ("± %s DT" % _n(inventaire["limite"])) if inventaire.get("limite") else "aucune",
+             ("jusqu'à %s par article des groupes %s (repris si `laisser` est vide)" % (_n(inventaire.get("unites")), ", ".join(inventaire["groupes"])))
+             if inventaire.get("groupes") else "aucune")]
            if inventaire else []),
          "", "GROUPES (groupe | articles | écart en unités | valeur de l'écart en DT)"]
     t += ["%s | %d | %s | %s" % (g, x[0], _n(x[1]), _n(x[2])) for g, x in sorted(groupes.items(), key=lambda kv: -abs(kv[1][2]))]
@@ -269,7 +271,7 @@ def choisir(lignes: list, selection: dict, retenir: dict, laisser: list | None =
         if plafond is not None and cumul + abs(valeur or 0.0) > float(plafond) + 1e-6:
             continue
         cumul += abs(valeur or 0.0)
-        res.append({"item_code": l["item_code"], "nom": l.get("nom") or "", "unite": l.get("unite") or "", "qty_bilan": round(b, 6),
+        res.append({"item_code": l["item_code"], "nom": l.get("nom") or "", "unite": l.get("unite") or "", "cout": cout, "qty_bilan": round(b, 6),
                     "qty_erpnext": round(float(l["qty_erpnext"]), 6), "qty": round(fin, 6), "ecart": round(ecart, 6), "valeur": valeur})
     tot = {"articles": len(res), "qty": round(sum(x["ecart"] for x in res), 3), "valeur": round(sum(x["valeur"] or 0.0 for x in res), 3),
            "en_moins": sum(1 for x in res if x["ecart"] < 0), "en_plus": sum(1 for x in res if x["ecart"] > 0)}
@@ -358,8 +360,9 @@ def demander(annee, question: str, discussion: list | None = None) -> dict:
     out = {"reponse": (data.get("reponse") or "").strip(), "proposition": None}
     if data.get("proposer"):
         limite = data.get("limite_nette") or (d.get("inventaire") or {}).get("limite")
-        out["proposition"] = proposer(d["lignes"], data.get("selection"), data.get("retenir"), data.get("laisser"), limite,
+        laisser = data.get("laisser") or L.laisser_inventaire(annee)
+        out["proposition"] = proposer(d["lignes"], data.get("selection"), data.get("retenir"), laisser, limite,
                                       lambda cibles: L.essayer_validations(annee, cibles))
         out["proposition"]["criteres"] = {"selection": data.get("selection"), "retenir": data.get("retenir"),
-                                          "laisser": data.get("laisser"), "limite_nette": limite}
+                                          "laisser": laisser, "limite_nette": limite}
     return out

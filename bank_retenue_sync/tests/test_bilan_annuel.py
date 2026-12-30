@@ -958,6 +958,14 @@ class TestStock(unittest.TestCase):
                         correspondances=[{"de": "BIDON", "qty_de": 1, "vers": "LITRE", "qty_vers": 25}])
         self.assertEqual((v["correspondances"], len(v["sans_cout"])), ([], 1))
 
+    def test_article_ramene_a_zero_reste_visible(self):
+        lignes = [{"item_code": "A", "qty_finale": 0.0, "cout_moyen": 10.0}, {"item_code": "B", "qty_finale": 0.0, "cout_moyen": 5.0},
+                  {"item_code": "C", "qty_finale": 3.0, "cout_moyen": 2.0}]
+        r = R.comparer_quantites(lignes, {"C": 3.0}, garder={"A"})
+        # A, validé à zéro, est listé ; B, à zéro des deux côtés, ne l'est pas ; les totaux ne comptent que C
+        self.assertEqual(sorted(l["item_code"] for l in r["lignes"]), ["A", "C"])
+        self.assertEqual((r["totaux"]["articles"], r["totaux"]["identiques"]), (1, 1))
+
     def test_assistant_tient_la_limite_de_l_ecart(self):
         from bank_retenue_sync.bilan import assistant as A
         # le net sort de la limite par le bas : on renonce aux manquants les plus chers à l'unité, juste ce qu'il faut

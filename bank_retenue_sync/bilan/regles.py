@@ -1281,14 +1281,15 @@ def poser_retraits(lignes: list, retraits: dict) -> list:
     return res
 
 
-def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None) -> dict:
+def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None, garder=None) -> dict:
     """À la fin de l'année, article par article : la quantité du bilan (d'après les factures) face à celle d'ERPNext.
 
     `lignes` : celles de `valoriser` (`qty_finale`, `cout_moyen`) ; `erpnext` : {article: quantité, tous dépôts} ;
     `fiches` : {article: {"nom", "unite"}} pour les articles qu'ERPNext a et que le bilan ne connaît pas.
     `ecart` = bilan − ERPNext : positif, le bilan en garde plus qu'ERPNext ; négatif, il en a moins. `valeur` : l'écart
     au coût moyen du bilan (None si le bilan n'a aucun coût pour l'article). Les articles à zéro des deux côtés sont
-    laissés de côté. Le plus gros écart d'abord (en valeur, puis en quantité).
+    laissés de côté, sauf ceux de `garder` (un article que l'inventaire de fin d'année a ramené à zéro doit rester
+    visible) — ceux-là sont listés sans entrer dans les totaux. Le plus gros écart d'abord (en valeur, puis en quantité).
     """
     par = {l["item_code"]: l for l in lignes}
     res = []
@@ -1297,7 +1298,8 @@ def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None) 
     for code in sorted(set(par) | set(erpnext)):
         l = par.get(code) or {}
         b, q = float(l.get("qty_finale") or 0), float(erpnext.get(code) or 0)
-        if abs(b) <= 1e-6 and abs(q) <= 1e-6:
+        vide = abs(b) <= 1e-6 and abs(q) <= 1e-6
+        if vide and code not in (garder or ()):
             continue
         fiche = (fiches or {}).get(code) or {}
         cout = l.get("cout_moyen")
@@ -1306,6 +1308,8 @@ def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None) 
         res.append({"item_code": code, "nom": l.get("nom") or fiche.get("nom") or "", "unite": l.get("unite") or fiche.get("unite") or "",
                     "qty_bilan": round(b, 6), "qty_erpnext": round(q, 6), "ecart": ecart, "cout": cout, "valeur": valeur,
                     "au_bilan": code in par})
+        if vide:
+            continue
         tot["articles"] += 1
         tot["qty_bilan"] += b
         tot["qty_erpnext"] += q
