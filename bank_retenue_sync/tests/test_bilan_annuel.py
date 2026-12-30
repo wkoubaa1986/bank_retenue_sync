@@ -653,6 +653,42 @@ class TestStock(unittest.TestCase):
         # déjà identique : rien
         self.assertEqual(R.ecarts_vers_cible([{"item_code": "A", "qty_finale": 5.0, "cout_moyen": 1.0}], {"A": 5.0}), [])
 
+    def test_ecart_valide_pour_quelques_articles_seulement(self):
+        sans = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 5.0}, {"item_code": "B", "qty": 4, "valeur": 20.0}], [], [])
+        ecarts = R.ecarts_vers_cible(sans["lignes"], {"A": 6.0}, "2026-12-31", seulement={"A": 6.0})
+        self.assertEqual([(e["item_code"], e["qty"]) for e in ecarts], [("A", -4.0)])
+        # sa décision passe avant « vendu avant l'achat » ; une quantité égale ne donne aucun écart
+        avance = [{"item_code": "N", "qty_finale": -1.0, "qty_avance": 1.0, "cout_moyen": 9.0}]
+        self.assertEqual(R.ecarts_vers_cible(avance, {"N": 0.0}, None, seulement={"N"})[0]["qty"], 1.0)
+        self.assertEqual(R.ecarts_vers_cible(sans["lignes"], {"B": 4.0}, None, seulement={"B"}), [])
+
+    def test_assistant_choisit_d_apres_les_criteres(self):
+        from bank_retenue_sync.bilan import assistant as A
+        lignes = [
+            {"item_code": "C-1", "nom": "Cartouche 10 pouces", "unite": "Pièce", "groupe": "Cartouches", "qty_bilan": 100.0, "qty_erpnext": 40.0, "ecart": 60.0, "cout": 2.0, "valeur": 120.0, "non_facture": 55.0},
+            {"item_code": "M-1", "nom": "Membrane 75 GPD", "unite": "Pièce", "groupe": "Membranes", "qty_bilan": 30.0, "qty_erpnext": 10.0, "ecart": 20.0, "cout": 8.0, "valeur": 160.0, "non_facture": 0.0},
+            {"item_code": "S-1", "nom": "Sel 25 kg", "unite": "Sac", "groupe": "Sel", "qty_bilan": 5.0, "qty_erpnext": 9.0, "ecart": -4.0, "cout": 15.0, "valeur": -60.0, "non_facture": 0.0},
+            {"item_code": "Z-1", "nom": "Identique", "unite": "Pièce", "groupe": "Sel", "qty_bilan": 3.0, "qty_erpnext": 3.0, "ecart": 0.0, "cout": 1.0, "valeur": 0.0, "non_facture": 0.0}]
+        base = {"sens": "plus", "articles": [], "groupes": [], "mots": [], "exclure_articles": [], "valeur_min": None, "valeur_max": None,
+                "seulement_non_facture": False, "tri": "valeur", "limite": None, "plafond_valeur": None}
+        tout = A.choisir(lignes, base, {"mode": "erpnext", "part": None, "quantite": None})
+        self.assertEqual([(l["item_code"], l["qty"], l["ecart"], l["valeur"]) for l in tout["lignes"]], [("M-1", 10.0, -20.0, -160.0), ("C-1", 40.0, -60.0, -120.0)])
+        self.assertEqual(tout["totaux"], {"articles": 2, "qty": -80.0, "valeur": -280.0, "en_moins": 2, "en_plus": 0})
+        # « les cartouches » (mot, sans accent ni majuscule), « ce qui est livré sans facture », un plafond en dinars
+        self.assertEqual([l["item_code"] for l in A.choisir(lignes, dict(base, mots=["CARTOUCHE"]), {})["lignes"]], ["C-1"])
+        self.assertEqual([l["item_code"] for l in A.choisir(lignes, dict(base, seulement_non_facture=True), {})["lignes"]], ["C-1"])
+        self.assertEqual([l["item_code"] for l in A.choisir(lignes, dict(base, plafond_valeur=130.0), {})["lignes"]], ["C-1"])
+        self.assertEqual([l["item_code"] for l in A.choisir(lignes, dict(base, groupes=["membranes"]), {})["lignes"]], ["M-1"])
+        # la moitié de l'écart, en unités entières ; le bilan en dessous d'ERPNext ; une quantité dite pour un article
+        self.assertEqual(A.choisir(lignes, dict(base, articles=["C-1"]), {"mode": "part", "part": 0.5, "quantite": None})["lignes"][0]["qty"], 70.0)
+        self.assertEqual([(l["item_code"], l["ecart"]) for l in A.choisir(lignes, dict(base, sens="moins"), {})["lignes"]], [("S-1", 4.0)])
+        un = A.choisir(lignes, dict(base, articles=["Z-1", "X-9"]), {"mode": "quantite", "part": None, "quantite": 1})
+        self.assertEqual(([(l["item_code"], l["qty"], l["ecart"]) for l in un["lignes"]], un["inconnus"]), ([("Z-1", 1.0, -2.0)], ["X-9"]))
+        # le tableau donné au modèle nomme les groupes et les articles en écart, pas les identiques
+        t = A.tableau(lignes, 2026, "2026-12-30")
+        self.assertIn("C-1 | Cartouche 10 pouces | Cartouches | 100 | 40 | 60 | 120 | 55 | non", t)
+        self.assertNotIn("Z-1", t)
+
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
                         [{"item_code": "A", "qty": 1, "date": "2025-01-05", "piece": "F1"}, {"item_code": "A", "qty": 2, "date": "2025-02-05", "piece": "F2"},

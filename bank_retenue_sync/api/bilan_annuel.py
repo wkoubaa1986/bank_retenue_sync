@@ -273,6 +273,36 @@ def compter_trouves(annee, expliques_seuls):
 
 
 @frappe.whitelist()
+def valider_ecarts(annee, lignes):
+    """Le propriétaire valide la quantité de fin d'année d'articles (`lignes` : [{"item_code", "qty"}] ; sans `qty`,
+    celle d'ERPNext) : le bilan constate pour eux un écart d'inventaire de fin d'année. N'écrit rien dans ERPNext."""
+    _acces()
+    return L.valider_ecarts(annee, frappe.parse_json(lignes) or [])
+
+
+@frappe.whitelist()
+def retirer_ecarts(annee, articles=None):
+    """Retire la validation de ces articles (toutes, sans `articles`) : ils reprennent le calcul ordinaire."""
+    _acces()
+    articles = frappe.parse_json(articles) if articles else None
+    return L.retirer_ecarts_valides(annee, articles)
+
+
+@frappe.whitelist(methods=["POST"])
+def assistant_ecarts(annee, question, discussion=None):
+    """L'assistant du sous-onglet « Stock ↔ ERPNext » : il répond, ou propose des articles à valider d'après la
+    demande. Rien n'est écrit : la proposition se valide ensuite par `valider_ecarts`. 40 demandes par heure."""
+    _acces()
+    cle = "brs_bilan_assistant:%s:%s" % (frappe.session.user, frappe.utils.now_datetime().strftime("%Y%m%d%H"))
+    n = cint(frappe.cache().get_value(cle)) + 1
+    if n > 40:
+        frappe.throw("Vous avez posé 40 questions à l'assistant cette heure-ci. Réessayez un peu plus tard.")
+    frappe.cache().set_value(cle, n, expires_in_sec=3700)
+    from bank_retenue_sync.bilan import assistant
+    return assistant.demander(annee, question, frappe.parse_json(discussion) if discussion else None)
+
+
+@frappe.whitelist()
 def choisir_ecarts(annee, mode):
     """Le choix du propriétaire pour les écarts d'inventaire de CETTE année : « inventaires » (ceux d'ERPNext),
     « aucun », ou « erpnext » (un écart de fin d'année qui ramène le bilan aux quantités d'ERPNext). N'écrit rien dans

@@ -100,6 +100,53 @@ def regler_mode_ecarts(annee, mode) -> str:
     return mode
 
 
+REGLE_ECART_VALIDE = "ecart_valide"
+
+
+def ecarts_valides(annee) -> dict:
+    """Les quantités de fin d'année que le propriétaire a validées lui-même, article par article, pour `annee`
+    (sous-onglet « Stock ↔ ERPNext », à la main ou sur proposition de l'IA) : {article: quantité}. Pour ces articles,
+    un écart de fin d'année amène le bilan à cette quantité, à la place de l'écart des inventaires d'ERPNext.
+    Rangées dans la fiche de l'année : lignes {"regle": "ecart_valide", "article", "qty"}."""
+    return {c["article"]: flt(c.get("qty")) for c in reglages(annee)["transformations"]
+            if c.get("regle") == REGLE_ECART_VALIDE and c.get("article")}
+
+
+def valider_ecarts(annee, lignes: list) -> int:
+    """Valide la quantité de fin d'année de chaque article de `lignes` ([{"item_code", "qty"}]) ; sans `qty`, celle
+    d'ERPNext à la fin de l'année (aujourd'hui pour l'année en cours). Remplace une validation précédente."""
+    connus = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
+    erp = None
+    nouveaux = {}
+    for l in lignes or []:
+        code = (l.get("item_code") or "").strip()
+        if code not in connus:
+            frappe.throw("Article inconnu : %s" % code)
+        q = l.get("qty")
+        if q in (None, ""):
+            if erp is None:
+                erp = quantites_erpnext(min(getdate(bornes(annee)[1]), getdate()))
+            q = max(flt(erp.get(code)), 0.0)
+        if flt(q) < 0:
+            frappe.throw("La quantité de fin d'année de %s ne peut pas être négative." % code)
+        nouveaux[code] = round(flt(q), 6)
+    if not nouveaux:
+        return 0
+    liste = [c for c in reglages(annee)["transformations"] if not (c.get("regle") == REGLE_ECART_VALIDE and c.get("article") in nouveaux)]
+    liste += [{"regle": REGLE_ECART_VALIDE, "article": c, "qty": q} for c, q in sorted(nouveaux.items())]
+    enregistrer(annee, transformations=liste)
+    return len(nouveaux)
+
+
+def retirer_ecarts_valides(annee, articles=None) -> int:
+    """Retire les validations de `articles` (toutes si None) : ces articles reprennent le calcul ordinaire."""
+    liste = reglages(annee)["transformations"]
+    garde = [c for c in liste if not (c.get("regle") == REGLE_ECART_VALIDE and (articles is None or c.get("article") in set(articles)))]
+    if len(garde) != len(liste):
+        enregistrer(annee, transformations=garde)
+    return len(liste) - len(garde)
+
+
 def choix_inventaires() -> dict:
     """Ce que le propriétaire a dit des inventaires qui ressemblent à une transformation : {pièce: "transformation" |
     "ecart"} (lignes « inventaire » des fiches, toutes années confondues)."""
@@ -986,7 +1033,7 @@ def _mouvements(annee, mode: str | None = None) -> dict:
         e["date"] = str(bornes(annee)[1])
         if e["qty"] > 1e-6 and flt(e.get("valeur")) <= 1e-9:
             e["valeur"] = round(valeur_erpnext(e["item_code"], debut), 6)
-    plus = {"mode_ecarts": mode, "annee": cint(annee)}
+    plus = {"mode_ecarts": mode, "annee": cint(annee), "valides": ecarts_valides(annee)}
     if mode == "erpnext":
         plus["cible"] = quantites_erpnext(min(getdate(bornes(annee)[1]), getdate()))
     return {**plus, "imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
@@ -1026,19 +1073,33 @@ def _valoriser(lignes, m: dict, corr: dict, suivre: str | None = None) -> dict:
                            corr["liste"], corr["valeurs"], gains=not corr.get("expliques_seuls"),
                            ecarts_comptes=not corr.get("sans_ecarts"), suivre=suivre, avances=m.get("avances"))
 
-    ecarts = m["ecarts"]
-    if m.get("cible") is not None:
-        # Un seul écart, en fin d'année : ce qui sépare le stock du bilan (calculé sans écart) de celui d'ERPNext.
+    ecarts, valides, retenus = m["ecarts"], m.get("valides") or {}, {}
+    if m.get("cible") is not None or valides:
         debut, fin = bornes(m["annee"])
-        ecarts = R.ecarts_vers_cible(passer([])["lignes"], m["cible"], fin)
+        if m.get("cible") is not None:
+            # Un seul écart, en fin d'année : ce qui sépare le stock du bilan (calculé sans écart) de celui d'ERPNext.
+            # Une quantité validée par le propriétaire passe avant celle d'ERPNext.
+            base, sans = [], passer([])["lignes"]
+            plus = (R.ecarts_vers_cible([l for l in sans if l["item_code"] not in valides],
+                                        {c: q for c, q in m["cible"].items() if c not in valides}, fin)
+                    + R.ecarts_vers_cible(sans, valides, fin, seulement=valides))
+        else:
+            # Les articles dont il a validé la quantité de fin d'année : leur écart est celui qui y mène, à la place
+            # de celui des inventaires d'ERPNext ; les autres articles ne changent pas.
+            base = [e for e in ecarts if e["item_code"] not in valides]
+            sans = passer(base)["lignes"]
+            plus = R.ecarts_vers_cible(sans, valides, fin, seulement=valides)
+        avant = {l["item_code"]: l["qty_finale"] for l in sans}
+        retenus = {c: {"qty": q, "avant": round(flt(avant.get(c)), 6), "ecart": round(q - flt(avant.get(c)), 6)} for c, q in valides.items()}
         connues = getattr(frappe.local, "brs_bilan_valeurs", None)
         if connues is None:
             connues = frappe.local.brs_bilan_valeurs = {}
-        for e in ecarts:
+        for e in plus:
             if e["sans_cout"]:
                 if (e["item_code"], debut) not in connues:
                     connues[(e["item_code"], debut)] = round(valeur_erpnext(e["item_code"], debut), 6)
                 e["valeur"] = connues[(e["item_code"], debut)]
+        ecarts = base + plus
     v = passer(ecarts)
     est = R.estimer_valeurs([x["item_code"] for x in v["sans_cout"]], v["lignes"], m.get("prix") or {}, m.get("groupes") or {})
     if est:
@@ -1047,6 +1108,7 @@ def _valoriser(lignes, m: dict, corr: dict, suivre: str | None = None) -> dict:
         for x in v["sans_cout"]:
             if x["item_code"] in est:
                 x["estimation"] = dict(est[x["item_code"]], erpnext=erpnext.get(x["item_code"], 0.0))
+    v["valides"] = retenus
     return v
 
 
@@ -1207,7 +1269,7 @@ def ecart_erpnext(annee) -> dict:
     d'ERPNext, article par article, tous dépôts réunis (`regles.comparer_quantites`)."""
     annee = cint(annee)
     fin = min(getdate(bornes(annee)[1]), getdate())
-    s = stock(annee)
+    s = stock(annee, interne=True)
     cible = quantites_erpnext(fin)
     connus = {l["item_code"] for l in s["lignes"]}
     fiches = {}
@@ -1219,6 +1281,26 @@ def ecart_erpnext(annee) -> dict:
     res["en_cours"] = fin < getdate(bornes(annee)[1])
     res["stock_final"] = s["totaux"]["valeur_finale"]
     res["initial_connu"] = s["initial"]["type"] != "aucun"
+    res["mode"] = s["ecarts"]["mode"]
+    res["decouverts"] = s["totaux"]["decouverts"] + s["totaux"]["negatifs"]
+    # Ce qui aide à décider : le groupe de l'article, ce qui a été livré dans l'année sans être facturé (bons de
+    # livraison − factures de vente, par article), et la quantité de fin d'année déjà validée.
+    debut = bornes(annee)[0]
+    livre = {c: -flt(q) for c, q in frappe.db.sql("""select item_code, sum(actual_qty) from `tabStock Ledger Entry`
+        where is_cancelled = 0 and voucher_type in ('Delivery Note', 'Sales Invoice') and posting_date between %s and %s
+        group by item_code""", (debut, fin))}
+    facture = {}
+    for l in s.pop("sorties_lignes"):
+        facture[l["item_code"]] = facture.get(l["item_code"], 0.0) + flt(l["qty"])
+    groupes, valides = s.pop("groupes"), s["valides"]
+    for l in res["lignes"]:
+        c = l["item_code"]
+        l["groupe"] = groupes.get(c) or ""
+        l["non_facture"] = round(flt(livre.get(c)) - flt(facture.get(c)), 6)
+        if c in valides:
+            l["valide"] = dict(valides[c], valeur=round(valides[c]["ecart"] * l["cout"], 3) if l["cout"] is not None else None)
+    res["totaux"]["valides"] = {"articles": len(valides),
+                                "valeur": round(sum((l.get("valide") or {}).get("valeur") or 0.0 for l in res["lignes"]), 3)}
     return res
 
 
@@ -1315,7 +1397,8 @@ def rapprocher_initial(annee, defaire: bool = False, vise=None, annee_visee=None
             "decouverts": sum(1 for v in apres for l in v["lignes"] if l["qty_decouvert"] > 1e-6), "combles": combles}
 
 
-def stock(annee, article: str | None = None) -> dict:
+def stock(annee, article: str | None = None, interne: bool = False) -> dict:
+    """`interne` : rend aussi ce dont `ecart_erpnext` a besoin (groupes d'articles, lignes de vente), jamais envoyé à la page."""
     initial, origine = stock_initial(annee)
     ajouts = ajouts_initiaux(origine["depart"])
     m = _mouvements(annee)
@@ -1395,6 +1478,9 @@ def stock(annee, article: str | None = None) -> dict:
                                **({k: v for k, v in R.absorber_ajouts(reglages(origine["depart"])["stock_initial"])[1].items() if k != "ajouts"}
                                   if origine["depart"] else {})}},
         "entrees": {"lignes": len(e["lignes"]), "hors_stock": e["hors_stock"]},
+        "erpnext": {"date": str(min(getdate(bornes(annee)[1]), getdate())), "valides": len(v["valides"]),
+                    **R.comparer_quantites(v["lignes"], quantites_erpnext(min(getdate(bornes(annee)[1]), getdate())))["totaux"]},
+        "valides": v["valides"],
         "sorties": s["info"],
         "ecarts": ecarts,
         "transformations": {
@@ -1406,6 +1492,8 @@ def stock(annee, article: str | None = None) -> dict:
             "pertes": v["totaux"]["pertes"],
         },
     }
+    if interne:
+        resultat.update(groupes=m["groupes"], sorties_lignes=s["lignes"])
     if article:
         resultat["detail"] = {
             "evolution": R.resumer_journal(v["journal"]),

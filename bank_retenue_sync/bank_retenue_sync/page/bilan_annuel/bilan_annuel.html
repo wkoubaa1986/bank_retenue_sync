@@ -58,6 +58,19 @@
   .ba-filtre { border: 1px solid var(--border-color, #e5e7eb); border-radius: 999px; padding: 3px 10px; font-size: 12.5px;
                background: var(--card-bg, #fff); cursor: pointer; color: inherit; }
   .ba-filtre.actif { background: #111827; border-color: #111827; color: #fff; }
+  .ba-sous-onglets { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 12px; border-bottom: 1px solid var(--border-color, #e5e7eb); }
+  .ba-sous { border: 0; background: none; padding: 8px 14px; font-weight: 600; cursor: pointer; color: var(--text-muted, #6b7280);
+             border-bottom: 3px solid transparent; margin-bottom: -1px; }
+  .ba-sous.actif { color: #1d4ed8; border-bottom-color: #1d4ed8; }
+  .ba-cliquable { cursor: pointer; } .ba-cliquable:hover { box-shadow: 0 1px 8px rgba(0, 0, 0, .14); }
+  .ba-ia { border: 1px solid #c7d2fe; background: #eef2ff; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; }
+  .ba-ia .tete { font-weight: 700; margin-bottom: 2px; }
+  .ba-ia-msg { border-radius: 10px; padding: 6px 10px; margin: 6px 0; max-width: 820px; white-space: pre-wrap; font-size: 13.5px; }
+  .ba-ia-msg.user { background: #1d4ed8; color: #fff; margin-left: auto; width: fit-content; }
+  .ba-ia-msg.assistant { background: var(--card-bg, #fff); border: 1px solid var(--border-color, #e5e7eb); color: var(--text-color, #111827); }
+  .ba-ia-prop { background: var(--card-bg, #fff); border: 1px solid #a5b4fc; border-radius: 10px; padding: 10px 12px; margin: 8px 0; }
+  .ba-ia-saisie { display: flex; gap: 8px; align-items: flex-end; margin-top: 8px; }
+  .ba-ia-saisie textarea { flex: 1; height: 44px; min-height: 44px; resize: vertical; }
   .ba-vide { padding: 30px; text-align: center; color: var(--text-muted, #6b7280); }
   @media (max-width: 600px) { .ba-wrap { padding: 8px 8px 60px; } .ba-carte .n { font-size: 19px; } }
 </style>
@@ -68,7 +81,6 @@
       <button type="button" class="ba-onglet actif" data-onglet="ventes">Ventes</button>
       <button type="button" class="ba-onglet" data-onglet="achats">Achats et dépenses</button>
       <button type="button" class="ba-onglet" data-onglet="stock">Stock</button>
-      <button type="button" class="ba-onglet" data-onglet="ecart_erpnext">Stock ↔ ERPNext</button>
       <button type="button" class="ba-onglet" data-onglet="resultat">Résultat</button>
     </div>
   </div>

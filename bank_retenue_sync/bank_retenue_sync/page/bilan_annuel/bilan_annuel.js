@@ -48,7 +48,19 @@ class BilanAnnuel {
     this.$root.on("change", ".ba-annee", (ev) => { this.annee = $(ev.currentTarget).val(); this.cache = {}; this.aller(this.onglet); });
     this.$root.on("click", "tr.ligne[data-tiers]", (ev) => this.detail_tiers($(ev.currentTarget)));
     this.$root.on("click", "tr.ligne[data-compte]", (ev) => this.detail_depense($(ev.currentTarget)));
-    this.$root.on("click", "tr.ligne[data-article]", (ev) => this.detail_article($(ev.currentTarget)));
+    this.$root.on("click", "tr.ligne[data-article]", (ev) => { if (!$(ev.target).closest("button, input, a, textarea").length) this.detail_article($(ev.currentTarget)); });
+    this.$root.on("click", "[data-sous]", (ev) => this.aller($(ev.currentTarget).attr("data-sous")));
+    this.$root.on("click", '[data-action="valider-ecart"]', (ev) => this.valider_ecarts([{ item_code: $(ev.currentTarget).closest("tr").attr("data-article") }]));
+    this.$root.on("click", '[data-action="saisir-ecart"]', (ev) => this.saisir_ecart($(ev.currentTarget).closest("tr").attr("data-article")));
+    this.$root.on("click", '[data-action="devalider-ecart"]', (ev) => this.retirer_ecarts([$(ev.currentTarget).closest("tr").attr("data-article")]));
+    this.$root.on("click", '[data-action="valider-affiches"]', () => this.valider_affiches());
+    this.$root.on("click", '[data-action="devalider-tout"]', () => frappe.confirm(__("Retirer toutes vos validations de {0} ? Ces articles reprendront le calcul ordinaire.", [this.annee]), () => this.retirer_ecarts(null)));
+    this.$root.on("click", '[data-action="ia-envoyer"]', () => this.demander_ia(this.$corps.find(".ba-ia textarea").val()));
+    this.$root.on("click", '[data-action="ia-exemple"]', (ev) => this.demander_ia($(ev.currentTarget).text()));
+    this.$root.on("keydown", ".ba-ia textarea", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); this.demander_ia($(ev.currentTarget).val()); } });
+    this.$root.on("click", '[data-action="ia-valider"]', () => this.valider_proposition());
+    this.$root.on("click", '[data-action="ia-laisser"]', () => { this.ia.proposition = null; this.peindre_ia(); });
+    this.$root.on("click", '[data-action="ia-effacer"]', () => { this.ia = null; this.peindre_ia(); });
     this.$root.on("input", ".ba-cherche", frappe.utils.debounce((ev) => this.chercher($(ev.currentTarget)), 250));
     this.$root.on("click", ".ba-vue", (ev) => { const $b = $(ev.currentTarget), z = $b.attr("data-zone"); this.vue[z] = $b.attr("data-vue"); this.lim[z] = 300; this.repeindre(z); });
     this.$root.on("click", '[data-action="suite"]', (ev) => { const z = $(ev.currentTarget).attr("data-zone"); this.lim[z] += 600; this.repeindre(z); });
@@ -103,7 +115,7 @@ class BilanAnnuel {
 
   async aller(onglet) {
     this.onglet = onglet;
-    this.$root.find(".ba-onglet").removeClass("actif").filter(`[data-onglet="${onglet}"]`).addClass("actif");
+    this.$root.find(".ba-onglet").removeClass("actif").filter(`[data-onglet="${onglet === "ecart_erpnext" ? "stock" : onglet}"]`).addClass("actif");
     if (!this.cache[onglet]) {
       this.$corps.html(`<div class="ba-vide">${__("Calcul en cours…")}</div>`);
       const annee = this.annee;
@@ -144,6 +156,12 @@ class BilanAnnuel {
         ${ligne(__("Résultat de {0}", [this.annee]), s.connu ? ba_dt(r.resultat) : "?", s.connu ? mot(r.resultat) : "", "total")}
       </tbody></table></div>
       <div class="ba-note">${__("Résultat = ventes HT − achats HT − dépenses HT + (stock final − stock initial). Un stock qui monte, ce sont des achats pas encore vendus : le résultat monte d’autant ; un stock qui baisse, l’inverse. Le remboursement des véhicules est compté en dépense, à la place d’un amortissement. Ce résultat ne contient ni les postes non comptés, ni ce que vous payez vous-même, ni l’impôt sur les sociétés.")}</div>`);
+  }
+
+  // Sous l'onglet Stock : le calcul du stock, et sa comparaison avec ERPNext (où l'on valide les écarts).
+  sous_onglets() {
+    const b = (cle, nom) => `<button type="button" class="ba-sous ${this.onglet === cle ? "actif" : ""}" data-sous="${cle}">${nom}</button>`;
+    return `<div class="ba-sous-onglets">${b("stock", __("Calcul du stock"))}${b("ecart_erpnext", __("Stock ↔ ERPNext"))}</div>`;
   }
 
   carte(titre, valeur, sous, couleur) {
@@ -488,6 +506,7 @@ class BilanAnnuel {
     const sans_initial = d.initial.type === "aucun", reporte = d.initial.type === "report";
     const sources = Object.keys(BA_COMPOSITION).filter((k) => s.par_source[k]).map((k) => `${s.par_source[k]} ${__("d’après")} ${BA_COMPOSITION[k]}`).join(" · ");
     this.$corps.html(`
+      ${this.sous_onglets()}
       ${sans_initial ? `<div class="ba-bandeau"><div class="gros">⚠️ ${__("Le stock initial de {0} n’est pas saisi", [this.annee])}</div>
         <div>${__("Sans lui, le stock ne part que des achats de l’année : beaucoup d’articles sortent sans valeur ou passent en négatif.")}</div></div>` : ""}
       ${reporte ? `<div class="ba-note">${__("Le stock initial de {0} est le stock final calculé de {1} (année de départ : {2}). Un article fini en négatif repart de zéro.", [this.annee, +this.annee - 1, d.initial.depart])}</div>` : ""}
@@ -503,6 +522,10 @@ class BilanAnnuel {
           __("valeur passée d’un article à l’autre, à sa date · {0} écritures d’ERPNext, {1} inventaires reconnus, {2} déclarées · {3} articles consommés, {4} produits", [tr.pieces, tr.inventaires, tr.declarees, tr.consommes, tr.produits])
             + " · " + (ba_nul(tr.pertes) ? __("effet sur le stock : 0") : __("effet sur le stock : − {0} (consommé sans rien produire)", [ba_dt(tr.pertes)])), "") : ""}
         ${this.carte(__("Stock final"), ba_dt(t.valeur_finale), __("{0} articles", [t.articles]), "vert")}
+        ${d.erpnext ? `<div class="ba-carte bleu ba-cliquable" data-sous="ecart_erpnext" title="${__("Ouvrir la comparaison article par article, pour valider les écarts.")}"><div class="t">${__("Stock dans ERPNext")}</div>
+          <div class="n">${ba_qte(d.erpnext.qty_erpnext)} <span style="font-size:13px;font-weight:600">${__("unités")}</span></div>
+          <div class="s">${__("au bilan : {0} · en plus + {1} sur {2} articles ({3}) · en moins − {4} · {5} identiques", [ba_qte(d.erpnext.qty_bilan), ba_qte(d.erpnext.en_plus.qty), d.erpnext.en_plus.articles, ba_dt(d.erpnext.en_plus.valeur), ba_qte(d.erpnext.en_moins.qty), d.erpnext.identiques])}${d.erpnext.valides ? " · " + __("{0} validés par vous", [d.erpnext.valides]) : ""}
+            <br><b>${__("Valider les écarts ›")}</b></div></div>` : ""}
       </div>
       <div class="ba-outils">
         <button type="button" class="btn btn-primary btn-sm" data-action="stock-initial">📋 ${sans_initial ? __("Saisir le stock initial") : reporte ? __("Saisir un autre stock initial pour {0}", [this.annee]) : __("Modifier le stock initial")}</button>
@@ -712,13 +735,18 @@ class BilanAnnuel {
 
   // ─────────────── Stock du bilan face à ERPNext, en quantité, à la fin de l'année ───────────────
   peindre_ecart_erpnext() {
-    const d = this.cache.ecart_erpnext, t = d.totaux;
+    const d = this.cache.ecart_erpnext, t = d.totaux, v = t.valides || { articles: 0, valeur: 0 };
     this.filtre_ecart = this.filtre_ecart || "differents";
     const f = (cle, nom, n) => `<button type="button" class="ba-filtre ${this.filtre_ecart === cle ? "actif" : ""}" data-ecart="${cle}">${nom} (${n})</button>`;
+    const signe = (n, fmt) => (ba_nul(n) ? "0" : (n > 0 ? "+ " : "− ") + fmt(Math.abs(n)));
     this.$corps.html(`
+      ${this.sous_onglets()}
       <div class="ba-note">📦 ${d.en_cours ? __("Au {0} (l’année {1} n’est pas finie)", [ba_jour(d.date), this.annee]) : __("Au {0}", [ba_jour(d.date)])} :
         ${__("la quantité de chaque article d’après le bilan (stock initial + factures d’achat − factures de vente, transformations et inventaires compris) face à la quantité dans ERPNext, tous dépôts réunis.")}
         ${__("Écart = bilan − ERPNext : en plus, le bilan garde des unités qu’ERPNext n’a plus (livrées sans facture, par exemple) ; en moins, ERPNext en a que le bilan ne connaît pas (reçues sans facture d’achat).")}
+        <br>✔ ${__("Valider un article, c’est décider de sa quantité de fin d’année dans le bilan : un écart d’inventaire de fin d’année l’y amène, au coût moyen pondéré, à la place de celui des inventaires d’ERPNext. Les autres articles ne changent pas. À la main, ligne par ligne, ou en le demandant à l’assistant.")}
+        ${d.mode === "erpnext" ? `<br><b>${__("Vous avez choisi de finir {0} aux quantités d’ERPNext : tous les articles y sont déjà ramenés, sauf ceux que vous validez à une autre quantité.", [this.annee])}</b>` : ""}
+        ${d.decouverts ? `<br><b>⚠️ ${__("{0} articles passent en négatif cette année : ouvrez « Calcul du stock » et pressez « Combler les négatifs ».", [d.decouverts])}</b>` : ""}
         ${d.initial_connu ? "" : `<br><b>${__("Le stock initial n’est pas saisi : le bilan ne part que des achats de l’année.")}</b>`}</div>
       <div class="ba-cartes">
         ${this.carte(__("Quantité au bilan"), ba_qte(t.qty_bilan), __("{0} articles, toutes unités confondues", [t.articles]), "")}
@@ -726,39 +754,139 @@ class BilanAnnuel {
         ${this.carte(__("En plus au bilan"), "+ " + ba_qte(t.en_plus.qty), __("{0} articles · {1} au coût moyen", [t.en_plus.articles, ba_dt(t.en_plus.valeur)]), "orange")}
         ${this.carte(__("En moins au bilan"), "− " + ba_qte(t.en_moins.qty), __("{0} articles · {1} au coût moyen", [t.en_moins.articles, ba_dt(t.en_moins.valeur)]), "rouge")}
         ${this.carte(__("Identiques"), String(t.identiques), __("articles à la même quantité des deux côtés"), "vert")}
+        ${this.carte(__("Validés par vous"), String(v.articles), v.articles ? __("écart de fin d’année retenu : {0}", [signe(v.valeur, ba_dt)]) : __("aucun article pour l’instant"), v.articles ? "vert" : "")}
       </div>
+      <div class="ba-ia"></div>
       <div class="ba-outils">
         <input type="search" class="form-control ba-cherche" placeholder="${__("Chercher un article")}" value="${ba_esc(this.recherche_ecart || "")}">
         <div class="ba-filtres">
           ${f("differents", __("Avec un écart"), t.en_plus.articles + t.en_moins.articles)}${f("plus", __("En plus au bilan"), t.en_plus.articles)}
-          ${f("moins", __("En moins au bilan"), t.en_moins.articles)}${f("identiques", __("Identiques"), t.identiques)}${f("tous", __("Tous"), t.articles)}
+          ${f("moins", __("En moins au bilan"), t.en_moins.articles)}${f("valides", __("Validés"), v.articles)}${f("identiques", __("Identiques"), t.identiques)}${f("tous", __("Tous"), t.articles)}
         </div>
+        <button type="button" class="btn btn-primary btn-sm" data-action="valider-affiches" title="${__("Valide à la quantité d’ERPNext tous les articles en écart de la liste affichée (filtre et recherche compris).")}">✔ ${__("Valider les articles affichés")}</button>
+        ${v.articles ? `<button type="button" class="btn btn-default btn-sm" data-action="devalider-tout">↩ ${__("Retirer mes validations ({0})", [v.articles])}</button>` : ""}
         <button type="button" class="btn btn-default btn-sm" data-action="exporter" data-quoi="ecart_erpnext">⬇ ${__("Exporter (Excel)")}</button>
       </div>
       <div class="ba-table-ecart"></div>`);
+    this.peindre_ia();
     this.peindre_table_ecart();
   }
 
   lignes_ecart() {
     const q = this.recherche_ecart || "", f = this.filtre_ecart || "differents";
-    const garde = (l) => f === "tous" || (f === "plus" ? l.ecart > 0 : f === "moins" ? l.ecart < 0 : f === "identiques" ? ba_nul(l.ecart) : !ba_nul(l.ecart));
-    return this.cache.ecart_erpnext.lignes.filter((l) => garde(l) && (!q || (l.item_code + " " + l.nom).toLowerCase().includes(q)));
+    const garde = (l) => f === "tous" || (f === "plus" ? l.ecart > 0 : f === "moins" ? l.ecart < 0 : f === "identiques" ? ba_nul(l.ecart) : f === "valides" ? !!l.valide : !ba_nul(l.ecart));
+    return this.cache.ecart_erpnext.lignes.filter((l) => garde(l) && (!q || (l.item_code + " " + l.nom + " " + (l.groupe || "")).toLowerCase().includes(q)));
   }
 
   peindre_table_ecart() {
     const ls = this.lignes_ecart(), vues = ls.slice(0, this.limite);
     const q = (n) => `<td class="${ba_nul(n) ? "zero" : n < 0 ? "alerte" : ""}">${ba_nul(n) ? "–" : ba_qte(n)}</td>`;
     const signe = (n, fmt) => (ba_nul(n) ? "–" : (n > 0 ? "+ " : "− ") + fmt(Math.abs(n)));
+    const validation = (l) => (l.valide
+      ? `<span class="ba-pastille encaisse" title="${__("Sans votre validation le bilan finirait à {0}.", [ba_qte(l.valide.avant)])}">✔ ${__("fin d’année à {0}", [ba_qte(l.valide.qty)])} · ${signe(l.valide.ecart, ba_qte)}${l.valide.valeur == null ? "" : " · " + signe(l.valide.valeur, ba_dt)}</span>
+         <button type="button" class="btn btn-default btn-xs" data-action="saisir-ecart" title="${__("Changer la quantité")}">✏️</button>
+         <button type="button" class="btn btn-default btn-xs" data-action="devalider-ecart" title="${__("Retirer ma validation")}">↩</button>`
+      : `${ba_nul(l.ecart) ? "" : `<button type="button" class="btn btn-primary btn-xs" data-action="valider-ecart" title="${__("Le bilan finira l’année à la quantité d’ERPNext : {0}.", [ba_qte(Math.max(l.qty_erpnext, 0))])}">✔ ${__("ERPNext")}</button>`}
+         <button type="button" class="btn btn-default btn-xs" data-action="saisir-ecart" title="${__("Saisir vous-même la quantité de fin d’année")}">✏️</button>`);
     this.$corps.find(".ba-table-ecart").html(`<div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Article")}</th><th>${__("Unité")}</th>
       <th>${__("Au bilan")}</th><th>${__("Dans ERPNext")}</th><th title="${__("Bilan − ERPNext")}">${__("Écart")}</th>
-      <th title="${__("Coût moyen pondéré de l’article à la fin de l’année, d’après le bilan.")}">${__("Coût moyen")}</th><th>${__("Valeur de l’écart")}</th></tr></thead>
+      <th title="${__("Bons de livraison de l’année − factures de vente de l’année, pour cet article : ce qui est sorti d’ERPNext sans facture.")}">${__("Livré sans facture ({0})", [this.annee])}</th>
+      <th title="${__("Coût moyen pondéré de l’article à la fin de l’année, d’après le bilan.")}">${__("Coût moyen")}</th><th>${__("Valeur de l’écart")}</th><th style="text-align:left">${__("Votre validation")}</th></tr></thead>
       <tbody>${vues.map((l) => `<tr class="ligne" data-article="${ba_esc(l.item_code)}"><td><b>${ba_esc(l.item_code)}</b> <span class="text-muted">${ba_esc(l.nom)}</span>
           ${l.au_bilan ? "" : ` <span class="ba-pastille gris">${__("absent du bilan")}</span>`}</td><td>${ba_esc(l.unite)}</td>
         ${q(l.qty_bilan)}${q(l.qty_erpnext)}<td class="${ba_nul(l.ecart) ? "zero" : ""}"><b>${signe(l.ecart, ba_qte)}</b></td>
-        <td class="${l.cout == null ? "zero" : ""}">${l.cout == null ? "–" : ba_dt(l.cout)}</td><td class="${l.valeur == null || ba_nul(l.valeur) ? "zero" : ""}">${l.valeur == null ? "–" : signe(l.valeur, ba_dt)}</td></tr>`).join("")
-        || `<tr><td colspan="7" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table></div>
+        <td class="${ba_nul(l.non_facture) ? "zero" : ""}">${ba_nul(l.non_facture) ? "–" : ba_qte(l.non_facture)}</td>
+        <td class="${l.cout == null ? "zero" : ""}">${l.cout == null ? "–" : ba_dt(l.cout)}</td><td class="${l.valeur == null || ba_nul(l.valeur) ? "zero" : ""}">${l.valeur == null ? "–" : signe(l.valeur, ba_dt)}</td>
+        <td style="text-align:left;white-space:nowrap">${validation(l)}</td></tr>`).join("")
+        || `<tr><td colspan="9" class="ba-vide">${__("Aucun article.")}</td></tr>`}</tbody></table></div>
       ${ls.length > vues.length ? `<div class="ba-outils"><button type="button" class="btn btn-default btn-sm" data-action="plus-ecart">
         ${__("Afficher la suite ({0} sur {1})", [vues.length, ls.length])}</button></div>` : ""}`);
+  }
+
+  // ── Valider les écarts : à la main ──
+  async valider_ecarts(lignes, dit) {
+    if (!lignes.length) return frappe.show_alert({ indicator: "orange", message: __("Aucun article à valider.") });
+    const n = (await frappe.call({ method: BA_API + "valider_ecarts", args: { annee: this.annee, lignes: JSON.stringify(lignes) }, freeze: true, freeze_message: __("Calcul…") })).message;
+    frappe.show_alert({ indicator: "green", message: dit || __("{0} articles validés : leur quantité de fin d’année est retenue dans le bilan {1}.", [n, this.annee]) }, 8);
+    this.cache = {};
+    this.aller("ecart_erpnext");
+  }
+
+  async retirer_ecarts(articles) {
+    await frappe.call({ method: BA_API + "retirer_ecarts", args: { annee: this.annee, articles: articles ? JSON.stringify(articles) : null }, freeze: true, freeze_message: __("Calcul…") });
+    this.cache = {};
+    this.aller("ecart_erpnext");
+  }
+
+  saisir_ecart(code) {
+    const l = this.cache.ecart_erpnext.lignes.find((x) => x.item_code === code);
+    if (!l) return;
+    frappe.prompt([{ fieldname: "qty", fieldtype: "Float", reqd: 1, label: __("Quantité de fin d’année à retenir"), default: l.valide ? l.valide.qty : Math.max(l.qty_erpnext, 0),
+      description: __("Au bilan aujourd’hui : {0} · dans ERPNext : {1}. Le bilan constatera en fin d’année l’écart qui mène à la quantité que vous écrivez.", [ba_qte(l.qty_bilan), ba_qte(l.qty_erpnext)]) }],
+      (v) => this.valider_ecarts([{ item_code: code, qty: v.qty }]), `${code} — ${l.nom}`, __("Valider"));
+  }
+
+  valider_affiches() {
+    const ls = this.lignes_ecart().filter((l) => !ba_nul(l.ecart));
+    if (!ls.length) return frappe.show_alert({ indicator: "orange", message: __("Aucun article en écart dans la liste affichée.") });
+    const valeur = ls.reduce((s, l) => s + (l.valeur || 0), 0);
+    frappe.confirm(__("Valider les {0} articles affichés à la quantité d’ERPNext ? Le bilan {1} constatera pour eux un écart de fin d’année de {2} au total. Vous pourrez retirer ces validations.", [ls.length, this.annee, (valeur > 0 ? "− " : "+ ") + ba_dt(Math.abs(valeur))]),
+      () => this.valider_ecarts(ls.map((l) => ({ item_code: l.item_code, qty: Math.max(l.qty_erpnext, 0) }))));
+  }
+
+  // ── Valider les écarts : en le demandant à l'assistant ──
+  peindre_ia() {
+    if (!this.ia || this.ia.annee !== this.annee) this.ia = { annee: this.annee, discussion: [], attente: false, proposition: null };
+    const ia = this.ia, p = ia.proposition;
+    const signe = (n, fmt) => (ba_nul(n) ? "0" : (n > 0 ? "+ " : "− ") + fmt(Math.abs(n)));
+    const exemples = [__("Quels groupes d’articles pèsent le plus dans l’écart ?"), __("Valide tout ce qui a été livré sans facture"), __("Valide les écarts de plus de 1 000 DT"), __("Valide la moitié de l’écart des cartouches")];
+    const proposition = !p ? "" : !p.lignes.length
+      ? `<div class="ba-ia-prop">${__("Aucun article ne correspond à ces critères.")}${(p.inconnus || []).length ? " " + __("Codes inconnus : {0}.", [p.inconnus.map(ba_esc).join(", ")]) : ""}</div>`
+      : `<div class="ba-ia-prop"><b>${__("Proposition : {0} articles · écart de fin d’année {1} unités · {2}", [p.totaux.articles, signe(p.totaux.qty, ba_qte), signe(p.totaux.valeur, ba_dt)])}</b>
+          <div class="ba-defile" style="max-height:300px;overflow:auto;margin:8px 0"><table class="ba-table"><thead><tr><th>${__("Article")}</th><th>${__("Au bilan")}</th><th>${__("Dans ERPNext")}</th>
+            <th>${__("Fin d’année proposée")}</th><th>${__("Écart")}</th><th>${__("Valeur")}</th></tr></thead><tbody>
+            ${p.lignes.slice(0, 60).map((l) => `<tr><td><b>${ba_esc(l.item_code)}</b> <span class="text-muted">${ba_esc(l.nom)}</span></td><td>${ba_qte(l.qty_bilan)}</td><td>${ba_qte(l.qty_erpnext)}</td>
+              <td><b>${ba_qte(l.qty)}</b></td><td>${signe(l.ecart, ba_qte)}</td><td>${l.valeur == null ? "–" : signe(l.valeur, ba_dt)}</td></tr>`).join("")}
+            ${p.lignes.length > 60 ? `<tr><td colspan="6" class="text-muted">${__("… et {0} autres articles", [p.lignes.length - 60])}</td></tr>` : ""}</tbody></table></div>
+          <button type="button" class="btn btn-primary btn-sm" data-action="ia-valider">✔ ${__("Valider ces {0} articles", [p.totaux.articles])}</button>
+          <button type="button" class="btn btn-default btn-sm" data-action="ia-laisser">✖ ${__("Ne rien valider")}</button></div>`;
+    this.$corps.find(".ba-ia").html(`
+      <div class="tete">🤖 ${__("Demander à l’assistant")} ${ia.discussion.length ? `<button type="button" class="btn btn-default btn-xs" data-action="ia-effacer" style="float:right">${__("Nouvelle discussion")}</button>` : ""}</div>
+      <div class="ba-note" style="margin-bottom:4px">${__("Dites avec vos mots ce que vous voulez valider, ou posez une question. L’assistant propose ; rien n’est validé sans votre clic. Les quantités et les totaux sont calculés par le bilan, pas par l’assistant.")}</div>
+      ${ia.discussion.length ? "" : `<div class="ba-filtres" style="margin:6px 0">${exemples.map((e) => `<button type="button" class="ba-filtre" data-action="ia-exemple">${e}</button>`).join("")}</div>`}
+      ${ia.discussion.map((m) => `<div class="ba-ia-msg ${m.role}">${ba_esc(m.content)}</div>`).join("")}
+      ${ia.attente ? `<div class="ba-ia-msg assistant text-muted">${__("L’assistant réfléchit…")}</div>` : ""}
+      ${proposition}
+      <div class="ba-ia-saisie"><textarea class="form-control" rows="1" placeholder="${__("Par exemple : valide les écarts des membranes jusqu’à 10 000 DT")}" ${ia.attente ? "disabled" : ""}></textarea>
+        <button type="button" class="btn btn-primary btn-sm" data-action="ia-envoyer" ${ia.attente ? "disabled" : ""}>${__("Envoyer")}</button></div>`);
+  }
+
+  async demander_ia(question) {
+    question = (question || "").trim();
+    const ia = this.ia;
+    if (!question || !ia || ia.attente) return;
+    const avant = ia.discussion.slice(-6);
+    ia.discussion.push({ role: "user", content: question });
+    ia.attente = true;
+    ia.proposition = null;
+    this.peindre_ia();
+    try {
+      const r = (await frappe.call({ method: BA_API + "assistant_ecarts", type: "POST", args: { annee: this.annee, question, discussion: JSON.stringify(avant) } })).message;
+      ia.discussion.push({ role: "assistant", content: r.reponse || __("Voici ma proposition.") });
+      ia.proposition = r.proposition;
+    } catch (e) {
+      ia.discussion.push({ role: "assistant", content: __("Je n’ai pas pu répondre. Réessayez, ou validez à la main dans le tableau.") });
+    }
+    ia.attente = false;
+    if (this.onglet === "ecart_erpnext") this.peindre_ia();
+  }
+
+  async valider_proposition() {
+    const p = this.ia && this.ia.proposition;
+    if (!p || !p.lignes.length) return;
+    this.ia.discussion.push({ role: "assistant", content: __("Validé : {0} articles, écart de fin d’année de {1}.", [p.totaux.articles, (p.totaux.valeur > 0 ? "+ " : "− ") + ba_dt(Math.abs(p.totaux.valeur))]) });
+    this.ia.proposition = null;
+    await this.valider_ecarts(p.lignes.map((l) => ({ item_code: l.item_code, qty: l.qty })));
   }
 
   peindre_table_stock() {
@@ -1020,9 +1148,11 @@ class BilanAnnuel {
       titres = [...(par_ecriture ? ["Date", "Écriture", "Libellé", "Compte de charge"] : ["Compte de charge", "Lignes"]), "HT", "TVA", "TTC", ...d.sources.map((s) => BA_SOURCES[s])];
       lignes = this.filtrer(par_ecriture ? d.ecritures : d.lignes, this.q.depenses).map((l) => [...(par_ecriture ? [l.date, l.piece, l.libelle, l.compte] : [l.compte, l.ecritures]), n(l.ht), n(l.tva), n(l.ttc), ...d.sources.map((s) => n(l[s]))]);
     } else if (quoi === "ecart_erpnext") {
-      titres = ["Code", "Article", "Unité", "Qté au bilan", "Qté dans ERPNext", "Écart (bilan − ERPNext)", "Coût moyen", "Valeur de l'écart"];
-      lignes = this.lignes_ecart().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_bilan), n(l.qty_erpnext), n(l.ecart),
-        l.cout == null ? "" : String(l.cout).replace(".", ","), l.valeur == null ? "" : n(l.valeur)]);
+      titres = ["Code", "Article", "Groupe", "Unité", "Qté au bilan", "Qté dans ERPNext", "Écart (bilan − ERPNext)", "Livré sans facture dans l'année", "Coût moyen", "Valeur de l'écart",
+        "Fin d'année validée", "Qté sans votre validation", "Écart validé", "Valeur de l'écart validé"];
+      lignes = this.lignes_ecart().map((l) => [l.item_code, l.nom, l.groupe || "", l.unite, n(l.qty_bilan), n(l.qty_erpnext), n(l.ecart), n(l.non_facture),
+        l.cout == null ? "" : String(l.cout).replace(".", ","), l.valeur == null ? "" : n(l.valeur),
+        ...(l.valide ? [n(l.valide.qty), n(l.valide.avant), n(l.valide.ecart), l.valide.valeur == null ? "" : n(l.valide.valeur)] : ["", "", "", ""])]);
     } else {
       titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté transformée", "Écart d'inventaire", "Valeur de l'écart", "Qté sortie", "Qté finale", "Coût moyen final", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
       lignes = this.lignes_stock().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_initiale), n(l.qty_entree), n(l.qty_transfo), n(l.qty_ecart), n(l.valeur_ecart), n(l.qty_sortie), n(l.qty_finale),

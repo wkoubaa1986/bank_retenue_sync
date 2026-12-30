@@ -1324,18 +1324,20 @@ def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None) 
     return {"lignes": res, "totaux": tot}
 
 
-def ecarts_vers_cible(lignes: list, cible: dict, date: str | None = None) -> list:
+def ecarts_vers_cible(lignes: list, cible: dict, date: str | None = None, seulement=None) -> list:
     """L'écart de fin d'année qui ramène le stock du bilan aux quantités d'ERPNext (`cible` : {article: quantité}) —
     choix du propriétaire (30/12/2026) : un écart « à la main », calculé, à la place des inventaires d'ERPNext.
     `lignes` : le stock de l'année calculé SANS écart d'inventaire. Par article : quantité d'ERPNext − quantité du
     bilan ; un stock négatif dans ERPNext vise zéro ; un article vendu avant un achat daté de l'année suivante
-    (`qty_avance`) n'est pas touché. Rend [{"item_code", "qty", "valeur": 0.0, "date", "sans_cout"}] — `sans_cout` :
-    trouvé en plus alors que le bilan ne lui connaît aucun coût (à valoriser par l'appelant)."""
+    (`qty_avance`) n'est pas touché. `seulement` : les articles dont le propriétaire a lui-même validé la quantité de
+    fin d'année — seuls ceux-là reçoivent un écart, et sa décision passe avant tout.
+    Rend [{"item_code", "qty", "valeur": 0.0, "date", "sans_cout"}] — `sans_cout` : trouvé en plus alors que le bilan
+    ne lui connaît aucun coût (à valoriser par l'appelant)."""
     par = {l["item_code"]: l for l in lignes}
     res = []
-    for code in sorted(set(par) | set(cible)):
+    for code in sorted((set(par) | set(cible)) if seulement is None else set(seulement)):
         l = par.get(code) or {}
-        if float(l.get("qty_avance") or 0) > 1e-6:
+        if seulement is None and float(l.get("qty_avance") or 0) > 1e-6:
             continue
         ecart = max(float(cible.get(code) or 0), 0.0) - float(l.get("qty_finale") or 0)
         if abs(ecart) > 1e-6:
