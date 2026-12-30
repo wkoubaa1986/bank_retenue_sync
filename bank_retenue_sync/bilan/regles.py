@@ -604,9 +604,9 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     Règle du propriétaire (30/12/2026) : à chaque entrée,
         CMP = (stock avant l'entrée × son coût + quantité achetée × prix d'achat) ÷ quantité totale ;
     chaque vente sort au CMP du jour (`cout_sorties`), le stock final vaut ce qui reste, au dernier CMP
-    (`cout_moyen`). Le même jour : les achats d'abord, puis les transformations, les inventaires, les ventes. Des
-    lignes sans date sont rangées dans ce même ordre : tous les achats comptent alors avant toutes les ventes (un seul
-    coût moyen pour l'année).
+    (`cout_moyen`). Le même jour : les achats d'abord, puis les transformations, les ventes, et en dernier les écarts
+    d'inventaire. Des lignes sans date sont rangées achats, transformations, écarts, ventes : tous les achats comptent
+    alors avant toutes les ventes (un seul coût moyen pour l'année).
 
     Vente sans stock (plus de factures de vente que de stock connu à cette date) : elle sort au dernier coût connu ;
     l'entrée suivante la couvre, et les unités qu'elle couvre prennent alors le prix de cette entrée (la différence
@@ -620,8 +620,9 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     perte (`totaux["pertes"]`).
 
     `ecarts` : [{"item_code", "qty", "valeur", "date"}] — l'écart d'inventaire net de l'année par article (compté −
-    système), `valeur` = ce qu'ERPNext donne à l'unité, `date` = le jour où il est constaté (le dernier inventaire de
-    l'article). `correspondances` : [{"de", "qty_de", "vers", "qty_vers"}] — ce que le propriétaire a déclaré (« avec
+    système), `valeur` = ce qu'ERPNext donne à l'unité, `date` = le jour où il est constaté : la fin de l'année
+    (choix du propriétaire, 30/12/2026 : « tous les écarts, les sommer et les sortir à la fin, par article » ; une
+    transformation, elle, reste à sa date). Un écart daté passe après les ventes de son jour. `correspondances` : [{"de", "qty_de", "vers", "qty_vers"}] — ce que le propriétaire a déclaré (« avec
     1 bidon on fait 25 litres ») : tant que `de` manque et que `vers` est trouvé en plus, l'écart est une
     transformation, la valeur du manquant passe au trouvé. Le reste des écarts, règle du propriétaire (30/12/2026) :
     un inventaire ne change JAMAIS le coût moyen pondéré —
@@ -640,6 +641,9 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     Dans les deux cas un trouvé SANS aucun coût et sans valeur fixée entre en quantité seulement, sans valeur. Ce que
     les correspondances expliquent et les valeurs qu'il a fixées comptent toujours.
 
+    `qty_mini` : le stock le plus bas de l'article dans l'année (au départ, ou après un mouvement) ; négatif, il
+    a été vendu ou consommé sans stock à cette date : `qty_decouvert` = ce qu'il manquait, alerte « decouvert ».
+
     `suivre` : un article dont on veut la fiche de stock (`journal` : chaque mouvement, le stock et le CMP après lui).
     """
     art, etat, journal = {}, {}, []
@@ -651,12 +655,13 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
 
     def e(code):
         """Où en est l'article : quantité, valeur, dernier coût moyen connu (None : il n'a jamais eu de coût)."""
-        return etat.setdefault(code, {"q": 0.0, "v": 0.0, "cmp": None})
+        return etat.setdefault(code, {"q": 0.0, "v": 0.0, "cmp": None, "mini": 0.0})
 
     def noter(code, date, type_, qty, valeur, source=None):
+        s = e(code)
+        s["mini"] = min(s["mini"], s["q"])
         if code != suivre:
             return
-        s = e(code)
         source = source or {}
         journal.append({"date": date or None, "type": type_, "qty": round(qty, 6), "valeur": round(valeur, 3),
                         "prix": round(abs(valeur / qty), 6) if abs(qty) > 1e-9 else None, "stock": round(s["q"], 6),
@@ -712,6 +717,7 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
         s["q"] += q
         s["v"] += v
     for code, s in etat.items():
+        s["mini"] = s["q"]
         if s["q"] > 1e-9:
             s["cmp"] = max(s["v"], 0.0) / s["q"]
     if suivre in etat:
@@ -736,13 +742,20 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
 
     # Écarts d'inventaire : d'abord ce que les correspondances déclarées expliquent, puis perte ou gain.
     # Un écart sans date est constaté au dernier jour connu des mouvements.
-    reste, valeur_erp, jour = {}, {}, {}
+    reste, valeur_erp, jour, date_dite = {}, {}, {}, set()
     dernier = max((m[0] for m in mouvements), default="")
     for l in ecarts or []:
         code = l["item_code"]
         reste[code] = reste.get(code, 0.0) + float(l["qty"] or 0)
         valeur_erp[code] = max(float(l.get("valeur") or 0), 0.0)
         jour[code] = max(jour.get(code, ""), str(l.get("date") or dernier))
+        if l.get("date"):
+            date_dite.add(code)
+
+    def rang_ecart(*codes):
+        """Un écart daté passe après les ventes de son jour ; sans date, avant les ventes (un seul coût pour l'année)."""
+        return 4 if any(c in date_dite for c in codes) else 2
+
     for c in correspondances or []:
         q_de, q_vers = float(c.get("qty_de") or 0), float(c.get("qty_vers") or 0)
         if q_de <= 1e-9 or q_vers <= 1e-9 or c["de"] == c["vers"]:
@@ -752,14 +765,14 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
             continue
         reste[c["de"]] += fois * q_de
         reste[c["vers"]] -= fois * q_vers
-        poser(max(jour.get(c["de"], ""), jour.get(c["vers"], "")), 2, "declare",
+        poser(max(jour.get(c["de"], ""), jour.get(c["vers"], "")), rang_ecart(c["de"], c["vers"]), "declare",
               {"de": c["de"], "vers": c["vers"], "qty_de": fois * q_de, "qty_vers": fois * q_vers})
     for code in sorted(reste):
         if -reste[code] > 1e-6:
-            poser(jour.get(code), 2, "manquant", {"item_code": code, "qty": -reste[code]})
+            poser(jour.get(code), rang_ecart(code), "manquant", {"item_code": code, "qty": -reste[code]})
     for code in sorted(reste):
         if reste[code] > 1e-6:
-            poser(jour.get(code), 2, "trouve", {"item_code": code, "qty": reste[code]})
+            poser(jour.get(code), rang_ecart(code), "trouve", {"item_code": code, "qty": reste[code]})
 
     pertes = manquants = trouves = 0.0
     n_manquants = n_trouves = 0
@@ -771,7 +784,6 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
             code, q = d["item_code"], float(d["qty"] or 0)
             x = a(code)
             x["cout_sorties"] += sortir(code, q, date, "vente", d, limite=False)
-            x["qty_decouvert"] = max(x["qty_decouvert"], -e(code)["q"])
         elif type_ == "transformation":
             pool = 0.0
             for l in d["lignes"]:
@@ -849,6 +861,8 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     for code in sorted(art):
         x, s = art[code], e(code)
         finale = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"] - x["qty_sortie"]
+        x["qty_mini"] = round(s["mini"], 6)
+        x["qty_decouvert"] = max(-s["mini"], 0.0)
         x["cout_moyen"] = round(s["cmp"], 6) if s["cmp"] is not None else None
         x["qty_finale"] = round(finale, 6)
         x["cout_sorties"] = round(x["cout_sorties"], 3)
@@ -1064,24 +1078,48 @@ def estimer_valeurs(codes: list, lignes: list, prix: dict, groupes: dict) -> dic
     return res
 
 
-def combler(ajouts: dict, lignes: list, valeur_de) -> int:
-    """Ajoute à `ajouts` ({code: {"item_code", "qty", "valeur", "ajout": True}}) ce qui manque aux articles finis en négatif.
+def combler(ajouts: dict, lignes: list, valeur_de, saisies: dict | None = None) -> int:
+    """Ajoute à `ajouts` ({code: {"item_code", "qty", "valeur", "ajout": True}}) ce qui manque aux articles passés en
+    négatif — à une date quelconque de l'année (`qty_decouvert`), sinon en fin d'année (`qty_finale` négative).
 
-    `lignes` : celles de `valoriser`. La quantité ajoutée vaut le coût moyen de l'article s'il en a un, sinon
-    `valeur_de(code)` (la valeur qu'ERPNext lui donne). Rend le nombre d'articles complétés.
+    `lignes` : celles de `valoriser`. La quantité ajoutée prend la valeur unitaire saisie pour l'article dans le stock
+    initial (`saisies` : {article: valeur}), sinon son coût moyen, sinon `valeur_de(code)` (la valeur qu'ERPNext lui
+    donne). Rend le nombre d'articles complétés.
     """
     n = 0
     for l in lignes:
-        manque = -float(l["qty_finale"])
+        manque = float(l["qty_decouvert"]) if l.get("qty_decouvert") is not None else -float(l["qty_finale"])
         if manque <= 1e-6:
             continue
-        valeur = l["cout_moyen"] if (l["cout_moyen"] or 0) > 1e-9 else float(valeur_de(l["item_code"]) or 0)
+        valeur = float((saisies or {}).get(l["item_code"]) or 0)
+        if valeur <= 1e-9:
+            valeur = l["cout_moyen"] if (l.get("cout_moyen") or 0) > 1e-9 else float(valeur_de(l["item_code"]) or 0)
         x = ajouts.setdefault(l["item_code"], {"item_code": l["item_code"], "qty": 0.0, "valeur": 0.0, "ajout": True})
         total = x["qty"] * x["valeur"] + manque * valeur
         x["qty"] = round(x["qty"] + manque, 6)
         x["valeur"] = round(total / x["qty"], 6)
         n += 1
     return n
+
+
+def rendre_retraits(lignes: list, manques: dict) -> tuple:
+    """Là où il manque du stock (`manques` : {article: quantité}), rend d'abord au stock initial ce que le
+    rapprochement lui avait ôté (`retire` positif d'une ligne saisie). Rend (lignes, reste à ajouter par article,
+    {article: quantité rendue})."""
+    reste, rendus, res = dict(manques), {}, []
+    for l in lignes:
+        r, m = float(l.get("retire") or 0), reste.get(l["item_code"], 0.0)
+        if l.get("ajout") or r <= 1e-9 or m <= 1e-9:
+            res.append(l)
+            continue
+        rendu = min(r, m)
+        l = dict(l, retire=round(r - rendu, 6))
+        if l["retire"] <= 1e-9:
+            l.pop("retire")
+        reste[l["item_code"]] = m - rendu
+        rendus[l["item_code"]] = round(rendus.get(l["item_code"], 0.0) + rendu, 6)
+        res.append(l)
+    return res, {c: round(q, 6) for c, q in reste.items() if q > 1e-6}, rendus
 
 
 def absorber_ajouts(lignes: list) -> tuple:
@@ -1121,13 +1159,14 @@ def absorber_ajouts(lignes: list) -> tuple:
             + [rendue(l) for l in ajouts if reste(l) > 1e-9 or not l.get("retire")], info)
 
 
-def rapprocher_initial(lignes: list, finales: list, cible: dict) -> dict:
+def rapprocher_initial(lignes: list, finales: list, cible: dict, marges: list | None = None) -> dict:
     """Ce qu'il faut ôter du stock initial pour que le bilan finisse près des quantités d'ERPNext (`cible` : {article:
     quantité}). `lignes` : le stock initial sans retrait ; `finales` : [{article: quantité finale}] de chaque année de
     la chaîne, calculées sans retrait, la dernière étant celle qu'on rapproche.
 
     Par article : le surplus de la dernière année, borné par ce que le stock initial contient et par la quantité
-    finale de chaque année (rien ne doit finir en négatif). S'il en manque au bilan, la quantité est ajoutée (retrait
+    finale de chaque année (rien ne doit finir en négatif) — et, si `marges` est donné ([{article: `qty_mini`}] de
+    chaque année), par le stock le plus bas de chaque année : rien ne doit passer en négatif à aucune date. S'il en manque au bilan, la quantité est ajoutée (retrait
     négatif). Un article absent du stock initial n'est pas touché : son surplus vient des achats.
     Rend {article: quantité à retirer}."""
     q0 = {}
@@ -1137,7 +1176,7 @@ def rapprocher_initial(lignes: list, finales: list, cible: dict) -> dict:
     for code, q in q0.items():
         ecart = finales[-1].get(code, 0.0) - max(cible.get(code, 0.0), 0.0)
         if ecart > 1e-6:
-            ecart = min([ecart, q] + [max(f.get(code, 0.0), 0.0) for f in finales])
+            ecart = min([ecart, q] + [max(f.get(code, 0.0), 0.0) for f in finales + list(marges or [])])
         if abs(ecart) > 1e-6:
             res[code] = round(ecart, 6)
     return res

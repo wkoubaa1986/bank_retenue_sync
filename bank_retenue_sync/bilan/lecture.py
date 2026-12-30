@@ -876,22 +876,21 @@ def ecarts_inventaire(annee) -> list:
     """L'écart d'inventaire net de l'année par article, tous dépôts confondus (compté − système), d'après les
     corrections d'inventaire d'ERPNext. `valeur` : ce qu'ERPNext a donné à l'unité trouvée en plus. `defectueux` :
     la part de l'écart qui vient du dépôt des articles défectueux (une mise au rebut est un écart négatif là-bas).
-    `date` : le dernier inventaire de l'article dans l'année — le jour où l'écart net est constaté."""
+    `date` : la fin de l'année — tous les écarts d'un article sont réunis et constatés ce jour-là (choix du
+    propriétaire, 30/12/2026)."""
     debut, fin = bornes(annee)
     de_stock = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
     net = {}
     for r in frappe.db.sql("""select i.item_code, i.warehouse, sum(cast(i.quantity_difference as decimal(18,6))) as qty,
-            sum(i.amount_difference) as montant,
-            max(case when abs(cast(i.quantity_difference as decimal(18,6))) > 0.000001 then r.posting_date end) as jour
+            sum(i.amount_difference) as montant
         from `tabStock Reconciliation Item` i join `tabStock Reconciliation` r on r.name = i.parent
         where r.docstatus = 1 and r.purpose = 'Stock Reconciliation' and r.posting_date between %s and %s
         group by i.item_code, i.warehouse""", (debut, fin), as_dict=True):
         if r.item_code not in de_stock:
             continue
-        x = net.setdefault(r.item_code, {"item_code": r.item_code, "qty": 0.0, "montant": 0.0, "defectueux": 0.0, "date": ""})
+        x = net.setdefault(r.item_code, {"item_code": r.item_code, "qty": 0.0, "montant": 0.0, "defectueux": 0.0})
         x["qty"] += flt(r.qty)
         x["montant"] += flt(r.montant)
-        x["date"] = max(x["date"], str(r.jour or ""))
         if est_defectueux(r.warehouse):
             x["defectueux"] += flt(r.qty)
     res = []
@@ -903,7 +902,7 @@ def ecarts_inventaire(annee) -> list:
         if x["qty"] > 1e-6 and valeur <= 1e-9:
             valeur = valeur_erpnext(code, debut)
         res.append({"item_code": code, "qty": round(x["qty"], 6), "valeur": round(valeur, 6), "defectueux": round(x["defectueux"], 6),
-                    "date": x["date"] or str(fin)})
+                    "date": str(fin)})
     return res
 
 
@@ -935,7 +934,7 @@ def _mouvements(annee) -> dict:
                                          presque=correspondances()["sans_ecarts"])
     ecarts = R.retirer_des_ecarts(ecarts_inventaire(annee), inv["retire"])
     for e in ecarts:
-        e["date"] = e.get("date") or str(bornes(annee)[1])
+        e["date"] = str(bornes(annee)[1])
         if e["qty"] > 1e-6 and flt(e.get("valeur")) <= 1e-9:
             e["valeur"] = round(valeur_erpnext(e["item_code"], debut), 6)
     return {"imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
@@ -1047,10 +1046,12 @@ def ajouts_initiaux(depart) -> list:
 
 
 def combler_negatifs(annee, defaire: bool = False) -> dict:
-    """Ajoute au stock initial saisi ce qui manque pour qu'aucun article ne finisse en négatif jusqu'à `annee`.
+    """Complète le stock initial saisi pour qu'aucun article ne passe en négatif, à aucune date, jusqu'à `annee`.
 
+    Là où il manque du stock, on rend d'abord ce que le rapprochement avait ôté (`retire`), puis on ajoute le reste.
     Les ajouts sont rangés à part de l'inventaire saisi (lignes « ajout » de la fiche de l'année de départ) : on les
-    voit, on peut les retirer (`defaire`). Un article sans coût connu prend la valeur d'ERPNext.
+    voit, on peut les retirer (`defaire`). Un ajout prend la valeur unitaire saisie pour l'article, sinon son coût
+    moyen, sinon la valeur d'ERPNext. Le total du stock initial ne change pas (`regles.absorber_ajouts`).
     """
     annee = cint(annee)
     _lignes, origine = stock_initial(annee)
@@ -1067,24 +1068,35 @@ def combler_negatifs(annee, defaire: bool = False) -> dict:
     mouvements = {a: _mouvements(a) for a in range(depart, annee + 1)}
     corr = correspondances()
     debut = bornes(depart)[0]
-    valeurs = {}
+    valeurs, rendus = {}, {}
+    saisies = {l["item_code"]: flt(l["valeur"]) for l in base if flt(l.get("valeur")) > 1e-9}
 
     def valeur_de(code):
         if code not in valeurs:
             valeurs[code] = valeur_erpnext(code, debut)
         return valeurs[code]
 
+    restants = 0
     for _tour in range(12):
-        lignes, trouve = R.absorber_ajouts(base + list(ajouts.values()))[0], 0
+        lignes, manques = R.absorber_ajouts(base + list(ajouts.values()))[0], []
         for a in range(depart, annee + 1):
             v = _valoriser(lignes, mouvements[a], corr)
-            trouve += R.combler(ajouts, v["lignes"], valeur_de)
+            manques = [l for l in v["lignes"] if l["qty_decouvert"] > 1e-6]
+            if manques:                        # l'année la plus ancienne d'abord : les suivantes en dépendent
+                break
             lignes = R.reporter(v["lignes"])
-        if not trouve:
+        restants = len(manques)
+        if not manques:
             break
+        base, reste, rendu = R.rendre_retraits(base, {l["item_code"]: l["qty_decouvert"] for l in manques})
+        for c, q in rendu.items():
+            rendus[c] = round(rendus.get(c, 0.0) + q, 6)
+        R.combler(ajouts, [dict(l, qty_decouvert=reste[l["item_code"]]) for l in manques if l["item_code"] in reste],
+                  valeur_de, saisies)
     enregistrer(depart, stock_initial=base + [ajouts[c] for c in sorted(ajouts)])
     return {"depart": depart, "articles": len(ajouts), "nouveaux": len(ajouts) - avant,
             "valeur": round(sum(x["qty"] * x["valeur"] for x in ajouts.values()), 3),
+            "rendus": {"articles": len(rendus), "qty": round(sum(rendus.values()), 3)}, "restants": restants,
             "sans_valeur": sorted(c for c, x in ajouts.items() if x["valeur"] <= 1e-9)}
 
 
@@ -1139,10 +1151,12 @@ def rapprocher_initial(annee, defaire: bool = False, vise=None, annee_visee=None
             lignes = R.reporter(res[-1]["lignes"])
         return res
 
-    finales = [{l["item_code"]: l["qty_finale"] for l in v["lignes"]} for v in chaine(saisi, annee)]
+    sans = chaine(saisi, annee)
+    finales = [{l["item_code"]: l["qty_finale"] for l in v["lignes"]} for v in sans]
+    marges = [{l["item_code"]: l["qty_mini"] for l in v["lignes"]} for v in sans]     # rien ne doit passer en négatif
     fin = min(getdate(bornes(annee)[1]), getdate())
     cible = quantites_erpnext(fin)
-    plein = R.rapprocher_initial(saisi, finales, cible)
+    plein = R.rapprocher_initial(saisi, finales, cible, marges)
     part, marque = 1.0, {"regle": REGLE_INITIAL_RAPPROCHE, "annee": annee}
     if vise is not None:
         vise, annee_visee = flt(vise), cint(annee_visee or annee)

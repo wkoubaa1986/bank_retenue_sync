@@ -497,7 +497,7 @@ class BilanAnnuel {
       </div>
       <div class="ba-outils">
         <button type="button" class="btn btn-primary btn-sm" data-action="stock-initial">📋 ${sans_initial ? __("Saisir le stock initial") : reporte ? __("Saisir un autre stock initial pour {0}", [this.annee]) : __("Modifier le stock initial")}</button>
-        ${!sans_initial && (t.negatifs || t.sans_valeur) ? `<button type="button" class="btn btn-default btn-sm" data-action="combler">➕ ${__("Combler les négatifs")}</button>` : ""}
+        ${!sans_initial && (t.negatifs || t.sans_valeur || t.decouverts) ? `<button type="button" class="btn btn-default btn-sm" data-action="combler" title="${__("Complète le stock initial pour qu’aucun article ne passe en négatif, à aucune date, sans changer son total.")}">➕ ${__("Combler les négatifs")} (${(t.decouverts || 0)})</button>` : ""}
         ${aj.articles ? `<button type="button" class="btn btn-default btn-sm" data-action="decombler">↩ ${__("Retirer les ajouts")}</button>` : ""}
         ${sans_initial ? "" : `<button type="button" class="btn btn-default btn-sm" data-action="rapprocher" data-defaire="0" data-depart="${d.initial.depart}">🎯 ${d.initial.rapproche ? __("Changer le rapprochement") : __("Rapprocher des quantités d’ERPNext")}</button>`}
         ${!sans_initial && d.initial.rapproche ? `<button type="button" class="btn btn-default btn-sm" data-action="rapprocher" data-defaire="1">↩ ${__("Remettre mon stock initial saisi")}</button>` : ""}
@@ -526,7 +526,7 @@ class BilanAnnuel {
           <button type="button" class="ba-filtre" data-filtre="tous">${__("Tous")} (${t.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="negatif">${__("Stock négatif")} (${t.negatifs})</button>
           <button type="button" class="ba-filtre" data-filtre="sans_valeur">${__("Sortis sans valeur")} (${t.sans_valeur})</button>
-          <button type="button" class="ba-filtre" data-filtre="decouvert" title="${__("Articles facturés en vente avant que leur stock soit connu : à une date de l’année, plus de ventes que de stock initial et d’achats. La vente sort au dernier coût connu, puis prend le prix de l’achat qui la couvre.")}">${__("Vendus sans stock en cours d’année")} (${t.decouverts || 0})</button>
+          <button type="button" class="ba-filtre" data-filtre="decouvert" title="${__("Articles dont le stock passe sous zéro à une date de l’année : plus de ventes, de transformations ou de manquants que de stock initial et d’achats à cette date. La vente sort au dernier coût connu, puis prend le prix de l’achat qui la couvre.")}">${__("En négatif en cours d’année")} (${t.decouverts || 0})</button>
           <button type="button" class="ba-filtre" data-filtre="manquant">${__("Manquants à l’inventaire")} (${ec.manquants.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="trouve">${__("Trouvés en plus")} (${ec.trouves.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="a_verifier">${__("À vérifier")} (${ec.sans_cout.length})</button>
@@ -699,11 +699,13 @@ class BilanAnnuel {
 
   async combler(defaire) {
     const question = defaire ? __("Retirer du stock initial ce qui a été ajouté pour combler les négatifs ?")
-      : __("Ajouter au stock initial ce qui manque aux articles finis en négatif ? Chaque article ajouté prend son coût moyen, ou la valeur d’ERPNext s’il n’en a pas. Le total de votre stock initial ne change pas : la valeur des autres articles baisse un peu, tous du même pourcentage, pour absorber ces ajouts.");
+      : __("Compléter le stock initial pour qu’aucun article ne passe en négatif, à aucune date, jusqu’à {0} ? Là où il manque du stock, ce que le rapprochement avait ôté est d’abord rendu ; le reste est ajouté, à la valeur saisie pour l’article, sinon à son coût moyen, sinon à la valeur d’ERPNext. Le total de votre stock initial ne change pas : la valeur des autres articles baisse un peu, tous du même pourcentage, pour absorber ces ajouts.", [this.annee]);
     frappe.confirm(question, async () => {
       const r = (await frappe.call({ method: BA_API + "combler_negatifs", args: { annee: this.annee, defaire: defaire ? 1 : 0 }, freeze: true })).message;
       frappe.show_alert({ indicator: "green", message: defaire ? __("Ajouts retirés.")
         : __("{0} articles complétés dans le stock initial de {1}, pour {2}.", [r.articles, r.depart, ba_dt(r.valeur)])
+          + ((r.rendus || {}).articles ? " " + __("{0} unités rendues à {1} articles que le rapprochement avait réduits.", [ba_qte(r.rendus.qty), r.rendus.articles]) : "")
+          + (r.restants ? " " + __("{0} articles passent encore en négatif : relancez.", [r.restants]) : "")
           + (r.sans_valeur.length ? " " + __("Sans valeur dans ERPNext : {0}.", [r.sans_valeur.join(", ")]) : "") }, 10);
       this.cache = {};
       this.aller(this.onglet);
@@ -746,7 +748,7 @@ class BilanAnnuel {
     const ecart = d.ecart ? `<div class="ba-facture"><div class="tete"><b>${__("Inventaire")}</b></div><div class="regl"><span></span>
       <span>${d.ecart.qty > 0 ? "+" : "−"} ${ba_qte(Math.abs(d.ecart.qty))}</span><b>${ba_dt(Math.abs(d.ecart.valeur))}</b>
       <span class="text-muted">${d.ecart.qty > 0 ? (d.ecart.a_verifier ? __("trouvés en plus, sans aucun coût : valeur estimée d’après le prix de vente, à vérifier") : __("trouvés en plus : entrés au coût moyen pondéré de l’article, qui ne change pas"))
-        : __("manquants : sortis au coût moyen pondéré de l’article, qui ne change pas")}</span></div></div>` : "";
+        : __("manquants : sortis au coût moyen pondéré de l’article, qui ne change pas")} · ${__("tous les inventaires de l’année réunis, constatés à la fin de l’année")}</span></div></div>` : "";
     const noms = { initial: __("Stock initial"), achat: __("Achat"), vente: __("Ventes"), transformation: __("Transformation"), inventaire: __("Inventaire"),
       regularisation: __("Ventes faites sans stock : coût corrigé au prix de cet achat") };
     const signe = (n, f) => (ba_nul(n) ? "–" : (n > 0 ? "+ " : "− ") + f(Math.abs(n)));

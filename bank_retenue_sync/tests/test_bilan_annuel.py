@@ -429,7 +429,7 @@ class TestStock(unittest.TestCase):
         # 5 manquants pour 2 connus : seule la valeur des 2 part, l'article finit en négatif (à combler)
         v = R.valoriser([{"item_code": "A", "qty": 2, "valeur": 10.0}], [], [], ecarts=[{"item_code": "A", "qty": -5}])
         a = v["lignes"][0]
-        self.assertEqual((a["valeur_ecart"], a["qty_finale"], a["valeur_finale"], a["alertes"]), (-20.0, -3.0, 0.0, ["negatif"]))
+        self.assertEqual((a["valeur_ecart"], a["qty_finale"], a["valeur_finale"], a["alertes"]), (-20.0, -3.0, 0.0, ["negatif", "decouvert"]))
         self.assertEqual(v["totaux"]["manquants"], 20.0)
 
     def test_trouve_sans_cout_prend_la_valeur_erpnext_et_reste_a_verifier(self):
@@ -523,6 +523,51 @@ class TestStock(unittest.TestCase):
         n = R.valoriser([], entrees, sorties, ecarts=ecart, ecarts_comptes=False)
         self.assertEqual(n["lignes"], v["lignes"])
         self.assertEqual((n["totaux"]["manquants"], n["totaux"]["ecarts_hors_resultat"]), (20.0, -20.0))
+
+    def test_ecart_date_passe_apres_les_ventes_du_jour(self):
+        """Son choix : tous les écarts d'un article réunis et sortis à la fin de l'année, après la dernière vente."""
+        v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [],
+                        [{"item_code": "A", "qty": 4, "date": "2025-12-31"}],
+                        ecarts=[{"item_code": "A", "qty": -8, "valeur": 0, "date": "2025-12-31"}], suivre="A")
+        a = v["lignes"][0]
+        self.assertEqual([l["type"] for l in v["journal"]], ["initial", "vente", "inventaire"])
+        # la vente d'abord (4 × 10) ; il ne reste que 6 des 8 manquants : 60 sortent, le stock finit à −2
+        self.assertEqual((a["cout_sorties"], a["valeur_ecart"], a["qty_finale"], a["qty_mini"], a["qty_decouvert"]), (40.0, -60.0, -2.0, -2.0, 2.0))
+        self.assertEqual(a["alertes"], ["negatif", "decouvert"])
+
+    def test_stock_le_plus_bas_de_l_annee(self):
+        v = R.valoriser([{"item_code": "A", "qty": 5, "valeur": 10.0}, {"item_code": "B", "qty": 5, "valeur": 10.0}],
+                        [{"item_code": "A", "qty": 20, "montant": 200.0, "date": "2025-06-01"}],
+                        [{"item_code": "A", "qty": 8, "date": "2025-03-01"}, {"item_code": "A", "qty": 2, "date": "2025-09-01"},
+                         {"item_code": "B", "qty": 2, "date": "2025-03-01"}])
+        a, b = v["lignes"]
+        self.assertEqual((a["qty_mini"], a["qty_decouvert"], a["qty_finale"], a["alertes"]), (-3.0, 3.0, 15.0, ["decouvert"]))
+        self.assertEqual((b["qty_mini"], b["qty_decouvert"], b["alertes"]), (3.0, 0.0, []))
+        self.assertEqual(v["totaux"]["decouverts"], 1)
+        # on complète le stock initial de ce qui a manqué à une date quelconque : plus aucun passage en négatif
+        ajouts = {}
+        self.assertEqual(R.combler(ajouts, v["lignes"], lambda code: 7.0, {"A": 12.0}), 1)
+        self.assertEqual(ajouts, {"A": {"item_code": "A", "qty": 3.0, "valeur": 12.0, "ajout": True}}, "à la valeur saisie pour l'article")
+        w = R.valoriser([{"item_code": "A", "qty": 5, "valeur": 10.0}, {"item_code": "B", "qty": 5, "valeur": 10.0}] + list(ajouts.values()),
+                        [{"item_code": "A", "qty": 20, "montant": 200.0, "date": "2025-06-01"}],
+                        [{"item_code": "A", "qty": 8, "date": "2025-03-01"}, {"item_code": "A", "qty": 2, "date": "2025-09-01"}])
+        self.assertEqual((w["lignes"][0]["qty_mini"], w["totaux"]["decouverts"]), (0.0, 0))
+
+    def test_rendre_les_retraits_avant_d_ajouter(self):
+        """Là où il manque du stock, on rend d'abord ce que le rapprochement avait ôté ; le reste seulement s'ajoute."""
+        lignes = [{"item_code": "A", "qty": 448, "valeur": 11.0, "retire": 304.0}, {"item_code": "B", "qty": 10, "valeur": 5.0, "retire": 4.0},
+                  {"item_code": "C", "qty": 3, "valeur": 2.0}, {"item_code": "D", "qty": 1, "valeur": 9.0, "ajout": True}]
+        res, reste, rendus = R.rendre_retraits(lignes, {"A": 94.0, "B": 6.0, "C": 2.0, "D": 1.0})
+        self.assertEqual([(l["item_code"], l.get("retire")) for l in res], [("A", 210.0), ("B", None), ("C", None), ("D", None)])
+        self.assertEqual((reste, rendus), ({"B": 2.0, "C": 2.0, "D": 1.0}, {"A": 94.0, "B": 4.0}))
+        self.assertEqual(lignes[0]["retire"], 304.0, "la liste d'origine n'est pas touchée")
+
+    def test_rapprochement_borne_par_le_stock_le_plus_bas(self):
+        saisi = [{"item_code": "A", "qty": 100, "valeur": 10}]
+        # fin d'année 80 puis 70 ; ERPNext 10 : surplus 60 — mais en cours d'année le stock est descendu à 25
+        r = R.rapprocher_initial(saisi, [{"A": 80}, {"A": 70}], {"A": 10}, [{"A": 25}, {"A": 40}])
+        self.assertEqual(r, {"A": 25.0})
+        self.assertEqual(R.rapprocher_initial(saisi, [{"A": 80}, {"A": 70}], {"A": 10}), {"A": 60.0})
 
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
