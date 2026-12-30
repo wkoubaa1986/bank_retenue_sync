@@ -632,6 +632,27 @@ class TestStock(unittest.TestCase):
                         [{"item_code": "N", "qty": 2, "date": "2026-03-01"}, {"item_code": "N", "qty": 1, "date": "2026-12-29"}], avances=avances)["lignes"][0]
         self.assertEqual((l["qty_finale"], l["qty_avance"], l["qty_decouvert"]), (-1.0, 1.0, 2.0))
 
+    def test_ecart_de_fin_d_annee_vers_erpnext(self):
+        initial = [{"item_code": "A", "qty": 10, "valeur": 5.0}, {"item_code": "B", "qty": 4, "valeur": 20.0}]
+        ventes = [{"item_code": "A", "qty": 3, "date": "2026-05-01"}]
+        sans = R.valoriser(initial, [], ventes)
+        cible = {"A": 4.0, "B": 6.0, "C": 2.0, "D": -3.0}            # ERPNext : livré sans facture, trouvé, inconnu, négatif
+        ecarts = R.ecarts_vers_cible(sans["lignes"], cible, "2026-12-31")
+        self.assertEqual([(e["item_code"], e["qty"], e["sans_cout"]) for e in ecarts], [("A", -3.0, False), ("B", 2.0, False), ("C", 2.0, True)])
+        v = R.valoriser(initial, [], ventes, ecarts=ecarts)
+        fin = {l["item_code"]: l for l in v["lignes"]}
+        self.assertEqual({c: l["qty_finale"] for c, l in fin.items()}, {"A": 4.0, "B": 6.0, "C": 2.0})
+        # au coût moyen pondéré, qui ne bouge pas
+        self.assertEqual((fin["A"]["cout_moyen"], fin["A"]["valeur_finale"], fin["B"]["cout_moyen"], fin["B"]["valeur_finale"]), (5.0, 20.0, 20.0, 120.0))
+        self.assertEqual((v["totaux"]["manquants"], v["totaux"]["trouves"]), (15.0, 40.0))
+
+    def test_ecart_vers_erpnext_laisse_le_vendu_avant_l_achat(self):
+        avances = {"N": {"qty": 10, "prix": 100.0}}
+        sans = R.valoriser([], [], [{"item_code": "N", "qty": 1, "date": "2026-12-29"}], avances=avances)
+        self.assertEqual(R.ecarts_vers_cible(sans["lignes"], {"N": -1.0}), [])
+        # déjà identique : rien
+        self.assertEqual(R.ecarts_vers_cible([{"item_code": "A", "qty_finale": 5.0, "cout_moyen": 1.0}], {"A": 5.0}), [])
+
     def test_fiche_de_stock_ventes_reunies(self):
         v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
                         [{"item_code": "A", "qty": 1, "date": "2025-01-05", "piece": "F1"}, {"item_code": "A", "qty": 2, "date": "2025-02-05", "piece": "F2"},

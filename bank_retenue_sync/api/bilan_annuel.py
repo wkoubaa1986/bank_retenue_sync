@@ -273,6 +273,15 @@ def compter_trouves(annee, expliques_seuls):
 
 
 @frappe.whitelist()
+def choisir_ecarts(annee, mode):
+    """Le choix du propriétaire pour les écarts d'inventaire de CETTE année : « inventaires » (ceux d'ERPNext),
+    « aucun », ou « erpnext » (un écart de fin d'année qui ramène le bilan aux quantités d'ERPNext). N'écrit rien dans
+    le stock d'ERPNext."""
+    _acces()
+    return L.regler_mode_ecarts(annee, mode)
+
+
+@frappe.whitelist()
 def compter_ecarts(annee, compter):
     """Le choix du propriétaire pour les écarts d'inventaire : les compter (1) — un manquant est une perte, un trouvé
     en plus un gain — ou non (0) : il ne reste que les transformations, prouvées ou qui y ressemblent ; les quantités

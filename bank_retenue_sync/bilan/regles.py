@@ -1324,6 +1324,26 @@ def comparer_quantites(lignes: list, erpnext: dict, fiches: dict | None = None) 
     return {"lignes": res, "totaux": tot}
 
 
+def ecarts_vers_cible(lignes: list, cible: dict, date: str | None = None) -> list:
+    """L'écart de fin d'année qui ramène le stock du bilan aux quantités d'ERPNext (`cible` : {article: quantité}) —
+    choix du propriétaire (30/12/2026) : un écart « à la main », calculé, à la place des inventaires d'ERPNext.
+    `lignes` : le stock de l'année calculé SANS écart d'inventaire. Par article : quantité d'ERPNext − quantité du
+    bilan ; un stock négatif dans ERPNext vise zéro ; un article vendu avant un achat daté de l'année suivante
+    (`qty_avance`) n'est pas touché. Rend [{"item_code", "qty", "valeur": 0.0, "date", "sans_cout"}] — `sans_cout` :
+    trouvé en plus alors que le bilan ne lui connaît aucun coût (à valoriser par l'appelant)."""
+    par = {l["item_code"]: l for l in lignes}
+    res = []
+    for code in sorted(set(par) | set(cible)):
+        l = par.get(code) or {}
+        if float(l.get("qty_avance") or 0) > 1e-6:
+            continue
+        ecart = max(float(cible.get(code) or 0), 0.0) - float(l.get("qty_finale") or 0)
+        if abs(ecart) > 1e-6:
+            res.append({"item_code": code, "qty": round(ecart, 6), "valeur": 0.0, "date": date,
+                        "sans_cout": ecart > 0 and l.get("cout_moyen") is None})
+    return res
+
+
 def reporter(lignes: list) -> list:
     """Le stock final d'une année devient le stock initial de la suivante : quantité finale, au coût moyen.
 

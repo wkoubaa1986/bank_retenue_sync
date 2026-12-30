@@ -59,6 +59,7 @@ class BilanAnnuel {
     this.$root.on("click", '[data-action="decombler"]', () => this.combler(true));
     this.$root.on("click", '[data-action="rapprocher"]', (ev) => this.rapprocher($(ev.currentTarget).attr("data-defaire") === "1", $(ev.currentTarget).attr("data-depart")));
     this.$root.on("click", '[data-action="inventaire"]', (ev) => this.decider_inventaire($(ev.currentTarget).attr("data-piece"), $(ev.currentTarget).attr("data-choix")));
+    this.$root.on("click", '[data-action="choisir-ecarts"]', (ev) => this.choisir_ecarts($(ev.currentTarget).attr("data-mode")));
     this.$root.on("click", '[data-action="compter-ecarts"]', (ev) => this.compter_ecarts($(ev.currentTarget).attr("data-compter") === "1"));
     this.$root.on("click", '[data-action="compter-trouves"]', (ev) => this.compter_trouves($(ev.currentTarget).attr("data-expliques") === "1"));
     this.$root.on("click", '[data-action="vient-de"]', (ev) => this.declarer_transformation($(ev.currentTarget).attr("data-article")));
@@ -512,6 +513,15 @@ class BilanAnnuel {
       ${d.initial.rapproche ? `<div class="ba-note">🎯 ${__("Stock initial de {0} recomposé pour que le bilan finisse {1} près des quantités d’ERPNext : {2} unités en moins sur {3} articles ({4} au coût saisi). Sa valeur totale ne change pas ({5}) : le coût de chaque article qui reste monte de {6} %. Votre saisie est gardée : « Remettre mon stock initial saisi » la rend telle quelle.", [d.initial.depart, d.initial.rapproche, ba_qte(aj.retire_qty), aj.retire_articles, ba_dt(aj.retire_valeur), ba_dt(aj.saisi), String(Math.round(((aj.coefficient || 1) - 1) * 1000) / 10).replace(".", ",")])}
         ${(d.initial.rapproche_detail || {}).vise ? `<b>${__("Vous avez visé un stock final {0} de {1} : {2} % du rapprochement sont appliqués.", [d.initial.rapproche_detail.annee_visee, ba_dt(d.initial.rapproche_detail.vise), String(Math.round(d.initial.rapproche_detail.part * 1000) / 10).replace(".", ",")])}</b>` : ""}</div>` : ""}
       ${aj.articles && !d.initial.rapproche ? `<div class="ba-note">➕ ${__("Pour qu’aucun article ne finisse en négatif, {0} articles ont été ajoutés au stock initial de {1}, pour {2}. Le total de votre inventaire ne change pas ({3}) : la valeur de chaque article saisi baisse de {4} % pour absorber ces ajouts. « Retirer les ajouts » remet tout comme avant.", [aj.articles, d.initial.depart, ba_dt(aj.valeur), ba_dt(aj.saisi), String(Math.round((aj.taux || 0) * 100000) / 1000).replace(".", ",")])}</div>` : ""}
+      <div class="ba-outils" style="align-items:center;flex-wrap:wrap;gap:6px">
+        <span title="${__("Ce choix ne vaut que pour l’année affichée. Les transformations restent à leur date dans les trois cas.")}"><b>${__("Écarts d’inventaire de {0}", [this.annee])}</b> :</span>
+        ${[["inventaires", __("Inventaires d’ERPNext"), __("Les écarts des inventaires faits dans ERPNext cette année, réunis par article et constatés en fin d’année.")],
+           ["aucun", __("Aucun"), __("Aucun écart d’inventaire cette année, ni en quantité ni en valeur.")],
+           ["erpnext", __("Finir aux quantités d’ERPNext"), __("Un seul écart par article en fin d’année, calculé : le stock du bilan finit l’année aux quantités d’ERPNext.")]]
+          .map(([m, nom, aide]) => `<button type="button" class="btn btn-xs ${(ec.mode || "inventaires") === m ? "btn-primary" : "btn-default"}" ${(ec.mode || "inventaires") === m ? "disabled" : `data-action="choisir-ecarts" data-mode="${m}"`} title="${aide}">${nom}</button>`).join("")}
+      </div>
+      ${ec.mode === "erpnext" ? `<div class="ba-note">🎯 ${__("{0} finit aux quantités d’ERPNext : à la place des inventaires, un seul écart par article est constaté en fin d’année, au coût moyen pondéré — {1} articles en trop au bilan sortent pour {2}, {3} articles qui lui manquaient entrent pour {4}.", [this.annee, ec.manquants.articles, ba_dt(ec.manquants.valeur), ec.trouves.articles, ba_dt(ec.trouves.valeur)])}</div>` : ""}
+      ${ec.mode === "aucun" ? `<div class="ba-note">🚫 ${__("Aucun écart d’inventaire n’est compté en {0} : les quantités ne suivent pas les inventaires de cette année.", [this.annee])}</div>` : ""}
       <div class="ba-note">${__("Stock calculé d’après les factures, pas un inventaire : entrées = factures d’achat, sorties = factures de vente.")}
         ${__("{0} lignes d’articles et {1} lignes d’ensembles sorties par leurs composants", [s.lignes_stock, s.lignes_ensemble])}${sources ? ` (${sources})` : ""}.
         ${s.sans_composition.length ? `<b>${__("{0} lignes d’ensemble sans composition connue.", [s.sans_composition.length])}</b>` : ""}</div>
@@ -663,6 +673,20 @@ class BilanAnnuel {
     };
     if (compter) return suite();
     frappe.confirm(__("Ne plus compter les écarts d’inventaire ? Il ne restera que les transformations (prouvées, ou qui y ressemblent). Les quantités suivront toujours l’inventaire, mais la valeur ne bougera plus : ni perte pour un manquant, ni gain pour un trouvé en plus. Cela vaut pour toutes les années et se défait d’un clic."), suite);
+  }
+
+  // Les écarts d'inventaire de l'année affichée : ceux d'ERPNext, aucun, ou un écart de fin d'année vers ERPNext.
+  choisir_ecarts(mode) {
+    const questions = {
+      inventaires: __("Reprendre pour {0} les écarts des inventaires d’ERPNext ? Ils sont réunis par article et constatés en fin d’année, au coût moyen pondéré.", [this.annee]),
+      aucun: __("Ne compter aucun écart d’inventaire en {0} ? Les quantités ne suivront plus les inventaires de cette année ; les transformations restent à leur date. Des articles peuvent alors passer en négatif : le bouton « Combler les négatifs » complète le stock initial sans changer son total.", [this.annee]),
+      erpnext: __("Finir {0} aux quantités d’ERPNext ? Un seul écart par article est constaté en fin d’année, à la place des inventaires : ce que le bilan a en trop sort au coût moyen pondéré, ce qui lui manque entre à ce coût. Le stock final baisse de la valeur de ce qui a été livré sans facture.", [this.annee]),
+    };
+    frappe.confirm(questions[mode] + " " + __("Ce choix ne vaut que pour {0} et se change d’un clic.", [this.annee]), async () => {
+      await frappe.call({ method: BA_API + "choisir_ecarts", args: { annee: this.annee, mode }, freeze: true });
+      this.cache = {};
+      this.aller(this.onglet);
+    });
   }
 
   compter_trouves(expliques) {

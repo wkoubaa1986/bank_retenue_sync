@@ -76,6 +76,30 @@ REGLE_SANS_ECARTS = "sans_ecarts"
 REGLE_INITIAL_RAPPROCHE = "initial_rapproche"    # la marque d'un stock initial rapproché d'ERPNext, avec son année
 
 
+REGLE_MODE_ECARTS = "mode_ecarts"
+MODES_ECARTS = ("inventaires", "aucun", "erpnext")
+
+
+def mode_ecarts(annee) -> str:
+    """D'où viennent les écarts d'inventaire de l'année (choix du propriétaire, année par année, 30/12/2026) :
+    « inventaires » — ceux des inventaires d'ERPNext, réunis en fin d'année (défaut) ; « aucun » — pas d'écart du
+    tout, ni en quantité ni en valeur ; « erpnext » — un seul écart de fin d'année, calculé, qui ramène le stock du
+    bilan aux quantités d'ERPNext. Les transformations restent à leur date dans les trois cas."""
+    c = next((c for c in reglages(annee)["transformations"] if c.get("regle") == REGLE_MODE_ECARTS), None)
+    return c["mode"] if c and c.get("mode") in MODES_ECARTS else MODES_ECARTS[0]
+
+
+def regler_mode_ecarts(annee, mode) -> str:
+    """Range le choix dans la fiche de l'année (une ligne « regle ») ; il ne vaut que pour elle."""
+    if mode not in MODES_ECARTS:
+        frappe.throw("Choix inconnu pour les écarts d'inventaire.")
+    liste = [c for c in reglages(annee)["transformations"] if c.get("regle") != REGLE_MODE_ECARTS]
+    if mode != MODES_ECARTS[0]:
+        liste.append({"regle": REGLE_MODE_ECARTS, "mode": mode})
+    enregistrer(annee, transformations=liste)
+    return mode
+
+
 def choix_inventaires() -> dict:
     """Ce que le propriétaire a dit des inventaires qui ressemblent à une transformation : {pièce: "transformation" |
     "ecart"} (lignes « inventaire » des fiches, toutes années confondues)."""
@@ -945,8 +969,10 @@ def stock_defectueux(annee) -> dict:
     return res
 
 
-def _mouvements(annee) -> dict:
-    """Les factures d'import, les entrées, les sorties, les transformations et les écarts d'inventaire d'une année."""
+def _mouvements(annee, mode: str | None = None) -> dict:
+    """Les factures d'import, les entrées, les sorties, les transformations et les écarts d'inventaire d'une année.
+    `mode` : pour calculer avec un autre choix d'écarts que celui de la fiche (`mode_ecarts`)."""
+    mode = mode or mode_ecarts(annee)
     imp = imports(annee)
     groupes = dict(frappe.db.sql("select name, item_group from `tabItem`"))
     debut = bornes(annee)[0]
@@ -954,11 +980,16 @@ def _mouvements(annee) -> dict:
     inv = R.transformations_d_inventaire(inventaires(annee), recettes(), groupes, choix_inventaires(),
                                          presque=correspondances()["sans_ecarts"])
     ecarts = R.retirer_des_ecarts(ecarts_inventaire(annee), inv["retire"])
+    if mode != "inventaires":
+        ecarts = []                 # aucun écart, ou un seul, calculé en fin d'année (`_valoriser`)
     for e in ecarts:
         e["date"] = str(bornes(annee)[1])
         if e["qty"] > 1e-6 and flt(e.get("valeur")) <= 1e-9:
             e["valeur"] = round(valeur_erpnext(e["item_code"], debut), 6)
-    return {"imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
+    plus = {"mode_ecarts": mode, "annee": cint(annee)}
+    if mode == "erpnext":
+        plus["cible"] = quantites_erpnext(min(getdate(bornes(annee)[1]), getdate()))
+    return {**plus, "imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
             "transformations": transformations(annee) + inv["pieces"], "ecarts": ecarts, "inventaires": inv,
             "prix": prix_de_vente(annee), "groupes": groupes, "avances": achats_avances(annee)}
 
@@ -995,11 +1026,24 @@ def _valoriser(lignes, m: dict, corr: dict, suivre: str | None = None) -> dict:
                            corr["liste"], corr["valeurs"], gains=not corr.get("expliques_seuls"),
                            ecarts_comptes=not corr.get("sans_ecarts"), suivre=suivre, avances=m.get("avances"))
 
-    v = passer(m["ecarts"])
+    ecarts = m["ecarts"]
+    if m.get("cible") is not None:
+        # Un seul écart, en fin d'année : ce qui sépare le stock du bilan (calculé sans écart) de celui d'ERPNext.
+        debut, fin = bornes(m["annee"])
+        ecarts = R.ecarts_vers_cible(passer([])["lignes"], m["cible"], fin)
+        connues = getattr(frappe.local, "brs_bilan_valeurs", None)
+        if connues is None:
+            connues = frappe.local.brs_bilan_valeurs = {}
+        for e in ecarts:
+            if e["sans_cout"]:
+                if (e["item_code"], debut) not in connues:
+                    connues[(e["item_code"], debut)] = round(valeur_erpnext(e["item_code"], debut), 6)
+                e["valeur"] = connues[(e["item_code"], debut)]
+    v = passer(ecarts)
     est = R.estimer_valeurs([x["item_code"] for x in v["sans_cout"]], v["lignes"], m.get("prix") or {}, m.get("groupes") or {})
     if est:
-        erpnext = {e["item_code"]: e["valeur"] for e in m["ecarts"]}
-        v = passer([dict(e, valeur=est[e["item_code"]]["valeur"]) if e["item_code"] in est else e for e in m["ecarts"]])
+        erpnext = {e["item_code"]: e["valeur"] for e in ecarts}
+        v = passer([dict(e, valeur=est[e["item_code"]]["valeur"]) if e["item_code"] in est else e for e in ecarts])
         for x in v["sans_cout"]:
             if x["item_code"] in est:
                 x["estimation"] = dict(est[x["item_code"]], erpnext=erpnext.get(x["item_code"], 0.0))
@@ -1209,15 +1253,18 @@ def rapprocher_initial(annee, defaire: bool = False, vise=None, annee_visee=None
         return {"depart": depart, "defait": True}
     corr = correspondances()
     mouvements = {a: _mouvements(a) for a in range(depart, annee + 1)}
+    # Une année alignée sur ERPNext en fin d'année finit toujours à ses quantités : le surplus à retirer du stock
+    # initial se mesure sans cet alignement.
+    mesure = {a: (_mouvements(a, "aucun") if m["mode_ecarts"] == "erpnext" else m) for a, m in mouvements.items()}
 
-    def chaine(liste, jusqu):
+    def chaine(liste, jusqu, mv=None):
         lignes, res = R.absorber_ajouts(liste)[0], []
         for a in range(depart, jusqu + 1):
-            res.append(_valoriser(lignes, mouvements[a], corr))
+            res.append(_valoriser(lignes, (mv or mouvements)[a], corr))
             lignes = R.reporter(res[-1]["lignes"])
         return res
 
-    sans = chaine(saisi, annee)
+    sans = chaine(saisi, annee, mesure)
     finales = [{l["item_code"]: l["qty_finale"] for l in v["lignes"]} for v in sans]
     marges = [{l["item_code"]: l["qty_mini"] for l in v["lignes"]} for v in sans]     # rien ne doit passer en négatif
     fin = min(getdate(bornes(annee)[1]), getdate())
@@ -1310,6 +1357,7 @@ def stock(annee, article: str | None = None) -> dict:
         "trouves": {"articles": v["totaux"]["articles_trouves"], "valeur": v["totaux"]["trouves"]},
         "expliques_seuls": bool(corr.get("expliques_seuls")),
         "sans_ecarts": bool(corr.get("sans_ecarts")),
+        "mode": m["mode_ecarts"],
         "gardes": {"articles": v["totaux"]["articles_manquants_gardes"], "valeur": v["totaux"]["manquants_gardes"]},
         "perdus": {"articles": v["totaux"]["articles_perdus"], "valeur": round(sum(x["montant"] for x in v["perdus"]), 3),
                    "lignes": sorted(({**x, "nom": nom(x["item_code"])} for x in v["perdus"]), key=lambda x: -x["montant"])[:200]},
