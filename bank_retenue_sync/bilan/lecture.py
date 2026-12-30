@@ -875,20 +875,23 @@ def est_defectueux(depot) -> bool:
 def ecarts_inventaire(annee) -> list:
     """L'écart d'inventaire net de l'année par article, tous dépôts confondus (compté − système), d'après les
     corrections d'inventaire d'ERPNext. `valeur` : ce qu'ERPNext a donné à l'unité trouvée en plus. `defectueux` :
-    la part de l'écart qui vient du dépôt des articles défectueux (une mise au rebut est un écart négatif là-bas)."""
+    la part de l'écart qui vient du dépôt des articles défectueux (une mise au rebut est un écart négatif là-bas).
+    `date` : le dernier inventaire de l'article dans l'année — le jour où l'écart net est constaté."""
     debut, fin = bornes(annee)
     de_stock = set(frappe.get_all("Item", filters={"is_stock_item": 1}, pluck="name"))
     net = {}
     for r in frappe.db.sql("""select i.item_code, i.warehouse, sum(cast(i.quantity_difference as decimal(18,6))) as qty,
-            sum(i.amount_difference) as montant
+            sum(i.amount_difference) as montant,
+            max(case when abs(cast(i.quantity_difference as decimal(18,6))) > 0.000001 then r.posting_date end) as jour
         from `tabStock Reconciliation Item` i join `tabStock Reconciliation` r on r.name = i.parent
         where r.docstatus = 1 and r.purpose = 'Stock Reconciliation' and r.posting_date between %s and %s
         group by i.item_code, i.warehouse""", (debut, fin), as_dict=True):
         if r.item_code not in de_stock:
             continue
-        x = net.setdefault(r.item_code, {"item_code": r.item_code, "qty": 0.0, "montant": 0.0, "defectueux": 0.0})
+        x = net.setdefault(r.item_code, {"item_code": r.item_code, "qty": 0.0, "montant": 0.0, "defectueux": 0.0, "date": ""})
         x["qty"] += flt(r.qty)
         x["montant"] += flt(r.montant)
+        x["date"] = max(x["date"], str(r.jour or ""))
         if est_defectueux(r.warehouse):
             x["defectueux"] += flt(r.qty)
     res = []
@@ -899,7 +902,8 @@ def ecarts_inventaire(annee) -> list:
         valeur = x["montant"] / x["qty"] if x["qty"] > 1e-6 and x["montant"] > 1e-9 else 0.0
         if x["qty"] > 1e-6 and valeur <= 1e-9:
             valeur = valeur_erpnext(code, debut)
-        res.append({"item_code": code, "qty": round(x["qty"], 6), "valeur": round(valeur, 6), "defectueux": round(x["defectueux"], 6)})
+        res.append({"item_code": code, "qty": round(x["qty"], 6), "valeur": round(valeur, 6), "defectueux": round(x["defectueux"], 6),
+                    "date": x["date"] or str(fin)})
     return res
 
 
@@ -931,6 +935,7 @@ def _mouvements(annee) -> dict:
                                          presque=correspondances()["sans_ecarts"])
     ecarts = R.retirer_des_ecarts(ecarts_inventaire(annee), inv["retire"])
     for e in ecarts:
+        e["date"] = e.get("date") or str(bornes(annee)[1])
         if e["qty"] > 1e-6 and flt(e.get("valeur")) <= 1e-9:
             e["valeur"] = round(valeur_erpnext(e["item_code"], debut), 6)
     return {"imports": imp, "entrees": entrees(annee, {i["facture"]: i["coefficient"] for i in imp}), "sorties": sorties(annee),
@@ -961,14 +966,14 @@ def prix_de_vente(annee) -> dict:
     return prix
 
 
-def _valoriser(lignes, m: dict, corr: dict) -> dict:
+def _valoriser(lignes, m: dict, corr: dict, suivre: str | None = None) -> dict:
     """`regles.valoriser` sur les mouvements d'une année. Un article trouvé en plus sans aucun coût prend une valeur
     estimée d'après son prix de vente (`regles.estimer_valeurs`) plutôt que celle d'ERPNext, souvent sans rapport
     avec ce prix : d'où un second passage, une fois les coûts des autres articles connus."""
     def passer(ecarts):
         return R.valoriser(lignes, m["entrees"]["lignes"], m["sorties"]["lignes"], m["transformations"], ecarts,
                            corr["liste"], corr["valeurs"], gains=not corr.get("expliques_seuls"),
-                           ecarts_comptes=not corr.get("sans_ecarts"))
+                           ecarts_comptes=not corr.get("sans_ecarts"), suivre=suivre)
 
     v = passer(m["ecarts"])
     est = R.estimer_valeurs([x["item_code"] for x in v["sans_cout"]], v["lignes"], m.get("prix") or {}, m.get("groupes") or {})
@@ -1180,7 +1185,7 @@ def stock(annee, article: str | None = None) -> dict:
     m = _mouvements(annee)
     imp, e, s, tr, ec = m["imports"], m["entrees"], m["sorties"], m["transformations"], m["ecarts"]
     corr = correspondances()
-    v = _valoriser(initial, m, corr)
+    v = _valoriser(initial, m, corr, suivre=article)
     defect = stock_defectueux(annee)
     inv = m["inventaires"]
     codes = ([l["item_code"] for l in v["lignes"]] + [c for x in corr["liste"] for c in (x["de"], x["vers"])] + list(defect)
@@ -1265,6 +1270,8 @@ def stock(annee, article: str | None = None) -> dict:
     }
     if article:
         resultat["detail"] = {
+            "evolution": R.resumer_journal(v["journal"]),
+            "ligne": par.get(article),
             "transformations": [{"date": t["date"], "piece": t["piece"], "type": t["type"], "qty": round(l["qty"], 3)}
                                 for t in tr for l in t["lignes"] if l["item_code"] == article],
             "ajout": next(({"qty": l["qty"], "valeur": l["valeur"], "annee": origine["depart"]} for l in ajouts if l["item_code"] == article), None),

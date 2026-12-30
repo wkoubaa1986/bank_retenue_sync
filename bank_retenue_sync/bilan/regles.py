@@ -589,102 +589,157 @@ def composants(qty: float, composition: list, pour: float = 1.0) -> list:
 
 def valoriser(initial: list, entrees: list, sorties: list, transformations: list | None = None,
               ecarts: list | None = None, correspondances: list | None = None, valeurs: dict | None = None,
-              gains: bool = True, ecarts_comptes: bool = True) -> dict:
-    """Le stock d'après les factures, article par article.
+              gains: bool = True, ecarts_comptes: bool = True, suivre: str | None = None) -> dict:
+    """Le stock d'après les factures, article par article, au coût moyen pondéré (CMP) suivi dans l'ordre des dates.
 
-    `initial` : [{"item_code", "qty", "valeur" (unitaire)}] ; `entrees` : [{"item_code", "qty", "montant"}] (lignes de
-    factures d'achat, montant HT déjà ajusté) ; `sorties` : [{"item_code", "qty"}] (lignes de factures de vente,
-    ensembles déjà éclatés).
+    `initial` : [{"item_code", "qty", "valeur" (unitaire)}] ; `entrees` : [{"item_code", "qty", "montant", "date"}]
+    (lignes de factures d'achat, montant HT déjà ajusté) ; `sorties` : [{"item_code", "qty", "date"}] (lignes de
+    factures de vente, ensembles déjà éclatés).
 
-    `transformations` : [{"lignes": [{"item_code", "qty", "poids"}]}] — un article consommé (qty < 0) quitte le stock
-    à son coût d'avant transformation, dans la limite de ce qu'il y a ; cette valeur passe aux articles produits
-    (qty > 0), répartie selon leur `poids` (la valeur qu'ERPNext leur a donnée, sinon la quantité). Une transformation
-    ne crée donc jamais de valeur ; ce qui est consommé sans rien produire est une perte (`totaux["pertes"]`).
+    Règle du propriétaire (30/12/2026) : à chaque entrée,
+        CMP = (stock avant l'entrée × son coût + quantité achetée × prix d'achat) ÷ quantité totale ;
+    chaque vente sort au CMP du jour (`cout_sorties`), le stock final vaut ce qui reste, au dernier CMP
+    (`cout_moyen`). Le même jour : les achats d'abord, puis les transformations, les inventaires, les ventes. Des
+    lignes sans date sont rangées dans ce même ordre : tous les achats comptent alors avant toutes les ventes (un seul
+    coût moyen pour l'année).
 
-    `ecarts` : [{"item_code", "qty", "valeur"}] — l'écart d'inventaire net de l'année par article (compté − système),
-    `valeur` = ce qu'ERPNext donne à l'unité. `correspondances` : [{"de", "qty_de", "vers", "qty_vers"}] — ce que le
-    propriétaire a déclaré (« avec 1 bidon on fait 25 litres ») : tant que `de` manque et que `vers` est trouvé en
-    plus, l'écart est une transformation, la valeur du manquant passe au trouvé. Le reste des écarts :
-    - manquant : sort à son coût, c'est une perte (`totaux["manquants"]`) ;
-    - trouvé en plus : entre au coût moyen de l'article, c'est un gain (`totaux["trouves"]`) ; un article qui n'a
+    Vente sans stock (plus de factures de vente que de stock connu à cette date) : elle sort au dernier coût connu ;
+    l'entrée suivante la couvre, et les unités qu'elle couvre prennent alors le prix de cette entrée (la différence
+    corrige `cout_sorties`) — ce qui reste à découvert attend l'entrée d'après. L'article est signalé (alerte « decouvert », `qty_decouvert` : le plus grand
+    découvert de l'année).
+
+    `transformations` : [{"date", "lignes": [{"item_code", "qty", "poids"}]}] — un article consommé (qty < 0) quitte
+    le stock au CMP du jour, dans la limite de ce qu'il y a ; cette valeur passe aux articles produits (qty > 0),
+    répartie selon leur `poids` (la valeur qu'ERPNext leur a donnée, sinon la quantité) : elle entre dans leur CMP
+    comme un achat. Une transformation ne crée donc jamais de valeur ; ce qui est consommé sans rien produire est une
+    perte (`totaux["pertes"]`).
+
+    `ecarts` : [{"item_code", "qty", "valeur", "date"}] — l'écart d'inventaire net de l'année par article (compté −
+    système), `valeur` = ce qu'ERPNext donne à l'unité, `date` = le jour où il est constaté (le dernier inventaire de
+    l'article). `correspondances` : [{"de", "qty_de", "vers", "qty_vers"}] — ce que le propriétaire a déclaré (« avec
+    1 bidon on fait 25 litres ») : tant que `de` manque et que `vers` est trouvé en plus, l'écart est une
+    transformation, la valeur du manquant passe au trouvé. Le reste des écarts :
+    - manquant : sort au CMP du jour, c'est une perte (`totaux["manquants"]`) ;
+    - trouvé en plus : entre au CMP de l'article, c'est un gain (`totaux["trouves"]`) ; un article qui n'a
       aucun coût (une machine montée, jamais achetée) prend la valeur que le propriétaire lui a fixée (`valeurs` :
       {article: valeur unitaire}), sinon celle d'ERPNext — il est alors signalé (alerte « a_verifier », liste
       `sans_cout`) tant qu'on n'a dit ni d'où il vient ni ce qu'il vaut.
 
     `gains` faux (choix du propriétaire : « ne compter un article trouvé en plus que s'il est expliqué ») : ce qu'une
     correspondance n'explique pas et dont il n'a pas fixé la valeur entre en QUANTITÉ seulement, sans valeur. Aucun
-    gain n'est donc montré à l'inventaire ; il apparaît à la vente (l'article coûte moins cher à l'unité). Ce qui
-    n'est pas compté est rendu à part (`non_comptes`, `totaux["trouves_non_comptes"]`).
+    gain n'est donc montré à l'inventaire ; il apparaît aux ventes suivantes (l'article coûte moins cher à l'unité).
+    Ce qui n'est pas compté est rendu à part (`non_comptes`, `totaux["trouves_non_comptes"]`).
 
     `ecarts_comptes` faux (choix du propriétaire : « ne pas compter les écarts d'inventaire ») : les QUANTITÉS suivent
     toujours l'inventaire, la VALEUR ne bouge plus. Un manquant sort en quantité et sa valeur reste sur ce qui reste
     de l'article (`manquants_gardes`) ; un trouvé en plus entre sans valeur, comme avec `gains` faux. Ni perte ni gain
-    au jour de l'inventaire : l'effet se voit à la vente. Seule exception : un article dont il ne reste RIEN — sa
-    valeur n'a plus rien pour la porter, elle sort quand même (`totaux["manquants"]`, liste `perdus`). Ce que les
-    correspondances expliquent et les valeurs qu'il a fixées comptent toujours.
+    au jour de l'inventaire : l'effet se voit aux ventes suivantes. Seule exception : un article dont il ne reste
+    RIEN — sa valeur n'a plus rien pour la porter, elle sort quand même (`totaux["manquants"]`, liste `perdus`). Ce
+    que les correspondances expliquent et les valeurs qu'il a fixées comptent toujours.
 
-    Coût moyen de l'année = valeur (initiale + achats + transformations + écarts) / quantité de même.
+    `suivre` : un article dont on veut la fiche de stock (`journal` : chaque mouvement, le stock et le CMP après lui).
     """
-    art = {}
+    art, etat, journal = {}, {}, []
 
     def a(code):
         return art.setdefault(code, {"item_code": code, "qty_initiale": 0.0, "valeur_initiale": 0.0, "qty_entree": 0.0,
                                      "valeur_entree": 0.0, "qty_sortie": 0.0, "qty_transfo": 0.0, "valeur_transfo": 0.0,
-                                     "qty_ecart": 0.0, "valeur_ecart": 0.0})
+                                     "qty_ecart": 0.0, "valeur_ecart": 0.0, "cout_sorties": 0.0, "qty_decouvert": 0.0})
+
+    def e(code):
+        """Où en est l'article : quantité, valeur, dernier coût moyen connu (None : il n'a jamais eu de coût)."""
+        return etat.setdefault(code, {"q": 0.0, "v": 0.0, "cmp": None})
+
+    def noter(code, date, type_, qty, valeur, source=None):
+        if code != suivre:
+            return
+        s = e(code)
+        source = source or {}
+        journal.append({"date": date or None, "type": type_, "qty": round(qty, 6), "valeur": round(valeur, 3),
+                        "prix": round(abs(valeur / qty), 6) if abs(qty) > 1e-9 else None, "stock": round(s["q"], 6),
+                        "cmp": round(s["cmp"], 6) if s["cmp"] is not None else None, "valeur_stock": round(s["v"], 3),
+                        **{k: source[k] for k in ("piece", "numero", "tiers", "ensemble") if source.get(k)}})
+
+    def entrer(code, qty, valeur, date, type_, source=None):
+        """Une entrée et sa valeur : le CMP devient (valeur d'avant + valeur entrée) ÷ quantité totale. Si l'article
+        était à découvert, l'entrée le couvre d'abord : ce qui était vendu sans stock prend son prix."""
+        s, x = e(code), a(code)
+        if qty > 1e-9 and s["q"] < -1e-9:
+            prix = valeur / qty
+            couvert = min(-s["q"], qty)                 # les unités vendues sans stock que cette entrée couvre
+            provisoire = s["v"] * couvert / s["q"]      # ce qu'elles avaient coûté en attendant (v et q négatifs)
+            regul = couvert * prix - provisoire
+            s["v"] += valeur - regul
+            s["q"] += qty
+            if abs(s["q"]) <= 1e-9:
+                s["q"], s["v"] = 0.0, 0.0
+            if s["q"] > -1e-9 or prix > 1e-9:           # encore à découvert après une entrée sans valeur : coût gardé
+                s["cmp"] = prix
+            noter(code, date, type_, qty, valeur, source)
+            if abs(regul) > 1e-9:
+                x["cout_sorties"] += regul
+                noter(code, date, "regularisation", 0.0, -regul, source)
+            return
+        s["q"] += qty
+        s["v"] += valeur
+        if s["q"] > 1e-9:
+            s["cmp"] = max(s["v"], 0.0) / s["q"]
+        noter(code, date, type_, qty, valeur, source)
+
+    def sortir(code, qty, date, type_, source=None, limite=True):
+        """`qty` unités quittent le stock au CMP du jour ; `limite` : seulement pour ce qu'il y a (transformation,
+        inventaire). Rend la valeur sortie."""
+        s = e(code)
+        cout = s["cmp"] or 0.0
+        v = (min(qty, max(s["q"], 0.0)) if limite else qty) * cout
+        s["q"] -= qty
+        s["v"] -= v
+        if abs(s["q"]) <= 1e-9:
+            s["q"] = 0.0
+            if not limite:
+                s["v"] = 0.0
+        noter(code, date, type_, -qty, -v, source)
+        return v
 
     for l in initial:
-        x = a(l["item_code"])
-        x["qty_initiale"] += float(l["qty"] or 0)
-        x["valeur_initiale"] += float(l["qty"] or 0) * float(l["valeur"] or 0)
+        x, s = a(l["item_code"]), e(l["item_code"])
+        q, v = float(l["qty"] or 0), float(l["qty"] or 0) * float(l["valeur"] or 0)
+        x["qty_initiale"] += q
+        x["valeur_initiale"] += v
+        s["q"] += q
+        s["v"] += v
+    for code, s in etat.items():
+        if s["q"] > 1e-9:
+            s["cmp"] = max(s["v"], 0.0) / s["q"]
+    if suivre in etat:
+        noter(suivre, None, "initial", etat[suivre]["q"], etat[suivre]["v"])
+
+    # Les mouvements dans l'ordre des dates ; le même jour : achats, transformations, inventaires, ventes.
+    mouvements = []
+
+    def poser(date, rang, type_, donnees):
+        mouvements.append((str(date or ""), rang, len(mouvements), type_, donnees))
+
     for l in entrees:
         x = a(l["item_code"])
         x["qty_entree"] += float(l["qty"] or 0)
         x["valeur_entree"] += float(l["montant"] or 0)
+        poser(l.get("date"), 0, "achat", l)
     for l in sorties:
         a(l["item_code"])["qty_sortie"] += float(l["qty"] or 0)
-
-    consomme = {}
-
-    def retirer(code, q):
-        """La valeur de `q` unités qui quittent le stock : au coût d'avant transformation, limité à ce qu'il y a."""
-        x = a(code)
-        dispo = x["qty_initiale"] + x["qty_entree"]
-        cout = (x["valeur_initiale"] + x["valeur_entree"]) / dispo if dispo > 1e-9 else 0.0
-        deja = consomme.get(code, 0.0)
-        consomme[code] = deja + q
-        return min(q, max(dispo - deja, 0.0)) * cout
-
-    pertes = 0.0
+        poser(l.get("date"), 3, "vente", l)
     for t in transformations or []:
-        pool = 0.0
-        for l in t["lignes"]:
-            q = -float(l["qty"] or 0)
-            if q <= 1e-9:
-                continue
-            v = retirer(l["item_code"], q)
-            x = a(l["item_code"])
-            x["qty_transfo"] -= q
-            x["valeur_transfo"] -= v
-            pool += v
-        produits = [l for l in t["lignes"] if float(l["qty"] or 0) > 1e-9]
-        poids = [max(float(l.get("poids") or 0), 0.0) for l in produits]
-        if produits and sum(poids) <= 1e-9:
-            poids = [float(l["qty"]) for l in produits]
-        total = sum(poids)
-        for l, w in zip(produits, poids):
-            x = a(l["item_code"])
-            x["qty_transfo"] += float(l["qty"])
-            x["valeur_transfo"] += pool * w / total if total > 1e-9 else 0.0
-        if not produits:
-            pertes += pool
+        poser(t.get("date"), 1, "transformation", t)
 
     # Écarts d'inventaire : d'abord ce que les correspondances déclarées expliquent, puis perte ou gain.
-    reste, valeur_erp = {}, {}
-    for e in ecarts or []:
-        code = e["item_code"]
-        reste[code] = reste.get(code, 0.0) + float(e["qty"] or 0)
-        valeur_erp[code] = max(float(e.get("valeur") or 0), 0.0)
-    appliquees = []
+    # Un écart sans date est constaté au dernier jour connu des mouvements.
+    reste, valeur_erp, jour = {}, {}, {}
+    dernier = max((m[0] for m in mouvements), default="")
+    for l in ecarts or []:
+        code = l["item_code"]
+        reste[code] = reste.get(code, 0.0) + float(l["qty"] or 0)
+        valeur_erp[code] = max(float(l.get("valeur") or 0), 0.0)
+        jour[code] = max(jour.get(code, ""), str(l.get("date") or dernier))
     for c in correspondances or []:
         q_de, q_vers = float(c.get("qty_de") or 0), float(c.get("qty_vers") or 0)
         if q_de <= 1e-9 or q_vers <= 1e-9 or c["de"] == c["vers"]:
@@ -692,91 +747,137 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
         fois = min(-reste.get(c["de"], 0.0) / q_de, reste.get(c["vers"], 0.0) / q_vers)
         if fois <= 1e-9:
             continue
-        v = retirer(c["de"], fois * q_de)
-        x, y = a(c["de"]), a(c["vers"])
-        x["qty_transfo"] -= fois * q_de
-        x["valeur_transfo"] -= v
-        y["qty_transfo"] += fois * q_vers
-        y["valeur_transfo"] += v
         reste[c["de"]] += fois * q_de
         reste[c["vers"]] -= fois * q_vers
-        appliquees.append({"de": c["de"], "vers": c["vers"], "qty_de": round(fois * q_de, 6),
-                           "qty_vers": round(fois * q_vers, 6), "valeur": round(v, 3)})
-    manquants = trouves = 0.0
+        poser(max(jour.get(c["de"], ""), jour.get(c["vers"], "")), 2, "declare",
+              {"de": c["de"], "vers": c["vers"], "qty_de": fois * q_de, "qty_vers": fois * q_vers})
+    for code in sorted(reste):
+        if -reste[code] > 1e-6:
+            poser(jour.get(code), 2, "manquant", {"item_code": code, "qty": -reste[code]})
+    for code in sorted(reste):
+        if reste[code] > 1e-6:
+            poser(jour.get(code), 2, "trouve", {"item_code": code, "qty": reste[code]})
+
+    pertes = manquants = trouves = 0.0
     n_manquants = n_trouves = 0
-    sans_cout, fixees, non_comptes, manquants_gardes, perdus = [], [], [], [], []
-    for code in sorted(reste):
-        q = -reste[code]
-        if q <= 1e-6:
-            continue
-        v = retirer(code, q)
-        x = a(code)
-        x["qty_ecart"] -= q
-        n_manquants += 1
-        if not ecarts_comptes:
-            if x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"] > 1e-9:
-                manquants_gardes.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
-                continue                       # la valeur reste sur les unités qui restent
-            v = max(x["valeur_initiale"] + x["valeur_entree"] + x["valeur_transfo"] + x["valeur_ecart"], 0.0)
-            if v <= 1e-9:
+    appliquees, sans_cout, fixees, non_comptes, manquants_gardes, perdus, a_verifier = [], [], [], [], [], [], set()
+    for date, _rang, _n, type_, d in sorted(mouvements, key=lambda m: m[:3]):
+        if type_ == "achat":
+            entrer(d["item_code"], float(d["qty"] or 0), float(d["montant"] or 0), date, "achat", d)
+        elif type_ == "vente":
+            code, q = d["item_code"], float(d["qty"] or 0)
+            x = a(code)
+            x["cout_sorties"] += sortir(code, q, date, "vente", d, limite=False)
+            x["qty_decouvert"] = max(x["qty_decouvert"], -e(code)["q"])
+        elif type_ == "transformation":
+            pool = 0.0
+            for l in d["lignes"]:
+                q = -float(l["qty"] or 0)
+                if q <= 1e-9:
+                    continue
+                v = sortir(l["item_code"], q, date, "transformation", d)
+                x = a(l["item_code"])
+                x["qty_transfo"] -= q
+                x["valeur_transfo"] -= v
+                pool += v
+            produits = [l for l in d["lignes"] if float(l["qty"] or 0) > 1e-9]
+            poids = [max(float(l.get("poids") or 0), 0.0) for l in produits]
+            if produits and sum(poids) <= 1e-9:
+                poids = [float(l["qty"]) for l in produits]
+            total = sum(poids)
+            for l, w in zip(produits, poids):
+                v = pool * w / total if total > 1e-9 else 0.0
+                x = a(l["item_code"])
+                x["qty_transfo"] += float(l["qty"])
+                x["valeur_transfo"] += v
+                entrer(l["item_code"], float(l["qty"]), v, date, "transformation", d)
+            if not produits:
+                pertes += pool
+        elif type_ == "declare":
+            v = sortir(d["de"], d["qty_de"], date, "transformation")
+            x, y = a(d["de"]), a(d["vers"])
+            x["qty_transfo"] -= d["qty_de"]
+            x["valeur_transfo"] -= v
+            y["qty_transfo"] += d["qty_vers"]
+            y["valeur_transfo"] += v
+            entrer(d["vers"], d["qty_vers"], v, date, "transformation")
+            appliquees.append({"de": d["de"], "vers": d["vers"], "qty_de": round(d["qty_de"], 6),
+                               "qty_vers": round(d["qty_vers"], 6), "valeur": round(v, 3)})
+        elif type_ == "manquant":
+            code, q = d["item_code"], d["qty"]
+            x, s = a(code), e(code)
+            x["qty_ecart"] -= q
+            n_manquants += 1
+            if not ecarts_comptes:
+                if s["q"] - q > 1e-9:               # la valeur reste sur les unités qui restent : leur coût monte
+                    v = min(q, max(s["q"], 0.0)) * (s["cmp"] or 0.0)
+                    s["q"] -= q
+                    s["cmp"] = max(s["v"], 0.0) / s["q"]
+                    manquants_gardes.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
+                    noter(code, date, "inventaire", -q, 0.0)
+                    continue
+                v = max(s["v"], 0.0)                # il ne reste rien : sa valeur n'a plus rien pour la porter
+                s["q"] -= q
+                if v <= 1e-9:
+                    noter(code, date, "inventaire", -q, 0.0)
+                    continue
+                s["v"] -= v
+                perdus.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
+                noter(code, date, "inventaire", -q, -v)
+            else:
+                v = sortir(code, q, date, "inventaire")
+            x["valeur_ecart"] -= v
+            manquants += v
+        elif type_ == "trouve":
+            code, q = d["item_code"], d["qty"]
+            x, s = a(code), e(code)
+            compte = gains and ecarts_comptes
+            if (s["cmp"] or 0.0) > 1e-9:
+                cout = s["cmp"]
+            elif code in (valeurs or {}):
+                cout = max(float(valeurs[code] or 0), 0.0)
+                compte = True          # il a dit ce que l'article vaut : c'est une explication
+                fixees.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
+            else:
+                cout = valeur_erp.get(code, 0.0)
+                a_verifier.add(code)
+                sans_cout.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3),
+                                  "compte": compte})
+            x["qty_ecart"] += q
+            n_trouves += 1
+            if not compte:
+                non_comptes.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
+                entrer(code, q, 0.0, date, "inventaire")
                 continue
-            perdus.append({"item_code": code, "qty": round(q, 6), "montant": round(v, 3)})
-        x["valeur_ecart"] -= v
-        manquants += v
-    for code in sorted(reste):
-        q = reste[code]
-        if q <= 1e-6:
-            continue
-        x = a(code)
-        dispo = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"]
-        valeur = x["valeur_initiale"] + x["valeur_entree"] + x["valeur_transfo"] + x["valeur_ecart"]
-        base = x["qty_initiale"] + x["qty_entree"]
-        compte = gains and ecarts_comptes
-        if dispo > 1e-9 and valeur > 1e-9:
-            cout = valeur / dispo
-        elif base > 1e-9 and x["valeur_initiale"] + x["valeur_entree"] > 1e-9:
-            cout = (x["valeur_initiale"] + x["valeur_entree"]) / base
-        elif code in (valeurs or {}):
-            cout = max(float(valeurs[code] or 0), 0.0)
-            compte = True          # il a dit ce que l'article vaut : c'est une explication
-            fixees.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
-        else:
-            cout = valeur_erp.get(code, 0.0)
-            x["a_verifier"] = True
-            sans_cout.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3),
-                              "compte": compte})
-        x["qty_ecart"] += q
-        n_trouves += 1
-        if not compte:
-            non_comptes.append({"item_code": code, "qty": round(q, 6), "valeur": round(cout, 6), "montant": round(q * cout, 3)})
-            continue
-        x["valeur_ecart"] += q * cout
-        trouves += q * cout
+            entrer(code, q, q * cout, date, "inventaire")
+            x["valeur_ecart"] += q * cout
+            trouves += q * cout
 
     lignes = []
     tot = {"valeur_initiale": 0.0, "valeur_entree": 0.0, "valeur_transfo": 0.0, "valeur_ecart": 0.0, "cout_sorties": 0.0,
-           "valeur_finale": 0.0, "sans_valeur": 0, "negatifs": 0, "articles": 0}
+           "valeur_finale": 0.0, "sans_valeur": 0, "negatifs": 0, "decouverts": 0, "articles": 0}
     for code in sorted(art):
-        x = art[code]
-        dispo = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"]
-        valeur = x["valeur_initiale"] + x["valeur_entree"] + x["valeur_transfo"] + x["valeur_ecart"]
-        cout = max(valeur, 0.0) / dispo if dispo > 1e-9 else None
-        finale = dispo - x["qty_sortie"]
-        x["cout_moyen"] = round(cout, 6) if cout is not None else None
+        x, s = art[code], e(code)
+        finale = x["qty_initiale"] + x["qty_entree"] + x["qty_transfo"] + x["qty_ecart"] - x["qty_sortie"]
+        x["cout_moyen"] = round(s["cmp"], 6) if s["cmp"] is not None else None
         x["qty_finale"] = round(finale, 6)
-        x["cout_sorties"] = round(x["qty_sortie"] * cout, 3) if cout is not None else 0.0
-        x["valeur_finale"] = round(max(finale, 0.0) * cout, 3) if cout is not None else 0.0
+        x["cout_sorties"] = round(x["cout_sorties"], 3)
+        x["cout_sortie"] = round(x["cout_sorties"] / x["qty_sortie"], 6) if abs(x["qty_sortie"]) > 1e-9 else None
+        x["valeur_finale"] = round(max(s["v"], 0.0), 3) if finale > 1e-6 else 0.0
         alertes = []
-        if cout is None and abs(x["qty_sortie"]) > 1e-9:
+        if s["cmp"] is None and abs(x["qty_sortie"]) > 1e-9:
             alertes.append("sans_valeur")
             tot["sans_valeur"] += 1
         if finale < -1e-6:
             alertes.append("negatif")
             tot["negatifs"] += 1
-        if x.pop("a_verifier", False):
+        if x["qty_decouvert"] > 1e-6:
+            alertes.append("decouvert")
+            tot["decouverts"] += 1
+        if code in a_verifier:
             alertes.append("a_verifier")
         x["alertes"] = alertes
-        for k in ("qty_initiale", "qty_entree", "qty_sortie", "qty_transfo", "qty_ecart"):
+        for k in ("qty_initiale", "qty_entree", "qty_sortie", "qty_transfo", "qty_ecart", "qty_decouvert"):
             x[k] = round(x[k], 6)
         for k in ("valeur_initiale", "valeur_entree", "valeur_transfo", "valeur_ecart"):
             x[k] = round(x[k], 3)
@@ -796,7 +897,27 @@ def valoriser(initial: list, entrees: list, sorties: list, transformations: list
     tot["articles_manquants_gardes"] = len(manquants_gardes)
     tot["articles_perdus"] = len(perdus)
     return {"lignes": lignes, "totaux": tot, "sans_cout": sans_cout, "fixees": fixees, "correspondances": appliquees,
-            "non_comptes": non_comptes, "manquants_gardes": manquants_gardes, "perdus": perdus}
+            "non_comptes": non_comptes, "manquants_gardes": manquants_gardes, "perdus": perdus, "journal": journal}
+
+
+def resumer_journal(journal: list) -> list:
+    """La fiche de stock d'un article (`valoriser(..., suivre=…)["journal"]`), les ventes qui se suivent réunies en
+    une ligne : entre deux entrées le CMP ne bouge pas, elles sortent toutes au même coût. La ligne rend la période
+    (`date` → `au`), le nombre de ventes (`n`), la quantité et la valeur sorties, le stock et le CMP à la fin."""
+    res = []
+    for l in journal:
+        if l["type"] == "vente" and res and res[-1]["type"] == "vente" and res[-1].get("cmp") == l.get("cmp"):
+            d = res[-1]
+            d["au"], d["n"] = l["date"], d["n"] + 1
+            d["qty"], d["valeur"] = round(d["qty"] + l["qty"], 6), round(d["valeur"] + l["valeur"], 3)
+            d["prix"] = round(abs(d["valeur"] / d["qty"]), 6) if abs(d["qty"]) > 1e-9 else None
+            d["stock"], d["valeur_stock"] = l["stock"], l["valeur_stock"]
+            continue
+        if l["type"] == "vente":
+            l = {k: v for k, v in l.items() if k not in ("piece", "numero", "tiers", "ensemble")}
+            l.update(au=l["date"], n=1)
+        res.append(dict(l))
+    return res
 
 
 TYPE_INVENTAIRE = "Inventaire (transformation)"
@@ -923,7 +1044,7 @@ def taux_de_cout(lignes: list, prix: dict, groupes: dict) -> dict:
         if p <= 1e-9 or c <= 1e-9 or q <= 1e-9 or "a_verifier" in (l.get("alertes") or []):
             continue
         for x in (tout, par.setdefault(groupes.get(l["item_code"]), [0.0, 0.0, 0])):
-            x[0] += q * c
+            x[0] += float(l["cout_sorties"]) if l.get("cout_sorties") is not None else q * c
             x[1] += q * p
             x[2] += 1
     taux = lambda x: round(min(x[0] / x[1], 1.0), 4) if x[1] > 1e-9 else None

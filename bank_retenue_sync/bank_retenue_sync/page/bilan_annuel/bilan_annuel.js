@@ -489,7 +489,7 @@ class BilanAnnuel {
         ${this.carte(__("Stock initial"), ba_dt(t.valeur_initiale), reporte ? __("{0} articles · repris du stock final de {1}", [d.initial.articles, +this.annee - 1])
           : __("{0} articles saisis", [d.initial.articles]) + (aj.articles ? " · " + __("dont {0} ajoutés pour les négatifs, sans changer le total", [ba_dt(aj.valeur)]) : ""), "")}
         ${this.carte(__("Achats de l’année (HT)"), ba_dt(t.valeur_entree), __("{0} lignes de factures d’achat", [d.entrees.lignes]), "bleu")}
-        ${this.carte(__("Coût des ventes"), ba_dt(t.cout_sorties), __("ce que les articles vendus dans l’année vous ont coûté à l’achat : quantité vendue × coût moyen"), "orange")}
+        ${this.carte(__("Coût des ventes"), ba_dt(t.cout_sorties), __("ce que les articles vendus dans l’année vous ont coûté à l’achat : chaque vente sort au coût moyen pondéré du jour, recalculé à chaque achat"), "orange")}
         ${ec.manquants.articles || ec.trouves.articles ? this.carte(__("Écarts d’inventaire"), signe(ec.net),
           ec.sans_ecarts ? __("non comptés : seules les transformations restent") : __("manquants − {0} · trouvés + {1}", [ba_dt(ec.manquants.valeur), ba_dt(ec.trouves.valeur)]),
           ec.sans_ecarts ? "" : ec.sans_cout.length ? "orange" : "") : ""}
@@ -526,6 +526,7 @@ class BilanAnnuel {
           <button type="button" class="ba-filtre" data-filtre="tous">${__("Tous")} (${t.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="negatif">${__("Stock négatif")} (${t.negatifs})</button>
           <button type="button" class="ba-filtre" data-filtre="sans_valeur">${__("Sortis sans valeur")} (${t.sans_valeur})</button>
+          <button type="button" class="ba-filtre" data-filtre="decouvert" title="${__("Articles facturés en vente avant que leur stock soit connu : à une date de l’année, plus de ventes que de stock initial et d’achats. La vente sort au dernier coût connu, puis prend le prix de l’achat qui la couvre.")}">${__("Vendus sans stock en cours d’année")} (${t.decouverts || 0})</button>
           <button type="button" class="ba-filtre" data-filtre="manquant">${__("Manquants à l’inventaire")} (${ec.manquants.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="trouve">${__("Trouvés en plus")} (${ec.trouves.articles})</button>
           <button type="button" class="ba-filtre" data-filtre="a_verifier">${__("À vérifier")} (${ec.sans_cout.length})</button>
@@ -679,8 +680,8 @@ class BilanAnnuel {
     const ls = this.lignes_stock(), vues = ls.slice(0, this.limite);
     const q = (n, classe) => `<td class="${ba_nul(n) ? "zero" : classe || ""}">${ba_nul(n) ? "–" : ba_qte(n)}</td>`;
     this.$corps.find(".ba-table-stock").html(`<div class="ba-defile"><table class="ba-table"><thead><tr><th>${__("Article")}</th>
-      <th>${__("Initial")}</th><th>${__("Entrées")}</th><th>${__("Transformé")}</th><th>${__("Inventaire")}</th><th>${__("Sorties")}</th><th>${__("Final")}</th><th>${__("Coût moyen")}</th>
-      <th>${__("Valeur initiale")}</th><th>${__("Achats")}</th><th title="${__("Quantité vendue × coût moyen : ce que les articles vendus vous ont coûté à l’achat, pas leur prix de vente.")}">${__("Coût des ventes")}</th><th>${__("Valeur finale")}</th></tr></thead>
+      <th>${__("Initial")}</th><th>${__("Entrées")}</th><th>${__("Transformé")}</th><th>${__("Inventaire")}</th><th>${__("Sorties")}</th><th>${__("Final")}</th><th title="${__("Coût moyen pondéré en fin d’année, celui du stock qui reste. Il est recalculé à chaque achat : (stock avant × coût + quantité achetée × prix d’achat) ÷ quantité totale.")}">${__("Coût moyen final")}</th>
+      <th>${__("Valeur initiale")}</th><th>${__("Achats")}</th><th title="${__("Chaque vente sort au coût moyen pondéré du jour : ce que les articles vendus vous ont coûté à l’achat, pas leur prix de vente.")}">${__("Coût des ventes")}</th><th>${__("Valeur finale")}</th></tr></thead>
       <tbody>${vues.map((l) => `<tr class="ligne" data-article="${ba_esc(l.item_code)}"><td><b>${ba_esc(l.item_code)}</b>
         <span class="text-muted">${ba_esc(l.nom)}</span></td>${q(l.qty_initiale)}${q(l.qty_entree)}
         <td class="${ba_nul(l.qty_transfo) ? "zero" : ""}">${ba_nul(l.qty_transfo) ? "–" : (l.qty_transfo > 0 ? "+ " : "− ") + ba_qte(Math.abs(l.qty_transfo))}</td>
@@ -745,8 +746,24 @@ class BilanAnnuel {
     const ecart = d.ecart ? `<div class="ba-facture"><div class="tete"><b>${__("Inventaire")}</b></div><div class="regl"><span></span>
       <span>${d.ecart.qty > 0 ? "+" : "−"} ${ba_qte(Math.abs(d.ecart.qty))}</span><b>${ba_dt(Math.abs(d.ecart.valeur))}</b>
       <span class="text-muted">${d.ecart.qty > 0 ? (d.ecart.a_verifier ? __("trouvés en plus, sans aucun coût : valeur estimée d’après le prix de vente, à vérifier") : __("trouvés en plus : entrés au coût de l’article (gain)"))
-        : __("manquants : sortis au coût de l’article (perte)")}</span></div></div>` : "";
+        : ba_nul(d.ecart.valeur) ? __("manquants : sortis en quantité, leur valeur reste sur les unités qui restent") : __("manquants : sortis au coût de l’article (perte)")}</span></div></div>` : "";
+    const noms = { initial: __("Stock initial"), achat: __("Achat"), vente: __("Ventes"), transformation: __("Transformation"), inventaire: __("Inventaire"),
+      regularisation: __("Ventes faites sans stock : coût corrigé au prix de cet achat") };
+    const signe = (n, f) => (ba_nul(n) ? "–" : (n > 0 ? "+ " : "− ") + f(Math.abs(n)));
+    const evo = (d.evolution || []).map((l) => `<tr><td>${l.type === "vente" && l.au && l.au !== l.date ? __("du {0} au {1}", [ba_jour(l.date), ba_jour(l.au)]) : l.date ? ba_jour(l.date) : ""}</td>
+      <td style="text-align:left;white-space:normal"><b>${noms[l.type] || ba_esc(l.type)}</b>
+        <span class="text-muted">${l.type === "vente" ? __("{0} lignes de factures", [l.n]) : [l.tiers, l.piece].filter(Boolean).map(ba_esc).join(" · ")}</span></td>
+      <td>${l.type === "regularisation" ? "" : signe(l.qty, ba_qte)}</td><td>${l.prix != null && l.type !== "regularisation" ? ba_dt(l.prix) : ""}</td>
+      <td>${signe(l.valeur, ba_dt)}</td><td class="${l.stock < 0 ? "alerte" : ""}">${ba_qte(l.stock)}</td><td><b>${l.cmp != null ? ba_dt(l.cmp) : "–"}</b></td></tr>`).join("");
+    const lg = d.ligne || {};
+    const evolution = evo ? `<div class="ba-facture"><div class="tete"><b>${__("Évolution du stock et du coût moyen pondéré (CMP)")}</b></div>
+      <div class="ba-note" style="margin:4px 0 6px">${__("À chaque achat : CMP = (stock avant × coût + quantité achetée × prix d’achat) ÷ quantité totale. Chaque vente sort au CMP du jour ; entre deux achats il ne bouge pas, les ventes sont donc réunies sur une ligne.")}
+        ${lg.cout_sortie != null ? " " + __("Coût moyen des ventes de l’année : {0} · coût moyen du stock final : {1}.", [ba_dt(lg.cout_sortie), lg.cout_moyen != null ? ba_dt(lg.cout_moyen) : "–"]) : ""}
+        ${lg.qty_decouvert > 0 ? `<br>⚠️ ${__("Vendu sans stock jusqu’à {0} unités : ces ventes sortent au dernier coût connu, puis prennent le prix de l’achat qui les couvre.", [ba_qte(lg.qty_decouvert)])}` : ""}</div>
+      <div class="ba-defile" style="max-height:420px;overflow:auto"><table class="ba-table"><thead><tr><th>${__("Date")}</th><th style="text-align:left">${__("Mouvement")}</th><th>${__("Quantité")}</th>
+        <th>${__("Prix / coût unitaire")}</th><th>${__("Valeur")}</th><th>${__("Stock après")}</th><th>${__("CMP après")}</th></tr></thead><tbody>${evo}</tbody></table></div></div>` : "";
     $td.html(`${d.ajout ? `<div class="ba-note">➕ ${__("Ajouté au stock initial de {0} pour combler le négatif : {1} à {2} l’unité.", [d.ajout.annee, ba_qte(d.ajout.qty), ba_dt(d.ajout.valeur)])}</div>` : ""}
+      ${evolution}
       <div class="ba-facture"><div class="tete"><b>${__("Entrées (factures d’achat)")}</b></div>${e || `<div class="regl text-muted">${__("Aucune facture d’achat cette année.")}</div>`}</div>
       ${tr ? `<div class="ba-facture"><div class="tete"><b>${__("Transformations")}</b>${d.transfo && !ba_nul(d.transfo.valeur) ? ` <span class="text-muted">${d.transfo.valeur > 0 ? __("valeur reçue : {0}", [ba_dt(d.transfo.valeur)]) : __("valeur partie : {0}", [ba_dt(-d.transfo.valeur)])}</span>` : ""}</div>${tr}</div>` : ""}
       ${ecart}
@@ -897,7 +914,7 @@ class BilanAnnuel {
       titres = [...(par_ecriture ? ["Date", "Écriture", "Libellé", "Compte de charge"] : ["Compte de charge", "Lignes"]), "HT", "TVA", "TTC", ...d.sources.map((s) => BA_SOURCES[s])];
       lignes = this.filtrer(par_ecriture ? d.ecritures : d.lignes, this.q.depenses).map((l) => [...(par_ecriture ? [l.date, l.piece, l.libelle, l.compte] : [l.compte, l.ecritures]), n(l.ht), n(l.tva), n(l.ttc), ...d.sources.map((s) => n(l[s]))]);
     } else {
-      titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté transformée", "Écart d'inventaire", "Valeur de l'écart", "Qté sortie", "Qté finale", "Coût moyen", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
+      titres = ["Code", "Article", "Unité", "Qté initiale", "Qté entrée", "Qté transformée", "Écart d'inventaire", "Valeur de l'écart", "Qté sortie", "Qté finale", "Coût moyen final", "Valeur initiale", "Achats", "Coût des ventes", "Valeur finale", "Alerte"];
       lignes = this.lignes_stock().map((l) => [l.item_code, l.nom, l.unite, n(l.qty_initiale), n(l.qty_entree), n(l.qty_transfo), n(l.qty_ecart), n(l.valeur_ecart), n(l.qty_sortie), n(l.qty_finale),
         l.cout_moyen == null ? "" : String(l.cout_moyen).replace(".", ","), n(l.valeur_initiale), n(l.valeur_entree), n(l.cout_sorties), n(l.valeur_finale), l.alertes.join(" ")]);
     }

@@ -350,8 +350,8 @@ class TestStock(unittest.TestCase):
             [{"item_code": "A", "qty": 15}, {"item_code": "B", "qty": 7}, {"item_code": "C", "qty": 1}])
         a, b, c = v["lignes"]
         self.assertEqual((a["cout_moyen"], a["qty_finale"], a["cout_sorties"], a["valeur_finale"], a["alertes"]), (5.0, 5.0, 75.0, 25.0, []))
-        self.assertEqual((b["qty_finale"], b["valeur_finale"], b["alertes"]), (-2.0, 0.0, ["negatif"]))
-        self.assertEqual((c["cout_moyen"], c["alertes"]), (None, ["sans_valeur", "negatif"]))
+        self.assertEqual((b["qty_finale"], b["valeur_finale"], b["alertes"]), (-2.0, 0.0, ["negatif", "decouvert"]))
+        self.assertEqual((c["cout_moyen"], c["alertes"]), (None, ["sans_valeur", "negatif", "decouvert"]))
         t = v["totaux"]
         self.assertEqual((t["valeur_initiale"], t["valeur_entree"], t["valeur_finale"], t["sans_valeur"], t["negatifs"]), (40.0, 110.0, 25.0, 1, 2))
 
@@ -452,6 +452,83 @@ class TestStock(unittest.TestCase):
         self.assertEqual(r["PACK"], [{"PP": 1.0, "UDF": 1.0}, {"PP": 2.0}], "la plus fréquente d'abord")
         self.assertEqual(r["LITRE"], [{"BIDON": 0.04}])
 
+    def test_cmp_recalcule_a_chaque_achat(self):
+        """Règle du propriétaire : CMP = (stock avant × coût + quantité achetée × prix d'achat) ÷ quantité totale ;
+        chaque vente sort au CMP du jour."""
+        v = R.valoriser(
+            [{"item_code": "A", "qty": 10, "valeur": 10.0}],
+            [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"},     # 10 à 20 → CMP 15
+             {"item_code": "A", "qty": 30, "montant": 150.0, "date": "2025-11-01"}],    # 30 à 5 → (10 × 15 + 150) ÷ 40 = 7,5
+            [{"item_code": "A", "qty": 4, "date": "2025-02-01"},                        # avant tout achat : 4 × 10
+             {"item_code": "A", "qty": 6, "date": "2025-06-01"},                        # (6 × 10 + 200) ÷ 16 = 16,25
+             {"item_code": "A", "qty": 5, "date": "2025-12-01"}],                       # (10 × 16,25 + 150) ÷ 40 = 7,8125
+            suivre="A")
+        a = v["lignes"][0]
+        self.assertAlmostEqual(a["cout_sorties"], 4 * 10 + 6 * 16.25 + 5 * 7.8125, places=2)
+        self.assertEqual((a["qty_finale"], a["cout_moyen"]), (35.0, 7.8125))
+        self.assertAlmostEqual(a["valeur_finale"], 35 * 7.8125, places=2)
+        self.assertEqual(a["cout_sortie"], round(a["cout_sorties"] / 15, 6), "coût moyen des ventes de l'année")
+        self.assertEqual(a["alertes"], [])
+        self.assertAlmostEqual(a["valeur_initiale"] + a["valeur_entree"] - a["cout_sorties"], a["valeur_finale"], places=2)
+        # la fiche de stock : le CMP après chaque mouvement
+        self.assertEqual([(l["type"], l["date"], l["stock"], l["cmp"]) for l in v["journal"]],
+                         [("initial", None, 10.0, 10.0), ("vente", "2025-02-01", 6.0, 10.0), ("achat", "2025-03-01", 16.0, 16.25),
+                          ("vente", "2025-06-01", 10.0, 16.25), ("achat", "2025-11-01", 40.0, 7.8125), ("vente", "2025-12-01", 35.0, 7.8125)])
+        # le même jour, l'achat passe avant la vente
+        j = R.valoriser([], [{"item_code": "A", "qty": 2, "montant": 20.0, "date": "2025-05-05"}], [{"item_code": "A", "qty": 1, "date": "2025-05-05"}])
+        self.assertEqual((j["lignes"][0]["cout_sorties"], j["lignes"][0]["alertes"]), (10.0, []))
+
+    def test_sans_date_un_seul_cout_moyen(self):
+        # sans date, tous les achats comptent avant toutes les ventes : le coût moyen de l'année
+        v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 30, "montant": 150.0}],
+                        [{"item_code": "A", "qty": 20}])
+        a = v["lignes"][0]
+        self.assertEqual((a["cout_moyen"], a["cout_sorties"], a["valeur_finale"]), (6.25, 125.0, 125.0))
+
+    def test_vente_sans_stock_prend_le_prix_de_l_achat_qui_la_couvre(self):
+        v = R.valoriser(
+            [{"item_code": "A", "qty": 2, "valeur": 10.0}],
+            [{"item_code": "A", "qty": 4, "montant": 48.0, "date": "2025-04-01"},       # 12 : couvre 3 des 5 à découvert
+             {"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-08-01"}],    # 20 : couvre les 3 qui restent
+            [{"item_code": "A", "qty": 7, "date": "2025-02-01"},                        # 2 en stock, 5 sans stock, à 10 en attendant
+             {"item_code": "A", "qty": 2, "date": "2025-05-01"}],                       # encore sans stock : au dernier prix, 12
+            suivre="A")
+        a = v["lignes"][0]
+        # 2 × 10 (stock) + 4 × 12 (couverts le 01/04) + 3 × 20 (couverts le 01/08 : 1 de février, 2 de mai)
+        self.assertEqual(a["cout_sorties"], 2 * 10 + 4 * 12 + 3 * 20.0)
+        self.assertEqual((a["qty_finale"], a["cout_moyen"], a["valeur_finale"]), (7.0, 20.0, 140.0))
+        self.assertEqual((a["alertes"], a["qty_decouvert"], v["totaux"]["decouverts"]), (["decouvert"], 5.0, 1))
+        self.assertAlmostEqual(a["valeur_initiale"] + a["valeur_entree"] - a["cout_sorties"], a["valeur_finale"], places=3)
+        self.assertEqual([l["valeur"] for l in v["journal"] if l["type"] == "regularisation"], [-8.0, -26.0])
+        # un avoir (quantité négative) rentre au CMP du jour : le coût des ventes baisse d'autant, le CMP ne bouge pas
+        r = R.valoriser([{"item_code": "A", "qty": 5, "valeur": 10.0}], [], [{"item_code": "A", "qty": 3, "date": "2025-02-01"},
+                                                                            {"item_code": "A", "qty": -1, "date": "2025-03-01"}])
+        self.assertEqual((r["lignes"][0]["cout_sorties"], r["lignes"][0]["cout_moyen"], r["lignes"][0]["valeur_finale"]), (20.0, 10.0, 30.0))
+
+    def test_ecart_d_inventaire_au_jour_de_l_inventaire(self):
+        entrees = [{"item_code": "A", "qty": 10, "montant": 100.0, "date": "2025-01-10"}]
+        sorties = [{"item_code": "A", "qty": 2, "date": "2025-03-01"}, {"item_code": "A", "qty": 2, "date": "2025-09-01"}]
+        ecart = [{"item_code": "A", "qty": -2, "valeur": 0, "date": "2025-06-30"}]
+        # compté : les 2 manquants sortent au CMP du 30/06, c'est une perte
+        v = R.valoriser([], entrees, sorties, ecarts=ecart)
+        self.assertEqual((v["totaux"]["manquants"], v["lignes"][0]["cout_sorties"], v["lignes"][0]["valeur_finale"]), (20.0, 40.0, 40.0))
+        # non compté : la valeur reste sur les 6 qui restent (80 ÷ 6) ; seule la vente d'après l'inventaire coûte plus cher
+        v = R.valoriser([], entrees, sorties, ecarts=ecart, ecarts_comptes=False)
+        a = v["lignes"][0]
+        self.assertEqual(a["cout_sorties"], round(2 * 10 + 2 * 80 / 6, 3))
+        self.assertEqual((a["qty_finale"], a["valeur_finale"], v["totaux"]["manquants"]), (4.0, round(4 * 80 / 6, 3), 0.0))
+
+    def test_fiche_de_stock_ventes_reunies(self):
+        v = R.valoriser([{"item_code": "A", "qty": 10, "valeur": 10.0}], [{"item_code": "A", "qty": 10, "montant": 200.0, "date": "2025-03-01"}],
+                        [{"item_code": "A", "qty": 1, "date": "2025-01-05", "piece": "F1"}, {"item_code": "A", "qty": 2, "date": "2025-02-05", "piece": "F2"},
+                         {"item_code": "A", "qty": 3, "date": "2025-04-05", "piece": "F3"}, {"item_code": "B", "qty": 1, "date": "2025-04-05"}], suivre="A")
+        f = R.resumer_journal(v["journal"])
+        self.assertEqual([(l["type"], l.get("date"), l.get("au"), l.get("n"), l["qty"], l["stock"]) for l in f],
+                         [("initial", None, None, None, 10.0, 10.0), ("vente", "2025-01-05", "2025-02-05", 2, -3.0, 7.0),
+                          ("achat", "2025-03-01", None, None, 10.0, 17.0), ("vente", "2025-04-05", "2025-04-05", 1, -3.0, 14.0)])
+        self.assertEqual((f[1]["valeur"], f[1]["prix"], "piece" in f[1]), (-30.0, 10.0, False))
+        self.assertEqual(R.valoriser([], [], [])["journal"], [])
+
     def test_inventaire_qui_etait_une_transformation(self):
         """Avant les reconditionnements : −100 cartouches de chaque, +100 packs dans le même inventaire."""
         recettes = {"PACK": [{"PP": 1.0, "UDF": 1.0}]}
@@ -471,14 +548,14 @@ class TestStock(unittest.TestCase):
         # la valeur des cartouches suit le pack : ni perte ni gain
         v = R.valoriser([{"item_code": "PP", "qty": 200, "valeur": 1}, {"item_code": "UDF", "qty": 200, "valeur": 2}], [], [], t["pieces"], ecarts)
         par = {l["item_code"]: l for l in v["lignes"]}
-        # 100 packs montés prennent 100 × (1 + 2) ; les 2 démontés, jamais achetés, ne rendent pas de valeur aux
-        # cartouches (un article sort à son coût d'achat) : elle reste sur les 98 packs. Rien n'est créé ni perdu.
-        self.assertEqual((par["PACK"]["qty_transfo"], par["PACK"]["valeur_transfo"]), (98.0, 300.0))
-        self.assertEqual((par["PP"]["qty_transfo"], par["PP"]["valeur_transfo"]), (-98.0, -100.0))
+        # 100 packs montés le 15/05 prennent 100 × (1 + 2) = 3 le pack ; les 2 démontés le 01/06 sortent à ce coût
+        # du jour et rendent 6 aux cartouches, moitié-moitié. Rien n'est créé ni perdu.
+        self.assertEqual((par["PACK"]["qty_transfo"], par["PACK"]["valeur_transfo"]), (98.0, 294.0))
+        self.assertEqual((par["PP"]["qty_transfo"], par["PP"]["valeur_transfo"]), (-98.0, -97.0))
         self.assertEqual(v["totaux"]["valeur_transfo"], 0.0)
         self.assertEqual(par["PACK"]["qty_ecart"], 7.0)
-        self.assertAlmostEqual(par["PACK"]["valeur_ecart"], 7 * 300 / 98, places=3, msg="7 packs vraiment en plus, au coût du pack")
-        self.assertEqual(v["totaux"]["manquants"], 2.0, "une seule cartouche UDF vraiment manquante")
+        self.assertAlmostEqual(par["PACK"]["valeur_ecart"], 7 * 3.0, places=3, msg="7 packs vraiment en plus, au coût du pack")
+        self.assertEqual(v["totaux"]["manquants"], 1.99, "une seule cartouche UDF vraiment manquante, à son coût du jour (203 ÷ 102)")
 
     def test_inventaire_probable_il_tranche(self):
         groupes = {"AP-5": "Osmoseurs", "SP-5": "Osmoseurs", "X": "Autre"}
