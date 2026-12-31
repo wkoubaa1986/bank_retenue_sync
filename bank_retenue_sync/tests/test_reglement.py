@@ -30,6 +30,20 @@ def _vir(montant, jour, mois=8, reference="FT26220ABCDE", operation="VIR TN AUTR
 
 
 class TestSelectionDesVirements(unittest.TestCase):
+    def test_une_dette_de_meme_montant_ne_prend_pas_le_debit_de_salaire(self):
+        m = dict(_vir(700, 29, 12, operation="VIREMENT TN MM BQ LEA MARTIN"), cle="MVT")
+        salaire = dict(type_depense="Salaire", date_prevue=m["date"], montant=700, beneficiaire="Léa Martin")
+        with patch.object(AR.frappe, "db", Mock()) as db, patch.object(AR, "references_deja_utilisees", return_value=set()), \
+                patch.object(AR.recurrentes, "regles", return_value=[]), patch.object(AR, "regler") as regler, \
+                patch.object(AR, "pieces_en_attente", return_value=[_facture("JE", 700, 1, 12)]):
+            db.get_all.side_effect = lambda dt, **kw: [] if kw.get("pluck") else [salaire]
+            AR.process_reglements([m], only="aramex")
+            db.get_all.side_effect = lambda dt, **kw: ["MVT"] if kw.get("pluck") else []
+            AR.process_reglements([m], only="aramex")
+            regler.assert_not_called()
+            AR.process_reglements([dict(m, cle="AUTRE", operation="VIR TN MM BQ TIERS")], only="aramex")
+            regler.assert_called_once()
+
     def test_un_credit_n_est_jamais_un_virement_emis(self):
         m = _vir(958.650, 5)
         m["debit"], m["credit"] = 0.0, 958.650

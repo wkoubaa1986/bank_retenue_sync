@@ -374,6 +374,18 @@ class TestDepensesRecurrentes(unittest.TestCase):
         m = mv("VIR TN AUTRE BQ", debit=1700.0)
         self.assertFalse(engine.rule_matches(self.SALAIRE_REEL, m)[0])
 
+    def test_salaire_confirme_avant_son_ecriture_reste_reserve(self):
+        from unittest.mock import Mock, patch
+
+        m = dict(mv("VIREMENT TN MM BQ LEA MARTIN", debit=700), cle="MVT")
+        tiers = dict(m, cle="AUTRE", operation="VIREMENT TN MM BQ TIERS")
+        with patch.object(engine.frappe, "db", Mock()) as db, \
+                patch.object(engine, "load_rules", return_value=[{"cle": "autre", "montant": 700}]), \
+                patch.object(engine, "process_rule", return_value=[]) as traiter:
+            db.get_all.return_value = ["MVT"]
+            engine.process_all_rules([m, tiers], context=C.LinkContext())
+            self.assertEqual(traiter.call_args.args[1], [tiers])
+
     def test_salaire_ne_capte_pas_un_virement_voisin(self):
         m = mv("VIR TN AUTRE BQ", debit=1700.5)
         self.assertFalse(engine.rule_matches(self.SALAIRE_REEL, m)[0])

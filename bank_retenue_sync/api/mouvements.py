@@ -730,8 +730,9 @@ def creer_ecriture(cle: str) -> dict:
     frappe.only_for("Accounts Manager")
     from bank_retenue_sync.expenses import engine
 
-    doc = frappe.get_doc(DOCTYPE, cle)
+    doc = frappe.get_doc(DOCTYPE, cle, for_update=True)
     _refuser_ecriture_carte_annulee(doc)
+    _refuser_ecriture_salaire(doc)
     m = {"date": doc.date, "date_valeur": doc.date_valeur, "operation": doc.operation,
          "reference": doc.reference, "debit": flt(doc.debit, 3), "credit": flt(doc.credit, 3)}
 
@@ -806,6 +807,16 @@ def _refuser_ecriture_carte_annulee(doc) -> None:
         frappe.throw(_("La banque a annulé ce paiement par carte. Aucune écriture à créer."))
 
 
+def _refuser_ecriture_salaire(doc) -> None:
+    """Commun à l'aperçu, au brouillon récurrent, à la contrepartie et à l'avance."""
+    if doc.regle != "virement_emis":
+        return
+    vire = ordres.ordre_vire(doc.name)
+    m = dict(date=doc.date, operation=doc.operation, banque=doc.banque, debit=doc.debit, credit=doc.credit)
+    if (vire and vire.type_depense == "Salaire") or ordres.ordre_en_attente_pour(m, ordres.salaires_en_attente()):
+        frappe.throw(_("Un ordre de salaire correspond à ce débit. Vérifiez le virement dans le contrôle de la paie."))
+
+
 def _sans_piece(doc) -> None:
     """Refuse, en le disant, un mouvement qui n'est pas un mouvement Zitouna sans piece et sans
     circuit a lui."""
@@ -818,6 +829,7 @@ def _sans_piece(doc) -> None:
         frappe.throw(_("Ce mouvement est mis à l'écart : réactivez-le d'abord."))
     if doc.lien_manuel or doc.document_name or doc.statut not in STATUTS_SANS_PIECE:
         frappe.throw(_("Ce mouvement a déjà sa pièce ({0}).").format(doc.document_name or doc.statut))
+    _refuser_ecriture_salaire(doc)
     if doc.regle in REGLES_CIRCUIT_DEDIE:
         frappe.throw(_("Pas d'écriture à la main ici : {0}.").format(REGLES_CIRCUIT_DEDIE[doc.regle]))
     if doc.categorie in CATEGORIES_CIRCUIT_DEDIE:

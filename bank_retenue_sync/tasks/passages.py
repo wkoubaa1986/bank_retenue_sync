@@ -116,6 +116,11 @@ def resume(out: dict) -> dict:
         if cle not in out:
             continue
         errs = _erreurs_de(out[cle])
+        if cle == "ordres" and isinstance(out[cle], dict):
+            # Le virement peut être acquis sans son écriture bancaire. Ne pas
+            # reprendre le libellé de paie ni l'exception dans les notifications.
+            errs.extend("Écriture à vérifier pour l’ordre %s" % d["ordre"]
+                        for d in out[cle].get("detail", []) if "erreur_reglement" in d)
         if cle in ("biat", "tpe_zitouna") and isinstance(out[cle], dict):
             alertes_cartes.extend(out[cle].get("alertes_cartes") or [])
         if cle == "refresh" and isinstance(out[cle], str) and any(m in out[cle].lower() for m in MOTS_PANNE):

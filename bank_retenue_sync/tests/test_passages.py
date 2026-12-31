@@ -44,6 +44,17 @@ class TestResume(unittest.TestCase):
         self.assertEqual(r["statut"], "Partial")
         self.assertEqual(r["erreurs"], ["Déclaration fiscale — boîte mail injoignable"])
 
+    def test_ordre_vire_avec_echec_comptable_sans_divulguer_le_libelle(self):
+        detail = [{"ordre": "OP-1", "statut": "Vire", "libelle": "confidentiel",
+                   "erreur_reglement": "détail confidentiel"},
+                  {"ordre": "OP-2", "statut": "En attente", "raison": "pas de débit"}]
+        r = P.resume({"ordres": {"vires": 1, "en_attente": 1, "detail": detail}})
+        self.assertEqual(r["statut"], "Partial")
+        self.assertFalse(r["etapes"][0]["ok"])
+        self.assertIn("OP-1", r["erreurs"][0])
+        self.assertNotIn("OP-2", str(r))
+        self.assertNotIn("confidentiel", str(r))
+
     def test_reglement_en_echec(self):
         """Un règlement qui lève (rendu en status « error » par process_reglements) ne passe plus inaperçu."""
         r = P.resume({"reglements": [{"flux": "reglement_aramex", "je": "ACC-JV-2026-00858", "status": "error",

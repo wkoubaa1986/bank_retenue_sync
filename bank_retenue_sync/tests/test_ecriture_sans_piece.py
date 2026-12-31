@@ -11,10 +11,16 @@ import inspect
 import os
 import re
 import unittest
+from datetime import date
 from types import SimpleNamespace
 from unittest import mock
 
 from bank_retenue_sync.api import mouvements as M
+
+
+def setUpModule():
+    unittest.enterModuleContext(mock.patch.object(M.frappe, "get_system_settings", return_value=None))
+
 
 PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bank_retenue_sync", "page",
                     "identification_bancaire", "identification_bancaire.js")
@@ -55,6 +61,38 @@ class TestCeQuiSeComptabiliseIci(unittest.TestCase):
         M._sans_piece(_acompte())
         self.db.count.assert_called_once_with(M.DOCTYPE, {"groupe": "echeance-FT263434C3YX-09-12-2026"})
         self.throw.assert_not_called()
+
+    def test_salaire_reserve_des_l_apercu_et_a_la_validation_y_compris_avance(self):
+        doc = _acompte(name="MVT", debit=700, date=date(2026, 12, 29), groupe=None, regle="virement_emis",
+                       operation="VIREMENT TN MM BQ JEAN PIERRE MART")
+        salaire = dict(type_depense="Salaire", montant=700, date_prevue=doc.date, beneficiaire="Jean Pierre Martin")
+        self.db.get_all.return_value = [dict(salaire, type_depense="Loyer"), salaire]
+        self.db.get_value.return_value = None
+        with mock.patch.object(M.frappe, "get_doc", return_value=doc) as lire:
+            self.assertIn("salaire", self._refuse(doc))
+            with mock.patch.object(M, "_guard"), mock.patch.object(M.frappe, "only_for"), \
+                    self.assertRaises(RuntimeError):
+                inspect.unwrap(M.creer_ecriture)(doc.name)
+            self.assertIn("salaire", self.throw.call_args.args[0])
+            for beneficiaire in (None, "Avance"):
+                with self.assertRaises(RuntimeError):
+                    M.ecrire_sans_piece(doc.name, "Charge", "Motif", beneficiaire=beneficiaire)
+                self.assertIn("salaire", self.throw.call_args.args[0])
+                lire.assert_called_with(M.DOCTYPE, doc.name, for_update=True)
+            doc.operation = "VIR TN AUTRE BQ"
+            self.assertIn("salaire", self._refuse(doc))
+            doc.operation = "VIR TN MM BQ JEAN PIERRE DURAND"
+            M._sans_piece(doc)
+            doc.operation = "VIR TN AUTRE BQ"
+            doc.debit = 700.001
+            M._sans_piece(doc)
+            doc.debit = 700
+            doc.date = date(2027, 1, 6)
+            M._sans_piece(doc)
+            # L'ordre peut déjà avoir basculé, avant même que le reclassement trouve sa pièce.
+            self.db.get_all.return_value = []
+            self.db.get_value.return_value = SimpleNamespace(type_depense="Salaire")
+            self.assertIn("salaire", self._refuse(doc))
 
     def test_une_ligne_d_une_echeance_a_plusieurs_lignes_est_refusee(self):
         self.db.count.return_value = 4

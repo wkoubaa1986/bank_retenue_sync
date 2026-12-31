@@ -72,6 +72,20 @@ class TestNom(unittest.TestCase):
         self.assertIsNone(O.ordre_en_attente_pour(debit(), [dict(self.ordres[0], date_prevue=None)]))
         self.assertIsNone(O.ordre_en_attente_pour(debit(operation="VIR TN AUTRE BQ أحمد"), self.ordres))
 
+    def test_deux_prenoms_patronyme_ou_libelle_trop_court(self):
+        for employe, nom in (("Jean Paul Martin", "JEAN PAUL"), ("Nora Ben Ali", "BEN ALI"),
+                             ("Salaire Ali", "SAMIR ALI"), ("Salaire A", "A MARTIN"),
+                             ("Jean Paul Martin", "JEAN PAUL MARTINE"),
+                             ("Jean Pierre Martin", "JEAN PIERRE MARTI")):
+            with self.subTest(nom=nom):
+                self.assertFalse(O._salaire_compatible(ordre(employe), debit(operation="VIR TN MM BQ " + nom)))
+        # Le libellé abrégé des réglages ne doit pas contredire le bénéficiaire complet de la fiche.
+        o = dict(ordre("Lina Martin"), libelle="Salaire Lina 12-2026")
+        self.assertFalse(O._salaire_compatible(o, debit(operation="VIR TN MM BQ LINA DURAND")))
+        self.assertTrue(O._salaire_compatible(o, debit(operation="VIR TN MM BQ MARTIN LINA")))
+        o = dict(ordre("Lina Martin"), beneficiaire="Lina")
+        self.assertFalse(O._salaire_compatible(o, debit(operation="VIR TN MM BQ LINA DURAND")))
+
     def test_nominatif_avant_anonyme_meme_plus_lointain(self):
         m = debit(operation="VIR TN AUTRE BQ LEA MARTIN", ref="SPECIAL", jour=date(2026, 12, 31))
         with patch.object(frappe, "db", Mock(**{"get_value.return_value": None})):
@@ -342,6 +356,42 @@ class TestCalendrier(unittest.TestCase):
         with patch.object(O, "ordres_en_attente", return_value=[lu]):
             self.assertEqual(O.confirmer_par_banque([debit(546)])["vires"], 0)
         self.assertEqual(self.ordres[0].statut, "En attente")
+
+    def test_nom_coupe_commun_a_deux_ordres_ne_departage_pas_les_salaires(self):
+        for nom in ("Jean Pierre Martin", "Jean Pierre Martel"):
+            self.docs[O.DOCTYPE][nom] = ordre(nom)
+        m = debit(operation="VIR TN MM BQ JEAN PIERRE MART")
+        for o in self.ordres:
+            self.assertTrue(O._salaire_compatible(o, m))
+        resultat = O.confirmer_par_banque([m])
+        self.assertEqual((resultat["vires"], resultat["en_attente"]), (0, 2))
+        self.assertTrue(all("autre ordre" in d["raison"] for d in resultat["detail"]))
+
+    def test_un_loyer_ne_prend_pas_un_virement_nominatif_de_salaire(self):
+        self.docs[O.DOCTYPE]["Loyer"] = frappe._dict(ordre("Loyer"), type_depense="Loyer")
+        self.docs[O.DOCTYPE]["Léa Martin"] = ordre("Léa Martin")
+        m = debit(operation="VIREMENT TN MM BQ LEA MARTIN")
+        self.docs[registry.DOCTYPE][registry.movement_key(m)] = frappe._dict(m)
+        self.assertEqual(O.confirmer_par_banque([m])["vires"], 1)
+        self.assertEqual([o.statut for o in self.ordres], ["En attente", "Vire"])
+
+    def test_echec_du_reglement_signale_sans_remettre_le_salaire_a_payer(self):
+        from bank_retenue_sync.tasks import passages
+
+        C.process_calendrier(JOUR)
+        m = debit(546)
+        self.docs[registry.DOCTYPE][registry.movement_key(m)] = frappe._dict(m)
+        with patch.object(reglement, "regler", side_effect=ValueError("détail confidentiel")):
+            resultat = O.confirmer_par_banque([m])
+        self.assertEqual(self.ordres[0].statut, "Vire")
+        self.assertEqual(len(self.vivantes()), 1)
+        self.assertEqual(O.confirmer_par_banque([m])["vires"], 0)
+        self.assertEqual(passages.resume({"ordres": resultat})["statut"], "Partial")
+
+    def test_ordre_sans_ecriture_signale(self):
+        self.docs[O.DOCTYPE]["Léa Martin"] = ordre("Léa Martin")
+        resultat = O.confirmer_par_banque([debit()])
+        self.assertIn("erreur_reglement", resultat["detail"][0])
 
     def test_rapport_nom_de_l_ordre_et_virement_deja_parti(self):
         with patch.object(frappe, "_", str):

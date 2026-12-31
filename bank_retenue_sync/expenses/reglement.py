@@ -580,7 +580,14 @@ def process_reglements(movements: list, insert: bool = True, consommes: set = No
     anterieur — passer un set explicite (tests) court-circuite la lecture en base."""
     out = []
     if consommes is None:
+        from bank_retenue_sync.expenses import ordres
+
         consommes = references_deja_utilisees()
+        # Si la confirmation ou le remplacement de l'écriture a échoué, aucune
+        # référence ne protège encore le débit d'une dette de même montant.
+        salaires = ordres.salaires_en_attente()
+        movements = [m for m in ordres.sans_salaires_vires(movements)
+                     if not ordres.ordre_en_attente_pour(m, salaires)]
     regles = recurrentes.regles()
     for cyc in CYCLES:
         if not cyc.get("auto", True):

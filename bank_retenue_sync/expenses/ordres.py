@@ -68,6 +68,22 @@ def ordres_en_attente(date_max=None) -> list:
                 "journal_entry", "periode", "type_depense", "beneficiaire"])
 
 
+def salaires_en_attente():
+    return [o for o in ordres_en_attente() if o.get("type_depense") == "Salaire"]
+
+
+def sans_salaires_vires(mouvements):
+    """Un ordre confirmé réserve son débit même si son écriture n'a pas pu être remplacée."""
+    from bank_retenue_sync.bank import registry
+
+    if not mouvements:
+        return []
+    vires = set(frappe.db.get_all(
+        DOCTYPE, filters={"type_depense": "Salaire", "statut": STATUT_VIRE, "mouvement": ["is", "set"]},
+        pluck="mouvement", limit_page_length=0))
+    return [m for m in mouvements if (m.get("cle") or registry.movement_key(m, m.get("banque"))) not in vires]
+
+
 def _date_prevue(ordre):
     """Sans échéance, pas de fenêtre. getdate(None) donnerait aujourd’hui."""
     if ordre.get("type_depense") in (TYPE_TRAITE, "Salaire") and not ordre.get("date_prevue"):
@@ -98,7 +114,7 @@ def _nom_virement(mouvement):
 
 
 # La Zitouna coupe le nom du bénéficiaire à 16 caractères : « MOHAMED AMINE FE », « HEITHEM BEN AHME ».
-NOM_COUPE = 15
+NOM_COUPE = 16
 CIVILITES = {"MR", "MME", "MLLE"}
 ABREGES = dict.fromkeys(("MED", "MD", "MOHAMMED", "MOHAMAD"), "MOHAMED")
 
@@ -107,13 +123,23 @@ def _meme_personne(nom, attendu):
     """Le nom du libellé bancaire est-il celui de l'ordre ? Tolérer les accents, l'inversion prénom/nom, un nom plus
     complet d'un côté (« Akram » payé à « AKRAM MORCHEDI », « Sadok Bouziri » à « SADOK BEN ALI BOUZIRI ») et un
     dernier mot coupé par la banque ; jamais un prénom commun ou un tiers portant le même patronyme."""
-    coupe = len(" ".join(nom)) >= NOM_COUPE
+    # Un espace final peut disparaître à la normalisation. Au-delà de la largeur
+    # bancaire, le dernier mot n'est plus un préfixe fiable.
+    coupe = len(" ".join(nom)) in (NOM_COUPE - 1, NOM_COUPE)
     nom, attendu = ([ABREGES.get(m, m) for m in mots if m not in CIVILITES] for mots in (nom, attendu))
     if not attendu or not nom:
         return False
+    if len(attendu) == 1:
+        # Anciens ordres au prénom seul. Ne pas le chercher parmi les patronymes.
+        return len(attendu[0]) > 1 and nom[0] == attendu[0]
     if set(attendu) <= set(nom):
         return True
     if len(set(nom)) < 2:
+        return False
+    # Deux prénoms sans le patronyme, ou le patronyme composé seul, ne suffisent pas.
+    if not coupe and attendu[-1] not in nom:
+        return False
+    if attendu[-2] in {"BEN", "BENT", "EL"} and set(nom) <= set(attendu[-2:]):
         return False
     entiers, dernier = set(nom[:-1]), nom[-1]
     return entiers <= set(attendu) and (dernier in attendu or (
@@ -130,11 +156,15 @@ def _salaire_compatible(ordre, mouvement):
     if not nom:
         return True
     # Les anciens ordres ont « Salaire » dans le bénéficiaire.
+    noms = []
     for libelle in (ordre.get("beneficiaire"), ordre.get("libelle")):
         attendu = _mots(re.sub(r"\s+\d{2}-\d{4}$", "", libelle or ""))
-        if _meme_personne(nom, attendu[1:] if attendu[:1] == ["SALAIRE"] else attendu):
-            return True
-    return False
+        while attendu[:1] == ["SALAIRE"]:
+            attendu = attendu[1:]
+        noms.append(attendu)
+    # Une règle abrégée ne doit pas contredire le nom complet de la fiche.
+    longueur = max(map(len, noms))
+    return any(_meme_personne(nom, n) for n in noms if len(n) == longueur)
 
 
 def _debit_compatible(ordre, mouvement):
@@ -329,7 +359,7 @@ def detacher_traite(doc, nom):
     return {"statut": classement["statut"]}
 
 
-def _choisir_debit(ordre, debits, consommes, fenetre):
+def _choisir_debit(ordre, debits, consommes, fenetre, salaires=()):
     """Réserve le débit libre le plus proche, avec sa clé si le registre le porte."""
     from bank_retenue_sync.bank import registry
 
@@ -348,22 +378,31 @@ def _choisir_debit(ordre, debits, consommes, fenetre):
         # Réserver d’abord le débit nominatif à son salarié, même si un débit anonyme est plus proche.
         return (ordre.type_depense == "Salaire" and not _nom_virement(m), abs((getdate(m["date"]) - prevue).days))
 
+    concurrence = False
     for m in sorted(compatibles, key=priorite):
         cle = (m.get("cle") if ordre.type_depense == "Salaire" else None) or registry.movement_key(m, m.get("banque"))
         if cle in consommes:
+            continue
+        # Un virement nominatif reste au salarié, même si un loyer vient avant
+        # lui. Si le nom coupé convient à deux salaires, ne choisir ni l'un ni l'autre.
+        if salaires and _nom_virement(m) and ordre_en_attente_pour(
+                m, [o for o in salaires if o.name != ordre.name], fenetre):
+            concurrence = True
             continue
         consommes.add(cle)
         # Même ordre de verrouillage que « Rattacher » : débit puis ordre. Si le
         # premier débit vient d'être affecté, examiner aussi les suivants.
         ligne = frappe.db.get_value(registry.DOCTYPE, cle, ["name", "ignore_manuel", "lien_manuel"],
                                     as_dict=True, for_update=True)
-        # Un débit arbitré à la main (rattaché ou ignoré) ne déclenche jamais le transfert d'une
-        # traite. Un salaire ou un loyer reste confirmé comme avant : son ordre ne crée aucune
-        # écriture, et un rattachement manuel du débit ne doit pas le laisser « En attente ».
+        # Un débit arbitré à la main ne déclenche jamais le transfert d'une traite.
+        # Pour les salaires et loyers, la confirmation remplace l'écriture anticipée
+        # sans modifier le choix manuel qui reste prioritaire au reclassement.
         arbitre = ligne and (ligne.ignore_manuel or ligne.lien_manuel)
         if ligne and (ordre_vire(cle, verrouiller=True) or (arbitre and ordre.type_depense == TYPE_TRAITE)):
             continue
         return (m, cle if ligne else None), None
+    if concurrence:
+        return None, "virement nominatif compatible avec un autre ordre de salaire"
     if compatibles:
         return None, "débit déjà consommé ou ignoré"
     if ordre.type_depense != TYPE_TRAITE:
@@ -404,8 +443,9 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
             DOCTYPE, filters={"statut": STATUT_VIRE, "mouvement": ["is", "set"]},
             pluck="mouvement", limit_page_length=0))
 
+    salaires = [o for o in ordres if o.type_depense == "Salaire"]
     for o in ordres:
-        choix, raison = _choisir_debit(o, debits, consommes, fenetre)
+        choix, raison = _choisir_debit(o, debits, consommes, fenetre, salaires)
         if choix:
             m, cle = choix
             valeurs = _valeurs_virement(cle, m)
@@ -442,6 +482,8 @@ def confirmer_par_banque(movements: list, fenetre: int = FENETRE_JOURS,
                     # Le statut « Vire » est acquis : l'argent est bien parti. Un echec de
                     # recreation ne doit pas le remettre en cause, mais il doit se voir.
                     detail["erreur_reglement"] = str(e)[:160]
+            elif regler_ecritures and o.type_depense == "Salaire":
+                detail["erreur_reglement"] = "Écriture anticipée absente de l’ordre de salaire."
             out["detail"].append(detail)
             continue
 
