@@ -97,6 +97,29 @@ def _nom_virement(mouvement):
     return mots[prefixe.end():].split() if prefixe else None
 
 
+# La Zitouna coupe le nom du bénéficiaire à 16 caractères : « MOHAMED AMINE FE », « HEITHEM BEN AHME ».
+NOM_COUPE = 15
+CIVILITES = {"MR", "MME", "MLLE"}
+ABREGES = dict.fromkeys(("MED", "MD", "MOHAMMED", "MOHAMAD"), "MOHAMED")
+
+
+def _meme_personne(nom, attendu):
+    """Le nom du libellé bancaire est-il celui de l'ordre ? Tolérer les accents, l'inversion prénom/nom, un nom plus
+    complet d'un côté (« Akram » payé à « AKRAM MORCHEDI », « Sadok Bouziri » à « SADOK BEN ALI BOUZIRI ») et un
+    dernier mot coupé par la banque ; jamais un prénom commun ou un tiers portant le même patronyme."""
+    coupe = len(" ".join(nom)) >= NOM_COUPE
+    nom, attendu = ([ABREGES.get(m, m) for m in mots if m not in CIVILITES] for mots in (nom, attendu))
+    if not attendu or not nom:
+        return False
+    if set(attendu) <= set(nom):
+        return True
+    if len(set(nom)) < 2:
+        return False
+    entiers, dernier = set(nom[:-1]), nom[-1]
+    return entiers <= set(attendu) and (dernier in attendu or (
+        coupe and any(m.startswith(dernier) for m in set(attendu) - entiers)))
+
+
 def _salaire_compatible(ordre, mouvement):
     debit = flt(mouvement.get("debit"), 3)
     if debit <= 0 or debit != flt(ordre.get("montant"), 3) or flt(mouvement.get("credit")):
@@ -106,14 +129,10 @@ def _salaire_compatible(ordre, mouvement):
         return False
     if not nom:
         return True
-    # Les anciens ordres ont « Salaire » dans le bénéficiaire. Tolérer les accents, l’inversion prénom/nom et un nom
-    # plus complet d’un côté (« Akram » payé à « AKRAM MORCHEDI », « Sadok Bouziri » à « SADOK BEN ALI BOUZIRI »),
-    # jamais un prénom commun ou un tiers portant le même patronyme.
+    # Les anciens ordres ont « Salaire » dans le bénéficiaire.
     for libelle in (ordre.get("beneficiaire"), ordre.get("libelle")):
         attendu = _mots(re.sub(r"\s+\d{2}-\d{4}$", "", libelle or ""))
-        if attendu[:1] == ["SALAIRE"]:
-            attendu = attendu[1:]
-        if attendu and (set(attendu) <= set(nom) or (len(set(nom)) > 1 and set(nom) <= set(attendu))):
+        if _meme_personne(nom, attendu[1:] if attendu[:1] == ["SALAIRE"] else attendu):
             return True
     return False
 

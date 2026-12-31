@@ -53,6 +53,18 @@ class TestNom(unittest.TestCase):
             m = debit(operation="VIREMENT TN MM BQ " + libelle)
             self.assertIs(O._salaire_compatible(ordre(employe), m), attendu, (employe, libelle))
 
+    def test_nom_coupe_par_la_banque(self):
+        # La Zitouna coupe le nom à 16 caractères (vrais libellés : « HEITHEM BEN AHME », « Mr COLOMBINI MAU »).
+        for employe, libelle, attendu in (
+                ("MOHAMED AMINE FERCHICHI", "MOHAMED AMINE FE", True), ("MOHAMED AMINE FERCHICHI", "FERCHICHI MOHAME", True),
+                ("MOHAMED AMINE FERCHICHI", "MR MOHAMED AMINE", True), ("MOHAMED AMINE FERCHICHI", "MED AMINE FERCHI", True),
+                ("MOHAMED AMINE FERCHICHI", "MED AMINE FERCHICHI", True),
+                ("MOHAMED AMINE FERCHICHI", "MOHAMED AMINE BE", False), ("MOHAMED AMINE FERCHICHI", "FERCHICHI MOLKA", False),
+                ("MOHAMED AMINE FERCHICHI", "MOHAMED FE", False), ("MOHAMED AMINE FERCHICHI", "MED", False),
+                ("Salaire Koubaâ Néjib", "WASSIM KOUBAA", False), ("Salaire Koubaâ Néjib", "MR KOUBAA", False)):
+            m = debit(operation="VIREMENT TN MM BQ " + libelle)
+            self.assertIs(O._salaire_compatible(ordre(employe), m), attendu, (employe, libelle))
+
     def test_millime_et_fenetre_inclusifs(self):
         self.assertIsNone(O.ordre_en_attente_pour(debit(700.001), self.ordres))
         self.assertIsNone(O.ordre_en_attente_pour(debit(jour=date(2027, 1, 6)), self.ordres))
