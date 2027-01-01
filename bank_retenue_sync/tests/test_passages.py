@@ -1,14 +1,14 @@
 """Journal des passages de vérification bancaire (14/10/2026) — résumé et détection des interruptions, sans base."""
+import json
 import unittest
 from datetime import datetime, timedelta
+from unittest.mock import Mock, patch
 
 from bank_retenue_sync.tasks import passages as P
 
 
 class TestResume(unittest.TestCase):
     def test_les_incidents_cartes_sont_visibles_sans_deuxieme_notification(self):
-        from unittest.mock import Mock, patch
-
         avis = ["Z1 — Écriture annulée", "Z2 — Écriture refusée"]
         out = {"biat": {"alertes_cartes": avis[:1]}, "tpe_zitouna": {"alertes_cartes": avis[1:]}}
         with patch.object(P, "frappe", Mock()) as site, patch.object(P, "alerter") as alerter:
@@ -65,6 +65,46 @@ class TestResume(unittest.TestCase):
     def test_export_illisible(self):
         r = P.resume({"refresh": "export illisible : timeout"})
         self.assertEqual(r["statut"], "Partial")
+        self.assertIn("illisible", r["etapes"][0]["detail"])
+
+    def test_panne_des_deux_exports_diagnostic_separe_de_la_notification(self):
+        diag = [{"type": "refresh", "source": "mouvements", "reason": "aucune fenetre d'export n'a abouti (27, 13)"},
+                {"type": "refresh", "source": "remises", "reason": "job exemple failed : TimeoutError"}]
+        with patch.object(P, "frappe", Mock()) as site, patch.object(P, "alerter") as alerter:
+            site.db.get_value.return_value = '{"declencheur": "test"}'
+            r = P.fermer("RUN", {"refresh": diag, "revus": 5, "solde": {"erreur": "Solde indisponible"}})
+        self.assertEqual(r["statut"], "Partial")
+        self.assertEqual([e["ok"] for e in r["etapes"]], [False, False])
+        self.assertIn("La banque n'a pas répondu", r["etapes"][0]["detail"])
+        self.assertIn("mouvements et remises non relevés", r["etapes"][0]["detail"].lower())
+        self.assertEqual(len(r["erreurs"]), 2)
+        alerter.assert_called_once_with("RUN", "Partial", r["erreurs"])
+        valeurs = site.db.set_value.call_args.args[2]
+        payload = json.loads(valeurs["payload"])
+        self.assertEqual(payload["declencheur"], "test")
+        self.assertEqual(payload["diagnostics_export"], diag)
+        self.assertNotIn("job exemple", str(r) + valeurs["error_log"])
+
+    def test_export_partiel_ne_signale_que_la_source_en_echec(self):
+        for source, autre in (("mouvements", "remises"), ("remises", "mouvements")):
+            diag = [{"type": "refresh", "source": source, "reason": "timeout"},
+                    {"type": "refresh", "source": autre, "reason": "rien de nouveau"}]
+            r = P.resume({"refresh": diag})
+            self.assertEqual(r["statut"], "Partial")
+            self.assertFalse(r["etapes"][0]["ok"])
+            self.assertIn(source, r["erreurs"][0].lower())
+            self.assertNotIn(autre, r["erreurs"][0].lower())
+
+    def test_informations_et_compteurs_ne_signalent_pas_de_panne(self):
+        diag = [{"type": "refresh", "source": "mouvements", "reason": "aucun nouveau mouvement"},
+                {"type": "refresh", "source": "remises", "reason": "Import terminé sans erreur"},
+                {"type": "info", "reason": "délai de timeout ajusté"},
+                {"type": "refresh", "source": "remises", "status": "ok", "reason": "aucune erreur"}]
+        r = P.resume({"refresh": diag, "revus": 5})
+        self.assertEqual(r["statut"], "Success")
+        self.assertTrue(r["etapes"][0]["ok"])
+        self.assertIn("5 revu(s)", r["etapes"][0]["detail"])
+        self.assertNotIn("reason", r["etapes"][0]["detail"])
 
     def test_etape_non_lancee(self):
         r = P.resume({"refresh": "ok", "carte": None})

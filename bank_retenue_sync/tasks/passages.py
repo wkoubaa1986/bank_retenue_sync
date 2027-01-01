@@ -18,6 +18,7 @@ synchro), une fois par passage.
 from __future__ import annotations
 
 import json
+import re
 
 import frappe
 
@@ -39,8 +40,10 @@ ETAPES = (
 )
 #: compteurs de l'import (pas des etapes) : repris dans la ligne « Export bancaire »
 COMPTEURS = ("crees", "revus")
-#: un diagnostic d'export qui n'est pas « ok » mais signale une panne
-MOTS_PANNE = ("illisible", "erreur", "échec", "echec", "error", "timeout", "refus")
+#: Anciens diagnostics d'export, avant le statut explicite des exceptions.
+DELAIS_DEPASSES = ("timeout", "timed out", "pas répondu", "pas repondu")
+MOTS_PANNE = DELAIS_DEPASSES + ("illisible", "erreur", "échec", "echec", "error", "refus", "failed",
+                               "cancelled", "indisponible", "aucune fenetre d'export n'a abouti")
 
 
 # ─── fonctions pures ─────────────────────────────────────────────────────────
@@ -64,10 +67,44 @@ def _erreurs_de(valeur) -> list:
     return []
 
 
+def _erreurs_export(valeur) -> list:
+    """Un seul message pour les sources en panne, sans les détails des exceptions."""
+    sources = set()
+    sans_reponse = False
+    diagnostics = valeur if isinstance(valeur, list) else [valeur]
+    for diagnostic in diagnostics:
+        d = diagnostic if isinstance(diagnostic, dict) else {"reason": diagnostic}
+        raison = str(d.get("reason") or d.get("erreur") or d.get("error") or "").lower()
+        if not _erreurs_de(d) and d.get("status") != "failed":
+            # Un diagnostic d'information ou de succès peut lui aussi parler d'un délai.
+            if d.get("type", "refresh") != "refresh" or d.get("status"):
+                continue
+            raison = raison.replace("ê", "e").replace("’", "'")
+            raison = re.sub(r"\b(?:(?:aucune?|sans|0)\s+|pas d')(?:erreurs?|échecs?)\b", "", raison)
+            if not any(mot in raison for mot in MOTS_PANNE):
+                continue
+        sources.add(d.get("source"))
+        sans_reponse |= any(mot in raison for mot in DELAIS_DEPASSES)
+    if not sources:
+        return []
+    if isinstance(valeur, str) and "illisible" in valeur.lower():
+        return ["L'export bancaire est illisible."]
+    message = "La banque n'a pas répondu." if sans_reponse else "L'export bancaire a échoué."
+    if "mouvements" in sources and "remises" in sources:
+        message += " Mouvements et remises non relevés."
+    elif "mouvements" in sources:
+        message += " Mouvements non relevés."
+    elif "remises" in sources:
+        message += " Remises non relevées."
+    return [message]
+
+
 def _detail_de(cle, valeur, out=None) -> str:
     """Une ligne lisible pour une etape reussie. PUR."""
     if cle == "refresh":
         out = out or {}
+        if isinstance(valeur, (list, dict)):
+            valeur = "ok"
         return "%s — %s nouveau(x), %s revu(s)" % (valeur or "—", out.get("crees", 0), out.get("revus", 0))
     if valeur is None:
         return "non lancée"
@@ -115,7 +152,7 @@ def resume(out: dict) -> dict:
     for cle, libelle in ETAPES + tuple((k, k) for k in out if k not in connues):
         if cle not in out:
             continue
-        errs = _erreurs_de(out[cle])
+        errs = _erreurs_export(out[cle]) if cle == "refresh" else _erreurs_de(out[cle])
         if cle == "ordres" and isinstance(out[cle], dict):
             # Le virement peut être acquis sans son écriture bancaire. Ne pas
             # reprendre le libellé de paie ni l'exception dans les notifications.
@@ -123,8 +160,6 @@ def resume(out: dict) -> dict:
                         for d in out[cle].get("detail", []) if "erreur_reglement" in d)
         if cle in ("biat", "tpe_zitouna") and isinstance(out[cle], dict):
             alertes_cartes.extend(out[cle].get("alertes_cartes") or [])
-        if cle == "refresh" and isinstance(out[cle], str) and any(m in out[cle].lower() for m in MOTS_PANNE):
-            errs = [out[cle][:300]]
         erreurs += ["%s — %s" % (libelle, e) for e in errs]
         etapes.append({"cle": cle, "libelle": libelle, "ok": not errs,
                        "detail": "; ".join(errs)[:300] if errs else _detail_de(cle, out[cle], out)})
@@ -166,6 +201,11 @@ def fermer(nom: str, out: dict | None = None, exception: Exception | None = None
         ancien = json.loads(frappe.db.get_value(DOCTYPE, nom, "payload") or "{}")
     except Exception:
         ancien = {}
+    # La page et les notifications reprennent les messages lisibles. Seule la fiche
+    # technique du passage conserve les diagnostics d'origine.
+    refresh = (out or {}).get("refresh")
+    if refresh and refresh != "ok":
+        ancien["diagnostics_export"] = refresh
     frappe.db.set_value(DOCTYPE, nom, {
         "status": res["statut"], "finished_at": frappe.utils.now_datetime(),
         "payload": json.dumps(dict(ancien, etapes=res["etapes"]), ensure_ascii=False, default=str)[:60000],

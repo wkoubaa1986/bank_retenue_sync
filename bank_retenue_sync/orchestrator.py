@@ -311,7 +311,7 @@ def _ensure_fresh_bank_data(diagnostics: list = None, lookback_days: int = None)
                 raise
             ok = False
             if diagnostics is not None:
-                diagnostics.append({"type": "refresh", "source": label, "reason": str(e)[:160]})
+                diagnostics.append({"type": "refresh", "source": label, "status": "error", "reason": str(e)[:160]})
             frappe.log_error(f"bank_retenue_sync : refresh {label} echoue\n{e}", "brs refresh")
     return ok
 

@@ -177,6 +177,17 @@ class TestVerificationBancaire(unittest.TestCase):
         self.db.etat["inachevé"] = True
         raise RuntimeError("incident")
 
+    def test_exception_d_export_sans_mot_cle(self):
+        diagnostics = []
+        with patch.object(O, "_LAST_REFRESH", None), patch.object(O.mv, "refresh_movements"), \
+                patch.object(O.mv, "refresh_remises", side_effect=ValueError("Champ introuvable")):
+            self.assertFalse(O._ensure_fresh_bank_data(diagnostics))
+        self.assertEqual(diagnostics[0]["status"], "error")
+        r = passages.resume({"refresh": diagnostics})
+        self.assertEqual(r["statut"], "Partial")
+        self.assertIn("remises", r["erreurs"][0].lower())
+        self.assertNotIn("Champ introuvable", str(r))
+
     def test_import_interrompu_annule_avant_que_le_classement_valide(self):
         self.remplacer(O, "_ensure_fresh_bank_data", True)
         self.remplacer(O, "fetch_latest_movements", [])
