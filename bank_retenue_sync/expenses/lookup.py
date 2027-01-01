@@ -78,7 +78,8 @@ def sens_bancaire_des_ecritures(noms) -> dict:
 
     Sert a ecarter une piece qui cite une reference sans pouvoir expliquer le mouvement : une ecriture
     qui ne fait qu'ENTRER de l'argent en banque n'est pas la piece d'une SORTIE, et inversement
-    (`classify._du_bon_sens`). Une ecriture en brouillon, ou qui ne touche aucune banque, n'y figure pas."""
+    (`classify._du_bon_sens`). (0, 0) = aucune banque mouvementée. Un brouillon bancaire reste
+    absent de l'index car il n'a pas encore de grand livre."""
     noms = sorted({n for n in (noms or []) if n})
     if not noms:
         return {}
@@ -88,7 +89,21 @@ def sens_bancaire_des_ecritures(noms) -> dict:
            where gl.voucher_type = 'Journal Entry' and gl.is_cancelled = 0 and gl.company = %(company)s
              and a.account_type = 'Bank' and gl.voucher_no in %(noms)s
            group by gl.voucher_no""", {"company": COMPANY, "noms": tuple(noms)}, as_dict=1)
-    return {r.voucher_no: (flt(r.debit, 3), flt(r.credit, 3)) for r in rows}
+    sens = {r.voucher_no: (flt(r.debit, 3), flt(r.credit, 3)) for r in rows}
+    sans_gl = set(noms) - sens.keys()
+    if sans_gl:
+        # Une régularisation peut citer le même chèque que le paiement. Seuls les brouillons
+        # avec une ligne bancaire peuvent encore expliquer le débit sans trace au grand livre.
+        brouillons = frappe.db.sql(
+            """select distinct je.name from `tabJournal Entry` je
+               join `tabJournal Entry Account` l on l.parent = je.name
+               join `tabAccount` a on a.name = l.account
+               where je.docstatus = 0 and je.company = %s and je.name in %s
+                 and a.account_type = 'Bank' and (l.debit > 0 or l.credit > 0)""",
+            (COMPANY, tuple(sans_gl)))
+        sans_gl.difference_update(nom for (nom,) in brouillons)
+        sens.update(dict.fromkeys(sans_gl, (0.0, 0.0)))
+    return sens
 
 
 def payment_entries_by_bank_reference(references) -> dict:

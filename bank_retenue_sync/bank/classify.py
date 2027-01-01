@@ -168,7 +168,7 @@ class LinkContext:
     bascules: dict = field(default_factory=dict)
     # {ecriture -> (debit, credit) sur les comptes de banque} pour les ecritures de `je_par_reference` :
     # une piece qui ne fait qu'entrer de l'argent n'explique pas une sortie (`_du_bon_sens`).
-    # Vide = index non charge : rien n'est ecarte.
+    # (0, 0) = aucune banque mouvementée. Clé absente = sens inconnu.
     je_sens_banque: dict = field(default_factory=dict)
     # Anciennes pièces des remises TPE uniquement. Sur un règlement CB, le nom
     # mémorisé peut venir d'une simple égalité de montant au passage précédent.
@@ -645,16 +645,20 @@ def _du_bon_sens(noms, m: dict, context: LinkContext) -> list:
     ressortaient « Identifié » sur l'ecriture du deblocage, qui fait ENTRER 70 000 en banque, et le
     premier loyer n'etait plus reclame. Une ecriture qui ne fait qu'entrer de l'argent en banque
     n'est jamais la piece d'un debit du releve ; une qui ne fait qu'en sortir, jamais celle d'un credit.
-    Une ecriture qui touche la banque dans les deux sens (virement entre banques), qui n'y touche pas,
-    ou dont le sens n'est pas connu (brouillon, index non charge) est gardee : comportement inchange."""
+    Une écriture sans mouvement bancaire ne justifie pas un débit, même si sa remarque cite
+    le chèque. On garde les virements entre banques et les sens inconnus (brouillon bancaire,
+    index non chargé). Les références utilisées pour les encaissements restent disponibles."""
     sens = getattr(context, "je_sens_banque", None) or {}
     if not sens or not noms:
         return list(noms or [])
     sortie = flt(m.get("debit"), 3) > 0
     gardes = []
     for nom in noms:
-        entre, sort = sens.get(nom, (0.0, 0.0))
-        if sortie and entre > 0 and not sort:
+        if nom not in sens:
+            gardes.append(nom)
+            continue
+        entre, sort = sens[nom]
+        if sortie and not sort:
             continue
         if not sortie and sort > 0 and not entre:
             continue

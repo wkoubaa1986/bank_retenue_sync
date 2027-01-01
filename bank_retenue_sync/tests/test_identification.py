@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import unittest
 from datetime import date
+from unittest.mock import patch
 
 from bank_retenue_sync.bank import classify as C, registry, rules as R
-from bank_retenue_sync.expenses import engine, fees
+from bank_retenue_sync.expenses import engine, fees, lookup
 
 
 def mv(operation, debit=0.0, credit=0.0, reference="FT0000", jour=2):
@@ -941,6 +942,12 @@ class TestReglementSaisiEnEcriture(unittest.TestCase):
     """Tous les reglements ne passent pas par une Payment Entry : certains sont saisis en direct,
     avec le n° de cheque dans la remarque (« Achat quincaillerie … Chq N° 4000969 bq Zitouna »)."""
 
+    def setUp(self):
+        # Hors site, flt(v, 3) a besoin du réglage d'arrondi pour ne pas rendre zéro.
+        reglage = patch("frappe.get_system_settings", return_value=None)
+        reglage.start()
+        self.addCleanup(reglage.stop)
+
     def mvt(self, montant=312.757, numero="4000969"):
         return mv("REGLEMENT CHEQUE %s FOURNISSEUR" % numero, debit=montant, reference="FT-X")
 
@@ -967,6 +974,43 @@ class TestReglementSaisiEnEcriture(unittest.TestCase):
         c = C.classify_one(self.mvt(), self.ctx(["JV-1", "JV-2"]))
         self.assertEqual(c.statut, C.STATUT_A_VERIFIER)
         self.assertIsNone(c.document_name)
+
+    def test_une_regularisation_sans_banque_ne_masque_pas_le_cheque(self):
+        noms = ["REGULARISATION", "CHEQUE"]
+        ctx = self.ctx(noms, voucher="CHEQUE")
+        gl = lookup.frappe._dict(voucher_no="CHEQUE", debit=0, credit=312.757)
+        with patch.object(lookup, "frappe") as site:
+            site.db.sql.side_effect = [[gl], []]
+            ctx.je_sens_banque = lookup.sens_bancaire_des_ecritures(noms)
+        c = C.classify_one(self.mvt(), ctx)
+        self.assertEqual((c.statut, c.document_name, c.ecart), (C.STATUT_IDENTIFIE, "CHEQUE", 0))
+        self.assertEqual(ctx.je_par_reference["4000969"], ["REGULARISATION", "CHEQUE"])
+
+    def test_sans_banque_la_citation_seule_ne_prouve_aucune_sortie(self):
+        ctx = C.LinkContext(je_par_reference={"4000969": ["CORRECTION"], "FT-X": ["CORRECTION"]},
+                            je_sens_banque={"CORRECTION": (0, 0)})
+        for m in (self.mvt(), mv("VIR TN AUTRE BQ", debit=100, reference="FT-X"),
+                  mv("Libellé inconnu", debit=100, reference="FT-X")):
+            c = C.classify_one(m, ctx)
+            self.assertNotEqual(c.statut, C.STATUT_IDENTIFIE)
+            self.assertIsNone(c.document_name)
+
+    def test_brouillon_bancaire_sans_grand_livre(self):
+        noms = ["BROUILLON", "REGULARISATION"]
+        ctx = C.LinkContext(je_par_reference={"4000969": noms})
+        ctx.je_brouillons = {"BROUILLON"}
+        with patch.object(lookup, "frappe") as site:
+            site.db.sql.side_effect = [[], [("BROUILLON",)]]
+            ctx.je_sens_banque = lookup.sens_bancaire_des_ecritures(noms)
+        self.assertEqual(C.classify_one(self.mvt(), ctx).statut, C.STATUT_IDENTIFIE_BROUILLON)
+
+    def test_correction_entre_banques_reste_prioritaire(self):
+        ctx = C.LinkContext()
+        ctx.je_sens_banque = {"BASCULE": (100, 100), "REGULARISATION": (0, 0)}
+        ctx.je_par_reference = {"FT-X": ["REGULARISATION", "BASCULE"]}
+        ctx.corrections = {"BASCULE": "PIECE"}
+        c = C.classify_one(mv("VIR TN AUTRE BQ", debit=100, reference="FT-X"), ctx)
+        self.assertEqual((c.statut, c.document_name), (C.STATUT_IDENTIFIE, "BASCULE"))
 
     def test_sans_numero_cite_le_mouvement_reste_a_verifier(self):
         c = C.classify_one(self.mvt(), C.LinkContext())
